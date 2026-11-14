@@ -6,10 +6,168 @@ import json
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_reparse_or_link(path: Path, *, stop_at: Optional[Path] = None) -> bool:
+    """Return True if path or any existing ancestor component is a symlink or NTFS junction."""
+    stop_str = str(stop_at) if stop_at is not None else None
+    cur = path
+    while True:
+        if cur != cur.parent:
+            try:
+                st = os.lstat(cur)
+                if stat.S_ISLNK(st.st_mode):
+                    return True
+                if getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+                    return True
+            except OSError:
+                pass
+            try:
+                if os.path.isjunction(cur):
+                    return True
+            except Exception:
+                pass
+        if stop_str is not None and str(cur) == stop_str:
+            break
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    return False
+
+
+def _probe_temp_dir(path_str: Optional[str]) -> Tuple[bool, Optional[str]]:
+    """Verify that a candidate temp directory exists and supports creating/removing temp dirs and files."""
+    if not path_str or not str(path_str).strip():
+        return False, "Temp path is empty or unset"
+    candidate = Path(str(path_str).strip())
+    try:
+        if _is_reparse_or_link(candidate):
+            return False, f"Temp directory is a symlink/junction: {candidate}"
+        if not candidate.exists() or not candidate.is_dir():
+            return False, f"Temp directory does not exist: {candidate}"
+        with tempfile.TemporaryDirectory(dir=str(candidate), prefix="agy_tmp_probe_") as td:
+            probe_file = Path(td) / "probe.txt"
+            probe_file.write_text("ok", encoding="utf-8")
+            if probe_file.read_text(encoding="utf-8") != "ok":
+                return False, f"Temp probe readback failed in {candidate}"
+        return True, None
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def ensure_healthy_tempdir(
+    repo_root: Optional[Path | str] = None,
+    *,
+    apply_env: bool = True,
+) -> Dict[str, Any]:
+    """Probe system TMPDIR/TEMP/TMP writeability and fall back to <repo>/.runtime/tmp when unusable."""
+    root_raw = Path(__file__).parent.parent.parent if repo_root is None else Path(repo_root)
+    runtime_raw = root_raw / ".runtime"
+    fallback_raw = runtime_raw / "tmp"
+    root_path = root_raw.resolve()
+    fallback_dir = fallback_raw.resolve() if not _is_reparse_or_link(fallback_raw, stop_at=root_raw) else fallback_raw
+    fallback_create_error: Optional[str] = None
+    try:
+        if _is_reparse_or_link(fallback_raw):
+            fallback_create_error = f"Fallback temp directory is a symlink/junction: {fallback_raw}"
+        else:
+            fallback_raw.mkdir(parents=True, exist_ok=True)
+            if _is_reparse_or_link(fallback_raw):
+                fallback_create_error = f"Fallback temp directory resolved through symlink/junction: {fallback_raw}"
+            else:
+                resolved_fb = fallback_raw.resolve()
+                expected_fb = root_path / ".runtime" / "tmp"
+                if resolved_fb != expected_fb:
+                    fallback_create_error = (
+                        f"Fallback temp directory resolved unexpectedly: {resolved_fb} != {expected_fb}"
+                    )
+                else:
+                    fallback_dir = resolved_fb
+    except Exception as exc:
+        fallback_create_error = f"{type(exc).__name__}: {exc}"
+
+    env_tmpdir = os.environ.get("TMPDIR")
+    env_temp = os.environ.get("TEMP")
+    env_tmp = os.environ.get("TMP")
+    candidates: List[Tuple[str, str]] = []
+    seen_cands: set[str] = set()
+    for label, val in (("TMPDIR", env_tmpdir), ("TEMP", env_temp), ("TMP", env_tmp)):
+        if val is not None and val not in seen_cands:
+            candidates.append((label, val))
+            seen_cands.add(val)
+        elif val is not None:
+            candidates.append((label, val))
+    if not candidates:
+        candidates.append(("tempfile", tempfile.gettempdir()))
+
+    sys_ok = True
+    sys_errors: List[str] = []
+    for label, cand in candidates:
+        ok_c, err_c = _probe_temp_dir(cand)
+        if not ok_c:
+            sys_ok = False
+            sys_errors.append(f"{label}={cand!r}: {err_c}")
+
+    if fallback_create_error:
+        fb_ok, fb_err = False, fallback_create_error
+    else:
+        fb_ok, fb_err = _probe_temp_dir(str(fallback_dir))
+
+    sys_temp_val = env_tmpdir or env_temp or env_tmp or tempfile.gettempdir()
+    sys_err_msg = "; ".join(sys_errors) if sys_errors else None
+
+    if sys_ok:
+        return {
+            "ok": True,
+            "system_temp": sys_temp_val,
+            "system_temp_ok": True,
+            "system_temp_error": None,
+            "fallback_dir": str(fallback_dir),
+            "fallback_ok": fb_ok,
+            "fallback_used": False,
+            "effective_temp": sys_temp_val,
+            "error": None,
+        }
+
+    if fb_ok:
+        effective = str(fallback_dir)
+        if apply_env:
+            os.environ["TMPDIR"] = effective
+            os.environ["TEMP"] = effective
+            os.environ["TMP"] = effective
+            tempfile.tempdir = effective
+        return {
+            "ok": True,
+            "system_temp": sys_temp_val,
+            "system_temp_ok": False,
+            "system_temp_error": sys_err_msg,
+            "fallback_dir": effective,
+            "fallback_ok": True,
+            "fallback_used": True,
+            "effective_temp": effective,
+            "error": None,
+        }
+
+    return {
+        "ok": False,
+        "system_temp": sys_temp_val,
+        "system_temp_ok": False,
+        "system_temp_error": sys_err_msg,
+        "fallback_dir": str(fallback_dir),
+        "fallback_ok": False,
+        "fallback_used": False,
+        "effective_temp": sys_temp_val,
+        "error": f"System temp failed ({sys_err_msg}); repo fallback failed ({fb_err})",
+    }
 
 
 def _run_cmd(cmd: List[str] | str, timeout: int = 10) -> Tuple[bool, str]:
@@ -63,6 +221,9 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
         root_path = Path(__file__).resolve().parent.parent.parent
     else:
         root_path = Path(repo_root).resolve()
+
+    # 0. Checking Temporary Directory Health & Scoped Fallback (before probing child CLIs)
+    temp_directory = ensure_healthy_tempdir(root_path, apply_env=True)
 
     # 1. Probing Runtimes
     runtimes = {
@@ -247,8 +408,9 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
     )
     webuis_ok = all(w["ok"] for w in webui_targets.values())
     boundary_ok = rea_exists
+    temp_ok = bool(temp_directory.get("ok"))
 
-    overall_ok = runtimes_ok and harnesses_ok and webuis_ok and boundary_ok
+    overall_ok = runtimes_ok and harnesses_ok and webuis_ok and boundary_ok and temp_ok
 
     return {
         "ok": overall_ok,
@@ -256,6 +418,7 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
         "cli_harnesses": cli_harnesses,
         "webui_targets": webui_targets,
         "protected_rea_root": protected_rea_root,
+        "temp_directory": temp_directory,
     }
 
 
@@ -292,6 +455,19 @@ def print_doctor_report(report: Dict[str, Any]) -> None:
     rea_status = "[PASS]" if rea["exists"] else "[FAIL]"
     print(f"  {rea_status} REA Root: {rea['path']} [{rea['status']}]")
     print(f"  [INFO] Serena MCP Port: {rea['serena_mcp_port']} (Preserved)")
+
+    temp_info = report.get("temp_directory")
+    if isinstance(temp_info, dict):
+        print("\n[5] Temp Directory Health:")
+        if not temp_info.get("ok"):
+            print(f"  [FAIL] Temp unavailable: {temp_info.get('error')}")
+        elif temp_info.get("fallback_used"):
+            print(
+                f"  [WARN] System TEMP/TMP unusable ({temp_info.get('system_temp_error')}); "
+                f"using scoped fallback: {temp_info.get('effective_temp')}"
+            )
+        else:
+            print(f"  [PASS] Temp Directory: {temp_info.get('effective_temp')}")
 
     print("\n" + "=" * 70)
     if report["ok"]:

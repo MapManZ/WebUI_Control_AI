@@ -23,6 +23,13 @@ function escapeHtml(text) {
     .replace(/"/g, "&quot;");
 }
 
+function el(tag, className, textContent) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (textContent !== undefined && textContent !== null) element.textContent = String(textContent);
+  return element;
+}
+
 function updateModelBadge(modelId) {
   const badge = document.getElementById("model-tier-badge");
   if (!badge) return;
@@ -555,6 +562,275 @@ async function handleSaveSettings(ev) {
   }
 }
 
+// --- Supervisor CLI Jobs (Orchestra SQLite) ---
+let selectedSupervisorJobId = null;
+let lastRenderedState = null;
+let lastRenderedUpdated = null;
+let supervisorPollingTimer = null;
+
+function formatSupervisorBadge(job) {
+  const st = job.current_state || "UNKNOWN";
+  if (st === "ACCEPTED") {
+    return "ACCEPTED (TECHNICAL GATE)";
+  }
+  if (st === "HANDOFF_VERIFIED") {
+    return "HANDOFF_VERIFIED";
+  }
+  return st;
+}
+
+function supervisorBadgeClass(job) {
+  const st = (job.current_state || "").toUpperCase();
+  if (st === "ACCEPTED" || st === "HANDOFF_VERIFIED") return "completed";
+  if (st === "FAILED" || st === "CANCELLED") return "failed";
+  if (st === "RUNNING" || st === "QA_RUNNING") return "active";
+  return "pending";
+}
+
+async function loadSupervisorJobs(isInitial = false) {
+  const container = document.getElementById("supervisor-job-list");
+  if (!container) return;
+
+  try {
+    const data = await api("/api/supervisor/jobs?limit=50");
+    const jobs = data.jobs || [];
+    if (jobs.length === 0) {
+      container.replaceChildren();
+      container.appendChild(el("span", "empty-hint", "No Supervisor CLI jobs found in orchestra.db"));
+      return;
+    }
+
+    container.replaceChildren();
+    jobs.forEach((j) => {
+      const isSelected = j.job_id === selectedSupervisorJobId;
+      const row = el("div", "supervisor-job-row" + (isSelected ? " selected" : ""));
+      row.dataset.jobId = j.job_id;
+
+      const topRow = el("div", "sup-row-header");
+      const idSpan = el("span", "sup-job-id", j.job_id);
+      const badgeSpan = el("span", `status-tag ${supervisorBadgeClass(j)}`, formatSupervisorBadge(j));
+      topRow.appendChild(idSpan);
+      topRow.appendChild(badgeSpan);
+
+      const metaRow = el("div", "sup-row-meta");
+      const modelInfo = j.model_provider_id || j.model_resolved || "default-model";
+      const modelSpan = el("span", "sup-meta-item", `Model: ${modelInfo}`);
+      const batchSpan = el("span", "sup-meta-item", `Batch: ${j.batch_id || "-"} (#${j.batch_ordinal})`);
+      const gateSpan = el("span", "sup-meta-item", `Gate: ${j.gate_verdict || j.current_state}`);
+      metaRow.appendChild(modelSpan);
+      metaRow.appendChild(batchSpan);
+      metaRow.appendChild(gateSpan);
+
+      row.appendChild(topRow);
+      row.appendChild(metaRow);
+
+      row.addEventListener("click", () => {
+        selectSupervisorJob(j.job_id);
+      });
+
+      container.appendChild(row);
+    });
+
+    if (jobs.length > 0) {
+      if (!selectedSupervisorJobId) {
+        selectSupervisorJob(jobs[0].job_id);
+      } else {
+        const selJob = jobs.find((j) => j.job_id === selectedSupervisorJobId);
+        if (selJob) {
+          const isNonTerminal = !["ACCEPTED", "HANDOFF_VERIFIED", "FAILED", "CLOSED", "CANCELLED"].includes(selJob.current_state);
+          if (isNonTerminal || selJob.current_state !== lastRenderedState || selJob.updated_at !== lastRenderedUpdated) {
+            loadSupervisorJobDetail(selectedSupervisorJobId);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (!container.children.length || container.querySelector(".empty-hint")) {
+      container.replaceChildren();
+      container.appendChild(el("span", "empty-hint", `Failed to load Supervisor jobs: ${err.message}`));
+    }
+  }
+}
+
+async function selectSupervisorJob(jobId) {
+  selectedSupervisorJobId = jobId;
+  document.querySelectorAll(".supervisor-job-row").forEach((row) => {
+    row.classList.toggle("selected", row.dataset.jobId === jobId);
+  });
+  await loadSupervisorJobDetail(jobId);
+}
+
+async function loadSupervisorJobDetail(jobId) {
+  const panel = document.getElementById("supervisor-detail-panel");
+  if (!panel) return;
+
+  try {
+    const job = await api(`/api/supervisor/jobs/${jobId}`);
+    lastRenderedState = job.current_state;
+    lastRenderedUpdated = job.updated_at;
+    renderSupervisorDetail(job);
+  } catch (err) {
+    panel.replaceChildren();
+    panel.appendChild(el("span", "empty-hint", `Error loading job detail: ${err.message}`));
+  }
+}
+
+function renderSupervisorDetail(job) {
+  const panel = document.getElementById("supervisor-detail-panel");
+  if (!panel) return;
+  panel.replaceChildren();
+
+  // 1. Metadata card
+  const metaCard = el("div", "supervisor-card");
+  metaCard.appendChild(el("h3", "sup-card-title", `Job Detail: ${job.job_id}`));
+
+  const grid = el("div", "sup-grid-2");
+  function addField(label, val) {
+    const item = el("div", "sup-field");
+    item.appendChild(el("div", "sup-label", label));
+    item.appendChild(el("div", "sup-value", val ?? "-"));
+    grid.appendChild(item);
+  }
+
+  addField("Job ID", job.job_id);
+  addField("Batch ID", `${job.batch_id} (ordinal ${job.batch_ordinal})`);
+  addField("Project ID", job.project_id);
+  addField("Current State (FSM)", job.current_state);
+  addField("Status Badge", job.status_badge);
+  addField("Human Review Status", job.human_review_status);
+  addField("Approval State", `${job.approval_state} (by ${job.approved_by || "-"})`);
+  addField("Approval Provenance", job.approval_provenance);
+  addField("Active Attempt ID", job.active_attempt_id);
+  addField("Rework / Retry Count", `Rework: ${job.rework_count} | Infra: ${job.infra_retry_count}`);
+  metaCard.appendChild(grid);
+  panel.appendChild(metaCard);
+
+  // 2. Model verification card
+  const modelCard = el("div", "supervisor-card");
+  modelCard.appendChild(el("h3", "sup-card-title", "Model Verification & Policy Enforcement"));
+  const modelGrid = el("div", "sup-grid-2");
+  function addModelField(label, val) {
+    const item = el("div", "sup-field");
+    item.appendChild(el("div", "sup-label", label));
+    item.appendChild(el("div", "sup-value", val ?? "-"));
+    modelGrid.appendChild(item);
+  }
+  addModelField("Model Requested", job.model_requested);
+  addModelField("Model Resolved", job.model_resolved);
+  addModelField("Provider Model ID", job.model_provider_id);
+  addModelField("Model Selection Verified", job.model_selection_verified ? "YES (Verified)" : "NO / Unverified");
+  modelCard.appendChild(modelGrid);
+  panel.appendChild(modelCard);
+
+  // 3. Gate verdict & reasons
+  const gateCard = el("div", "supervisor-card");
+  const latestGate = job.latest_evidence?.gate || {};
+  gateCard.appendChild(el("h3", "sup-card-title", `Gate Verdict: ${job.gate_verdict || latestGate.verdict || "UNKNOWN"}`));
+  const gateMeta = el("div", "sup-grid-2");
+  const chFiles = latestGate.changed_files || job.latest_evidence?.worker_result?.claimed_changed_files || [];
+  const fItem = el("div", "sup-field");
+  fItem.appendChild(el("div", "sup-label", "Changed Files"));
+  fItem.appendChild(el("div", "sup-value", chFiles.length ? chFiles.join(", ") : "None"));
+  gateMeta.appendChild(fItem);
+
+  const mItem = el("div", "sup-field");
+  mItem.appendChild(el("div", "sup-label", "Evidence Manifest SHA-256"));
+  mItem.appendChild(el("div", "sup-value", latestGate.evidence_manifest_sha256 || "-"));
+  gateMeta.appendChild(mItem);
+  gateCard.appendChild(gateMeta);
+
+  if (latestGate.gates && typeof latestGate.gates === "object") {
+    const gatesList = el("div", "sup-gates-list");
+    Object.entries(latestGate.gates).forEach(([gKey, gVal]) => {
+      const gRow = el("div", "sup-gate-item");
+      gRow.appendChild(el("strong", "", `${gKey}: `));
+      gRow.appendChild(el("span", gVal.ok ? "sup-tag-ok" : "sup-tag-fail", gVal.ok ? "PASS" : "FAIL"));
+      gRow.appendChild(el("span", "sup-gate-reason", ` (${gVal.reason || "ok"})`));
+      gatesList.appendChild(gRow);
+    });
+    gateCard.appendChild(gatesList);
+  }
+  panel.appendChild(gateCard);
+
+  // 4. Independent QA checks
+  const qaCard = el("div", "supervisor-card");
+  qaCard.appendChild(el("h3", "sup-card-title", "Independent QA Checks (Post-Execution)"));
+  const qaReport = job.latest_evidence?.qa_report || {};
+  const checks = qaReport.checks || [];
+  if (checks.length > 0) {
+    const chContainer = el("div", "sup-qa-checks");
+    checks.forEach((chk) => {
+      const cRow = el("div", "sup-check-item");
+      const cHeader = el("div", "sup-check-header");
+      cHeader.appendChild(el("span", "sup-check-id", `Check ID: ${chk.check_id || "-"}`));
+      cHeader.appendChild(el("span", `status-tag ${chk.status === "PASSED" ? "completed" : "failed"}`, chk.status || "UNKNOWN"));
+      cRow.appendChild(cHeader);
+
+      const cmdEl = el("code", "sup-check-cmd", chk.command || "-");
+      cRow.appendChild(cmdEl);
+
+      const cMeta = el("div", "sup-check-meta");
+      cMeta.appendChild(el("span", "", `Exit code: ${chk.exit_code}`));
+      if (qaReport.report_sha256) {
+        cMeta.appendChild(el("span", "", `Report SHA-256: ${qaReport.report_sha256.slice(0, 16)}...`));
+      }
+      cRow.appendChild(cMeta);
+      chContainer.appendChild(cRow);
+    });
+    qaCard.appendChild(chContainer);
+  } else if (job.contract?.acceptance_checks) {
+    const cList = el("div", "sup-qa-checks");
+    job.contract.acceptance_checks.forEach((cmd, idx) => {
+      const cRow = el("div", "sup-check-item");
+      cRow.appendChild(el("div", "sup-check-id", `Contract Acceptance Check #${idx + 1}`));
+      cRow.appendChild(el("code", "sup-check-cmd", cmd));
+      cList.appendChild(cRow);
+    });
+    qaCard.appendChild(cList);
+  } else {
+    qaCard.appendChild(el("span", "empty-hint", "No QA checks recorded"));
+  }
+  panel.appendChild(qaCard);
+
+  // 5. Worker Stdout & Stderr
+  const outCard = el("div", "supervisor-card");
+  outCard.appendChild(el("h3", "sup-card-title", "Worker Process Output (Stdout / Stderr)"));
+  const wr = job.latest_evidence?.worker_result || {};
+
+  outCard.appendChild(el("div", "sup-label", "Stdout:"));
+  const stdoutPre = el("pre", "code-preview", wr.stdout ? wr.stdout.trim() : "(empty stdout)");
+  outCard.appendChild(stdoutPre);
+
+  outCard.appendChild(el("div", "sup-label", "Stderr:"));
+  const stderrPre = el("pre", "code-preview", wr.stderr ? wr.stderr.trim() : "(empty stderr)");
+  outCard.appendChild(stderrPre);
+  panel.appendChild(outCard);
+
+  // 6. Handoff status
+  const handoffCard = el("div", "supervisor-card");
+  handoffCard.appendChild(el("h3", "sup-card-title", "Handoff Receipt & Verification"));
+  const hInfo = job.handoff || {};
+  const hGrid = el("div", "sup-grid-2");
+  function addHandoffField(label, val) {
+    const item = el("div", "sup-field");
+    item.appendChild(el("div", "sup-label", label));
+    item.appendChild(el("div", "sup-value", val ?? "-"));
+    hGrid.appendChild(item);
+  }
+  addHandoffField("Handoff Artifact Exists", hInfo.exists ? "YES" : "NO");
+  addHandoffField("Handoff Verified", job.handoff_verified ? "YES (Verified against DB)" : "NO");
+  addHandoffField("Receipt SHA-256", hInfo.handoff_json?.receipt_sha256 || hInfo.handoff_json?.contract_sha256 || "-");
+  addHandoffField("Next Job ID", hInfo.handoff_json?.next_job_id || "-");
+  handoffCard.appendChild(hGrid);
+
+  if (hInfo.handoff_md_preview) {
+    handoffCard.appendChild(el("div", "sup-label", "Handoff Markdown Preview:"));
+    const hPre = el("pre", "code-preview", hInfo.handoff_md_preview);
+    handoffCard.appendChild(hPre);
+  }
+  panel.appendChild(handoffCard);
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".nav-pill[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -574,6 +850,14 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("refresh-job-btn").addEventListener("click", () => {
     if (currentJob) loadJob(currentJob.job_id);
   });
+
+  const supRefreshBtn = document.getElementById("supervisor-refresh-btn");
+  if (supRefreshBtn) {
+    supRefreshBtn.addEventListener("click", () => {
+      loadSupervisorJobs(false);
+      if (selectedSupervisorJobId) loadSupervisorJobDetail(selectedSupervisorJobId);
+    });
+  }
 
   document.querySelectorAll(".copy-prompt-btn").forEach((btn) => {
     btn.addEventListener("click", () => handleCopyPrompt(btn.dataset.role));
@@ -654,4 +938,9 @@ document.addEventListener("DOMContentLoaded", () => {
   loadWorkingDirectory();
   loadRecentJobs();
   loadRegistry();
+  loadSupervisorJobs(true);
+
+  supervisorPollingTimer = setInterval(() => {
+    loadSupervisorJobs(false);
+  }, 3000);
 });

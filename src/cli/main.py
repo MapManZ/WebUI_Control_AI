@@ -100,10 +100,58 @@ def cmd_submit(args) -> int:
 def cmd_run_job(args) -> int:
     sup = _supervisor(args)
     try:
-        if args.contract:
-            c = _load_json(args.contract)
-            if sup.db.get_contract_row(c["job_id"]) is None:
-                sup.submit_contract(c, canonical_root=args.root, protected_paths=args.protect or [])
+        cli_model = getattr(args, "model", None)
+        loaded_contract = _load_json(args.contract) if args.contract else None
+        if loaded_contract is not None and str(loaded_contract.get("job_id") or "") != args.job:
+            from src.orchestra.supervisor import ContractRejected
+
+            raise ContractRejected(
+                f"--contract job_id {loaded_contract.get('job_id')!r} does not match --job {args.job!r}"
+            )
+        if cli_model is not None:
+            from src.orchestra.supervisor import ContractRejected
+            from src.workers.cli_harness_worker import (
+                _resolve_provider_model_id,
+                load_harness_config,
+                validate_model_policy,
+            )
+
+            if not isinstance(cli_model, str) or not cli_model.strip():
+                raise ContractRejected("CLI --model must be a non-empty string")
+            ok_m, cli_res, err_m = validate_model_policy(cli_model, role="worker")
+            if not ok_m:
+                raise ContractRejected(err_m or f"Invalid model: {cli_model}")
+
+            crow = sup.db.get_contract_row(args.job)
+            if crow is not None:
+                contract_dict = json.loads(crow["contract_json"])
+            elif loaded_contract is not None:
+                contract_dict = loaded_contract
+            else:
+                raise KeyError(f"Unknown job: {args.job}")
+
+            sealed_model = contract_dict.get("model")
+            if not sealed_model or not str(sealed_model).strip():
+                raise ContractRejected(
+                    f"Contract for {args.job} does not seal a model; refusing runtime --model override {cli_model!r}"
+                )
+            ok_s, sealed_res, _ = validate_model_policy(str(sealed_model), role="worker")
+            h_cfg = load_harness_config().get(args.worker)
+            cli_prov = _resolve_provider_model_id(args.worker, h_cfg, cli_model, cli_res)
+            sealed_prov = _resolve_provider_model_id(args.worker, h_cfg, str(sealed_model), sealed_res)
+            if (
+                not ok_s
+                or cli_res != sealed_res
+                or cli_prov != sealed_prov
+                or cli_model.strip().lower() != str(sealed_model).strip().lower()
+            ):
+                raise ContractRejected(
+                    f"CLI --model {cli_model!r} conflicts with sealed contract model {sealed_model!r}"
+                )
+
+        if loaded_contract is not None:
+            if sup.db.get_contract_row(loaded_contract["job_id"]) is None:
+                sup.submit_contract(loaded_contract, canonical_root=args.root, protected_paths=args.protect or [])
         if args.approve_by:
             if sup.fsm.state(args.job) == "DRAFT":
                 sup.approve_contract(args.job, args.approve_by)
@@ -261,6 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--protect", action="append")
     r.add_argument("--approve-by")
     r.add_argument("--worker", default="mock", help="mock | antigravity | opencode | hermes | dsh | codex | webui:<provider>")
+    r.add_argument("--model", help="validate requested model against sealed contract (never mutates an approved contract)")
     r.add_argument("--mode", help="mock worker behaviour")
     r.add_argument("--source", help="source dir snapshotted into the sandbox")
     r.add_argument("--include", action="append", help="glob(s) selecting files to snapshot")

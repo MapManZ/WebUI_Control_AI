@@ -60,6 +60,38 @@
       "executable": "%LOCALAPPDATA%\\agy\\bin\\agy.exe",
       "wrapper": "bin\\agy-cli.cmd",
       "version_args": ["--version"],
+      "supported_models": [
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-high",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-argon",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-high"
+      ],
+      "model_id_map": {
+        "gemini-3.8-flash": "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-high": "gemini-3.8-flash-high",
+        "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-medium": "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high": "gemini-4-hydrogen-high",
+        "gemini-4-argon": "gemini-4-argon-medium",
+        "gemini-4-argon-medium": "gemini-4-argon-medium",
+        "gemini-4-argon-high": "gemini-4-argon-high"
+      },
+      "print_args": [
+        "--model",
+        "{model_id}",
+        "--sandbox",
+        "--settings",
+        "{settings_json}",
+        "--print-timeout",
+        "{timeout_seconds}s",
+        "--print={prompt}"
+      ],
       "protocols": ["mcp", "cli"],
       "optional": false,
       "description": "Antigravity developer CLI and MCP server bridge"

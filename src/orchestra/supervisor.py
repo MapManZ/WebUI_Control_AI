@@ -183,6 +183,16 @@ class Supervisor:
         for k in ("max_rework_cycles", "max_infra_retries"):
             if k in c and (not isinstance(c[k], int) or c[k] < 0):
                 errs.append(f"{k} must be a non-negative integer")
+        if "model" in c and c["model"] is not None:
+            if not isinstance(c["model"], str) or not c["model"].strip():
+                errs.append("model must be a non-empty string")
+            else:
+                from src.workers.cli_harness_worker import validate_model_policy
+
+                # Never trust role/override flags embedded inside an untrusted contract
+                ok_m, _, err_m = validate_model_policy(c["model"], role="worker")
+                if not ok_m:
+                    errs.append(err_m or f"invalid model: {c['model']!r}")
         return errs
 
     def submit_contract(self, contract: Any, *, canonical_root: str | None = None,
@@ -382,13 +392,40 @@ class Supervisor:
         w_out = (getattr(wr, "stdout", "") or "") + "\n" + (getattr(wr, "stderr", "") or "")
         leaked = contains_secret(w_out)
         leak_blocks = leaked and contract.get("disallow_secret_leak", True)
+        wr_meta = getattr(wr, "metadata", None)
+        if not isinstance(wr_meta, dict):
+            wr_meta = {}
+
+        def _safe_str_or_none(val: Any) -> str | None:
+            return redact(str(val)) if val is not None else None
+
+        denied_raw = wr_meta.get("denied_actions") or []
+        safe_denied = (
+            [redact(str(x)) for x in denied_raw]
+            if isinstance(denied_raw, (list, tuple))
+            else [redact(str(denied_raw))]
+        )
+        safe_metadata = {
+            "model_requested": _safe_str_or_none(
+                wr_meta.get("model_requested") if "model_requested" in wr_meta else contract.get("model")
+            ),
+            "model_resolved": _safe_str_or_none(wr_meta.get("model_resolved") or wr_meta.get("model")),
+            "model_provider_id": _safe_str_or_none(wr_meta.get("model_provider_id")),
+            "model_selection_verified": bool(wr_meta.get("model_selection_verified", False)),
+            "cli_version": _safe_str_or_none(wr_meta.get("cli_version")),
+            "denied_actions": safe_denied,
+            "permission_grant_rejected": bool(wr_meta.get("permission_grant_rejected", False)),
+            "scope_violation": bool(wr_meta.get("scope_violation", False)),
+            "role": _safe_str_or_none(wr_meta.get("role")),
+        }
         (evidence_dir / "worker_result.json").write_text(json.dumps({
             "status": worker_status, "exit_code": getattr(wr, "exit_code", None),
             "claimed_changed_files": list(getattr(wr, "changed_files", []) or []),
             "stdout": redact(getattr(wr, "stdout", "") or "")[-20000:],
             "stderr": redact(getattr(wr, "stderr", "") or "")[-20000:],
-            "exception": f"{type(worker_exc).__name__}: {worker_exc}" if worker_exc else None,
+            "exception": redact(f"{type(worker_exc).__name__}: {worker_exc}") if worker_exc else None,
             "secret_leak_detected": leaked,
+            "metadata": safe_metadata,
         }, indent=2), encoding="utf-8")
         st.update(wr=wr, worker_status=worker_status)
         self.fsm.update_attempt(attempt_id, worker_status=worker_status)

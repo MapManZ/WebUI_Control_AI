@@ -8,10 +8,12 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from src.cli.doctor import ensure_healthy_tempdir
+from src.qa.runner import redact
 from src.sandbox.manifest_hasher import build_manifest, changed_paths, diff_manifests
-from src.sandbox.path_guard import PathPolicy
+from src.sandbox.path_guard import PathPolicy, PathViolation, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import validate_sandbox_dir
 from src.workers.base import (
     WorkerAdapter,
@@ -89,13 +91,20 @@ DEFAULT_MODEL_POLICY: Dict[str, Any] = {
 MODEL_ALIASES: Dict[str, str] = {
     "gemini 3.8 flash": "gemini-3.8-flash",
     "gemini-3.8-flash": "gemini-3.8-flash",
+    "gemini-3.8-flash-medium": "gemini-3.8-flash",
+    "gemini-3.8-flash-high": "gemini-3.8-flash",
     "gemini 4 hydrogen": "gemini-4-hydrogen",
     "gemini-4-hydrogen": "gemini-4-hydrogen",
+    "gemini-4-hydrogen-medium": "gemini-4-hydrogen",
+    "gemini-4-hydrogen-high": "gemini-4-hydrogen",
     "claude sonnet 5.5": "claude-sonnet-5.5",
     "claude-sonnet-5.5": "claude-sonnet-5.5",
     "gemini 4 argon": "gemini-4-argon",
     "gemini-4-argon": "gemini-4-argon",
     "gemini-4-argon (review-only)": "gemini-4-argon",
+    "gemini-4-argon-medium": "gemini-4-argon",
+    "gemini-4-argon-high": "gemini-4-argon",
+    "gemini-4-argon-low": "gemini-4-argon",
 }
 
 DEFAULT_HARNESSES: Dict[str, Dict[str, Any]] = {
@@ -104,6 +113,38 @@ DEFAULT_HARNESSES: Dict[str, Dict[str, Any]] = {
         "executable": r"%LOCALAPPDATA%\agy\bin\agy.exe",
         "wrapper": r"bin\agy-cli.cmd",
         "version_args": ["--version"],
+        "supported_models": [
+            "gemini-3.8-flash",
+            "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-high",
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-argon",
+            "gemini-4-argon-medium",
+            "gemini-4-argon-high",
+        ],
+        "model_id_map": {
+            "gemini-3.8-flash": "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
+            "gemini-3.8-flash-high": "gemini-3.8-flash-high",
+            "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-medium": "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high": "gemini-4-hydrogen-high",
+            "gemini-4-argon": "gemini-4-argon-medium",
+            "gemini-4-argon-medium": "gemini-4-argon-medium",
+            "gemini-4-argon-high": "gemini-4-argon-high",
+        },
+        "print_args": [
+            "--model",
+            "{model_id}",
+            "--sandbox",
+            "--settings",
+            "{settings_json}",
+            "--print-timeout",
+            "{timeout_seconds}s",
+            "--print={prompt}",
+        ],
         "protocols": ["mcp", "cli"],
         "optional": False,
     },
@@ -224,6 +265,16 @@ def validate_model_policy(
 
     rules = policy.get("rules", {})
     reviewer_only = set(policy.get("reviewer_merge_only_models", []))
+    allowed_worker_models = set(policy.get("allowed_worker_models", []))
+    known_models = set(models.keys()) | allowed_worker_models | reviewer_only | set(rules.keys())
+
+    if resolved_model not in known_models:
+        return (
+            False,
+            resolved_model,
+            f"Policy block: unsupported or unknown model '{resolved_model}'",
+        )
+
     model_meta = models.get(resolved_model, {})
 
     if resolved_model in reviewer_only or model_meta.get("allow_worker_execution") is False or resolved_model in rules:
@@ -233,6 +284,13 @@ def validate_model_policy(
         if not allow_worker and norm_role not in allowed_roles:
             msg = str(rule.get("block_message") or ARGON_BLOCK_MESSAGE)
             return False, resolved_model, msg
+
+    if norm_role == "worker" and allowed_worker_models and resolved_model not in allowed_worker_models:
+        return (
+            False,
+            resolved_model,
+            f"Policy block: model '{resolved_model}' is not permitted for worker execution",
+        )
 
     return True, resolved_model, None
 
@@ -473,6 +531,284 @@ def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None) ->
         }
 
 
+_AGY_DENIAL_PATTERNS: Tuple[str, ...] = (
+    "auto-denied",
+    'required the "write_file" permission',
+    'required the "edit_file" permission',
+    "jetski: no output produced",
+    "permission denied",
+    "tool execution denied",
+)
+_REQUIRED_PERMISSION_RE = re.compile(r'required the\s+"[^"]+"\s+permission', re.IGNORECASE)
+_CANONICAL_DISPLAY_ALIASES: Dict[str, str] = {
+    "gemini 3.8 flash": "gemini-3.8-flash",
+    "gemini 4 hydrogen": "gemini-4-hydrogen",
+    "claude sonnet 5.5": "claude-sonnet-5.5",
+    "gemini 4 argon": "gemini-4-argon",
+    "gemini-4-argon (review-only)": "gemini-4-argon",
+}
+
+
+def _resolve_provider_model_id(
+    harness_name: str,
+    harness_cfg: Optional[Dict[str, Any]],
+    requested_model: Optional[str],
+    resolved_model: str,
+) -> str:
+    """Resolve the concrete provider model ID for a harness without silent fallback."""
+    model_id_map = (harness_cfg or {}).get("model_id_map") or {}
+    req_raw = str(requested_model).strip().lower() if isinstance(requested_model, str) and requested_model.strip() else ""
+    req_canon = _CANONICAL_DISPLAY_ALIASES.get(req_raw, req_raw)
+    if req_canon:
+        if req_canon in model_id_map:
+            return str(model_id_map[req_canon])
+        # Never silently downgrade an explicit concrete variant (e.g., -high or -low) to default -medium
+        if req_canon != resolved_model.lower():
+            return req_canon
+    if resolved_model in model_id_map:
+        return str(model_id_map[resolved_model])
+    if harness_name == "antigravity":
+        if resolved_model == "gemini-4-hydrogen":
+            return "gemini-4-hydrogen-medium"
+        if resolved_model == "gemini-3.8-flash":
+            return "gemini-3.8-flash-medium"
+    return resolved_model
+
+
+def _validate_agy_allowed_write_paths(
+    raw_awp: Any,
+    sandbox: Path,
+    forbidden_write_roots: Optional[List[str]] = None,
+) -> Tuple[bool, List[str], Optional[str], Optional[str]]:
+    """Fail-closed validation of allowed_write_paths into exact write_file(<rel>) rules for AGY."""
+    if raw_awp is None:
+        return True, [], None, None
+    if not isinstance(raw_awp, (list, tuple)):
+        return False, [], repr(raw_awp), "allowed_write_paths must be a list"
+    rules: List[str] = []
+    for raw_path in raw_awp:
+        if not isinstance(raw_path, str):
+            return False, [], repr(raw_path), "allowed_write_paths entry must be a string"
+        if raw_path != raw_path.strip():
+            return False, [], raw_path, "leading or trailing whitespace is not allowed in path entry"
+        if not raw_path:
+            return False, [], raw_path, "empty path entry"
+        if raw_path.endswith(("/", "\\")):
+            return False, [], raw_path, "trailing slash / directory permission grant is not supported"
+        raw_parts = raw_path.replace("\\", "/").split("/")
+        if any(seg in ("", ".", "..") for seg in raw_parts):
+            return False, [], raw_path, "dot, empty, or parent-traversal path segments are not allowed"
+        if any(ch in raw_path for ch in "*?[](){}"):
+            return False, [], raw_path, "glob or bracket/paren characters are not allowed in AGY file grants"
+        if ":" in raw_path:
+            return False, [], raw_path, "colon / drive / alternate data stream is not allowed"
+        try:
+            safe_rel = validate_relative_path(raw_path, allow_glob=False)
+            resolved_target = resolve_in_root(sandbox, safe_rel, must_exist=False)
+        except PathViolation as exc:
+            return False, [], raw_path, f"{exc.code}: {exc.detail}"
+        if resolved_target.exists() and resolved_target.is_dir():
+            return False, [], raw_path, "directory path cannot be granted as an exact file rule"
+        rules.append(f"write_file({safe_rel})")
+    if rules:
+        try:
+            policy = PathPolicy(
+                list(raw_awp),
+                list(forbidden_write_roots or []),
+                sandbox_root=sandbox,
+                workspace_root=REPO_ROOT,
+            )
+            for raw_path in raw_awp:
+                viols = policy.check_path(raw_path, sandbox)
+                if viols:
+                    v0 = viols[0]
+                    return False, [], raw_path, f"{v0['code']}: {v0['detail']}"
+        except PathViolation as exc:
+            return False, [], repr(raw_awp), f"{exc.code}: {exc.detail}"
+    return True, rules, None, None
+
+
+def _inspect_json_payload(
+    parsed: Dict[str, Any],
+    *,
+    harness_name: str,
+    changed: List[str],
+    expected_model_ids: set[str],
+    denied_actions: List[str],
+    reasons: List[str],
+) -> Tuple[bool, bool, bool]:
+    """Inspect a parsed JSON output dict for denials, errors, non-success status, empty response, or model mismatch."""
+    failed = False
+    model_mismatch = False
+    json_confirmed_model = False
+
+    for key in ("denied_actions", "permission_denials"):
+        val = parsed.get(key)
+        if isinstance(val, list) and val:
+            for item in val:
+                denied_actions.append(item if isinstance(item, str) else json.dumps(item, ensure_ascii=False))
+            failed = True
+            reasons.append(f"{key} reported in JSON output")
+        elif val and not isinstance(val, list):
+            denied_actions.append(str(val))
+            failed = True
+            reasons.append(f"{key} reported in JSON output")
+    if parsed.get("errors"):
+        failed = True
+        reasons.append("errors reported in JSON output")
+    if parsed.get("error"):
+        failed = True
+        reasons.append("error reported in JSON output")
+    if parsed.get("is_error") is True:
+        failed = True
+        reasons.append("is_error=true reported in JSON output")
+    if "status" in parsed:
+        st_val = str(parsed.get("status", "")).strip().upper()
+        if st_val not in {"SUCCESS", "OK", "COMPLETED"}:
+            failed = True
+            reasons.append(f"non-success status={st_val or '<empty>'} reported in JSON output")
+    reported_model = parsed.get("model") or parsed.get("effective_model") or parsed.get("model_id")
+    if isinstance(reported_model, str) and reported_model.strip():
+        if reported_model.strip().lower() in expected_model_ids:
+            json_confirmed_model = True
+        else:
+            failed = True
+            model_mismatch = True
+            reasons.append(f"effective model mismatch: reported {reported_model!r}")
+    if harness_name == "antigravity" and not changed:
+        text_keys = ("response", "result", "output", "content", "text", "message")
+        has_nonempty_text = any(
+            parsed.get(k) not in (None, "", [], {}) and bool(str(parsed.get(k)).strip())
+            for k in text_keys
+        )
+        if not has_nonempty_text:
+            failed = True
+            reasons.append("antigravity JSON output lacks non-empty response text with no workspace changes")
+
+    return failed, model_mismatch, json_confirmed_model
+
+
+def _inspect_parsed_json(
+    parsed: Any,
+    *,
+    harness_name: str,
+    changed: List[str],
+    expected_model_ids: set[str],
+    denied_actions: List[str],
+    reasons: List[str],
+) -> Tuple[bool, bool, bool]:
+    """Inspect a parsed JSON dict or list of dicts via _inspect_json_payload."""
+    failed = False
+    model_mismatch = False
+    json_confirmed_model = False
+    if isinstance(parsed, dict):
+        return _inspect_json_payload(
+            parsed,
+            harness_name=harness_name,
+            changed=changed,
+            expected_model_ids=expected_model_ids,
+            denied_actions=denied_actions,
+            reasons=reasons,
+        )
+    if isinstance(parsed, list):
+        if not parsed and harness_name == "antigravity" and not changed:
+            failed = True
+            reasons.append("empty JSON array output from CLI")
+        for item in parsed:
+            if isinstance(item, dict):
+                f_j, mm_j, jcm_j = _inspect_json_payload(
+                    item,
+                    harness_name=harness_name,
+                    changed=changed,
+                    expected_model_ids=expected_model_ids,
+                    denied_actions=denied_actions,
+                    reasons=reasons,
+                )
+                failed = failed or f_j
+                model_mismatch = model_mismatch or mm_j
+                json_confirmed_model = json_confirmed_model or jcm_j
+    return failed, model_mismatch, json_confirmed_model
+
+
+def _detect_agy_soft_denial_and_failures(
+    harness_name: str,
+    stdout_text: str,
+    stderr_text: str,
+    changed: List[str],
+    expected_model_ids: set[str],
+) -> Tuple[bool, List[str], Optional[str], bool, bool]:
+    """Detect structured or unstructured soft denials, errors, empty output, or model mismatches."""
+    denied_actions: List[str] = []
+    reasons: List[str] = []
+    failed = False
+    model_mismatch = False
+    json_confirmed_model = False
+
+    stripped_out = stdout_text.strip()
+    if stripped_out.startswith("{") or stripped_out.startswith("["):
+        try:
+            parsed = json.loads(stripped_out)
+        except Exception:
+            failed = True
+            reasons.append("malformed JSON output from CLI")
+            parsed = None
+        if parsed is not None:
+            f_j, mm_j, jcm_j = _inspect_parsed_json(
+                parsed,
+                harness_name=harness_name,
+                changed=changed,
+                expected_model_ids=expected_model_ids,
+                denied_actions=denied_actions,
+                reasons=reasons,
+            )
+            failed = failed or f_j
+            model_mismatch = model_mismatch or mm_j
+            json_confirmed_model = json_confirmed_model or jcm_j
+    elif stripped_out:
+        # Also inspect any JSON object/array lines embedded after a text preamble (e.g. NDJSON / trailing JSON)
+        for line in stripped_out.splitlines():
+            ls = line.strip()
+            if ls.startswith("{") or ls.startswith("["):
+                try:
+                    line_obj = json.loads(ls)
+                except Exception:
+                    failed = True
+                    reasons.append("malformed JSON line in CLI output")
+                    continue
+                f_j, mm_j, jcm_j = _inspect_parsed_json(
+                    line_obj,
+                    harness_name=harness_name,
+                    changed=changed,
+                    expected_model_ids=expected_model_ids,
+                    denied_actions=denied_actions,
+                    reasons=reasons,
+                )
+                failed = failed or f_j
+                model_mismatch = model_mismatch or mm_j
+                json_confirmed_model = json_confirmed_model or jcm_j
+
+    combined_text = f"{stdout_text}\n{stderr_text}"
+    combined_lower = combined_text.lower()
+    for pat in _AGY_DENIAL_PATTERNS:
+        if pat in combined_lower:
+            failed = True
+            if pat not in denied_actions:
+                denied_actions.append(pat)
+            reasons.append(f"denial signal detected: {pat}")
+    for m in _REQUIRED_PERMISSION_RE.finditer(combined_text):
+        matched = m.group(0).lower()
+        failed = True
+        if matched not in denied_actions:
+            denied_actions.append(matched)
+        reasons.append(f"denial signal detected: {matched}")
+
+    if harness_name == "antigravity" and not stripped_out and not changed:
+        failed = True
+        reasons.append("antigravity produced empty stdout with no workspace changes")
+
+    return failed, denied_actions, ("; ".join(reasons) if reasons else None), model_mismatch, json_confirmed_model
+
+
 class CLIHarnessWorker(WorkerAdapter):
     """WorkerAdapter implementation for local CLI agent harnesses."""
 
@@ -510,12 +846,6 @@ class CLIHarnessWorker(WorkerAdapter):
 
     def start(self, job_contract: Any, sandbox_dir: str, attempt_id: str, **kwargs: Any) -> WorkerResult:
         start_time = time.time()
-        sandbox = validate_sandbox_dir(
-            sandbox_dir,
-            workspace_root=REPO_ROOT,
-            require_sandbox_subroot=True,
-            create=True,
-        )
 
         if hasattr(job_contract, "to_dict"):
             c_dict = job_contract.to_dict()
@@ -524,15 +854,75 @@ class CLIHarnessWorker(WorkerAdapter):
         else:
             c_dict = vars(job_contract) if hasattr(job_contract, "__dict__") else {}
 
-        harness_name = kwargs.get("harness_name") or c_dict.get("harness_name") or self.harness_name
         job_id = str(c_dict.get("job_id", kwargs.get("job_id", "cli-job-001")))
-        goal = str(c_dict.get("goal", kwargs.get("prompt", "Execute task")))
+
+        # Healthy tempdir MUST be initialized before validate_sandbox_dir / tempfile probes (AC-17)
+        temp_info = ensure_healthy_tempdir(REPO_ROOT)
+        if not temp_info.get("ok"):
+            duration_ms = int((time.time() - start_time) * 1000)
+            return WorkerResult(
+                job_id=job_id,
+                attempt_id=attempt_id,
+                worker_type=f"cli_{self.harness_name}",
+                status=STATUS_FAILED,
+                exit_code=1,
+                duration_ms=duration_ms,
+                stdout="",
+                stderr=f"Healthy temp directory unavailable: {temp_info.get('error') or 'unknown error'}",
+                metadata={
+                    "model_requested": None,
+                    "model_resolved": None,
+                    "model_provider_id": None,
+                    "model_selection_verified": False,
+                    "cli_version": None,
+                    "temp_fallback_used": bool(temp_info.get("fallback_used")),
+                    "effective_temp": temp_info.get("effective_temp"),
+                },
+            )
+
+        sandbox = validate_sandbox_dir(
+            sandbox_dir,
+            workspace_root=REPO_ROOT,
+            require_sandbox_subroot=True,
+            create=True,
+        )
+
+        for h_val in (
+            kwargs.get("harness_name") if "harness_name" in kwargs else None,
+            c_dict.get("harness_name") if "harness_name" in c_dict else None,
+        ):
+            if h_val is not None and (not isinstance(h_val, str) or h_val.strip() != self.harness_name):
+                duration_ms = int((time.time() - start_time) * 1000)
+                return WorkerResult(
+                    job_id=job_id,
+                    attempt_id=attempt_id,
+                    worker_type=f"cli_{self.harness_name}",
+                    status=STATUS_FAILED,
+                    exit_code=1,
+                    duration_ms=duration_ms,
+                    stdout="",
+                    stderr=(
+                        f"Harness mismatch: worker is configured for {self.harness_name!r}, "
+                        f"cannot execute requested harness {h_val!r}"
+                    ),
+                    metadata={
+                        "model_requested": None,
+                        "model_resolved": None,
+                        "model_provider_id": None,
+                        "model_selection_verified": False,
+                        "cli_version": None,
+                        "harness_mismatch": True,
+                    },
+                )
+
+        harness_name = self.harness_name
+        harness_cfg = self.harnesses.get(harness_name)
+
         raw_timeout_val = c_dict.get("timeout_seconds")
         if raw_timeout_val is None:
             raw_timeout_val = kwargs.get("timeout_seconds")
         raw_timeout = int(raw_timeout_val if raw_timeout_val is not None else 180)
         timeout_seconds = max(1, min(3600, raw_timeout))
-        requested_model = kwargs.get("model") or c_dict.get("model")
 
         # Never trust caller-supplied role="reviewer" unless internal trusted adapter flag is set
         if kwargs.get("_trusted_reviewer_adapter") is True:
@@ -540,11 +930,118 @@ class CLIHarnessWorker(WorkerAdapter):
         else:
             requested_role = "worker"
 
+        contract_model_present = "model" in c_dict and c_dict["model"] is not None
+        contract_model_raw = c_dict.get("model")
+        kw_model_present = "model" in kwargs and kwargs["model"] is not None
+        kw_model_raw = kwargs.get("model")
+
+        def _make_meta(
+            *,
+            model_requested: Optional[str],
+            model_resolved: str,
+            model_provider_id: str,
+            model_selection_verified: bool,
+            cli_version: str = "",
+            denied_actions: Optional[List[str]] = None,
+            extra: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            meta: Dict[str, Any] = {
+                "model": model_resolved,
+                "model_requested": model_requested,
+                "model_resolved": model_resolved,
+                "model_provider_id": model_provider_id,
+                "model_selection_verified": bool(model_selection_verified),
+                "cli_version": cli_version,
+                "denied_actions": list(denied_actions or []),
+                "role": requested_role,
+            }
+            if extra:
+                meta.update(extra)
+            return meta
+
+        if contract_model_present and (not isinstance(contract_model_raw, str) or not contract_model_raw.strip()):
+            duration_ms = int((time.time() - start_time) * 1000)
+            return WorkerResult(
+                job_id=job_id,
+                attempt_id=attempt_id,
+                worker_type=f"cli_{harness_name}",
+                status=STATUS_BLOCKED_TOOL_UNAVAILABLE,
+                exit_code=1,
+                duration_ms=duration_ms,
+                stdout="",
+                stderr="Policy block: contract 'model' must be a non-empty string",
+                metadata=_make_meta(
+                    model_requested="",
+                    model_resolved="",
+                    model_provider_id="",
+                    model_selection_verified=False,
+                    extra={"policy_blocked": True},
+                ),
+            )
+
+        if kw_model_present and (not isinstance(kw_model_raw, str) or not kw_model_raw.strip()):
+            duration_ms = int((time.time() - start_time) * 1000)
+            return WorkerResult(
+                job_id=job_id,
+                attempt_id=attempt_id,
+                worker_type=f"cli_{harness_name}",
+                status=STATUS_BLOCKED_TOOL_UNAVAILABLE,
+                exit_code=1,
+                duration_ms=duration_ms,
+                stdout="",
+                stderr="Policy block: runtime 'model' must be a non-empty string",
+                metadata=_make_meta(
+                    model_requested="",
+                    model_resolved="",
+                    model_provider_id="",
+                    model_selection_verified=False,
+                    extra={"policy_blocked": True},
+                ),
+            )
+
+        # Contract-Sealed Model Immutability (AC-03): reject runtime override conflicting with contract["model"]
+        if contract_model_present and kw_model_present:
+            _, c_res, _ = validate_model_policy(contract_model_raw, role=requested_role, config_path=self.config_path)
+            _, k_res, _ = validate_model_policy(kw_model_raw, role=requested_role, config_path=self.config_path)
+            c_prov = _resolve_provider_model_id(harness_name, harness_cfg, contract_model_raw, c_res)
+            k_prov = _resolve_provider_model_id(harness_name, harness_cfg, kw_model_raw, k_res)
+            if (
+                c_res != k_res
+                or c_prov != k_prov
+                or contract_model_raw.strip().lower() != kw_model_raw.strip().lower()
+            ):
+                duration_ms = int((time.time() - start_time) * 1000)
+                return WorkerResult(
+                    job_id=job_id,
+                    attempt_id=attempt_id,
+                    worker_type=f"cli_{harness_name}",
+                    status=STATUS_FAILED,
+                    exit_code=1,
+                    duration_ms=duration_ms,
+                    stdout="",
+                    stderr=(
+                        f"Policy block: runtime model override {kw_model_raw!r} conflicts with "
+                        f"contract-sealed model {contract_model_raw!r}"
+                    ),
+                    metadata=_make_meta(
+                        model_requested=contract_model_raw.strip(),
+                        model_resolved=c_res,
+                        model_provider_id=c_prov,
+                        model_selection_verified=False,
+                        extra={"policy_blocked": True, "model_override_rejected": True},
+                    ),
+                )
+
+        requested_model = contract_model_raw if contract_model_present else (kw_model_raw if kw_model_present else None)
+        model_requested = requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None
+
         allowed, resolved_model, policy_error = validate_model_policy(
             requested_model,
             role=requested_role,
             config_path=self.config_path,
         )
+        model_provider_id = _resolve_provider_model_id(harness_name, harness_cfg, model_requested, resolved_model)
+
         if not allowed:
             duration_ms = int((time.time() - start_time) * 1000)
             return WorkerResult(
@@ -556,16 +1053,85 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout="",
                 stderr=policy_error or ARGON_BLOCK_MESSAGE,
-                metadata={
-                    "policy_blocked": True,
-                    "policy_error": policy_error or ARGON_BLOCK_MESSAGE,
-                    "model": resolved_model,
-                    "role": requested_role,
-                },
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    extra={
+                        "policy_blocked": True,
+                        "policy_error": policy_error or ARGON_BLOCK_MESSAGE,
+                    },
+                ),
             )
 
-        harness_cfg = self.harnesses.get(harness_name)
+        harness_supported = (harness_cfg or {}).get("supported_models")
+        if isinstance(harness_supported, list) and harness_supported:
+            supported_lower = {str(m).strip().lower() for m in harness_supported}
+            req_canon = (
+                _CANONICAL_DISPLAY_ALIASES.get(model_requested.lower(), model_requested.lower())
+                if model_requested
+                else resolved_model.lower()
+            )
+            model_id_map = (harness_cfg or {}).get("model_id_map") or {}
+            map_keys_lower = {str(k).strip().lower() for k in model_id_map.keys()} if isinstance(model_id_map, dict) else set()
+            if (
+                req_canon not in supported_lower
+                or model_provider_id.lower() not in supported_lower
+                or (map_keys_lower and req_canon not in map_keys_lower)
+            ):
+                duration_ms = int((time.time() - start_time) * 1000)
+                err_msg = (
+                    f"Policy block: model '{model_requested or resolved_model}' is not supported by "
+                    f"harness '{harness_name}'"
+                )
+                return WorkerResult(
+                    job_id=job_id,
+                    attempt_id=attempt_id,
+                    worker_type=f"cli_{harness_name}",
+                    status=STATUS_BLOCKED_TOOL_UNAVAILABLE,
+                    exit_code=1,
+                    duration_ms=duration_ms,
+                    stdout="",
+                    stderr=err_msg,
+                    metadata=_make_meta(
+                        model_requested=model_requested,
+                        model_resolved=resolved_model,
+                        model_provider_id=model_provider_id,
+                        model_selection_verified=False,
+                        extra={"policy_blocked": True, "policy_error": err_msg},
+                    ),
+                )
+
+        if "goal" in c_dict:
+            raw_goal = c_dict.get("goal")
+        elif "prompt" in kwargs:
+            raw_goal = kwargs.get("prompt")
+        else:
+            raw_goal = "Execute task"
+        if not isinstance(raw_goal, str) or not raw_goal.strip():
+            duration_ms = int((time.time() - start_time) * 1000)
+            return WorkerResult(
+                job_id=job_id,
+                attempt_id=attempt_id,
+                worker_type=f"cli_{harness_name}",
+                status=STATUS_FAILED,
+                exit_code=1,
+                duration_ms=duration_ms,
+                stdout="",
+                stderr="Policy block: malformed or empty goal",
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    extra={"policy_blocked": True},
+                ),
+            )
+        goal = raw_goal
+
         probe = probe_harness(harness_name, harness_cfg)
+        cli_version = str(probe.get("version") or "")
         if not probe.get("available"):
             duration_ms = int((time.time() - start_time) * 1000)
             return WorkerResult(
@@ -577,7 +1143,14 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout="",
                 stderr=f"Tool unavailable: {probe.get('error', 'Binary not found')}",
-                metadata={"probe": probe, "model": resolved_model, "role": requested_role},
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={"probe": probe},
+                ),
             )
 
         resolved_exe = str(probe["executable"])
@@ -602,10 +1175,55 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout="",
                 stderr=f"Policy block: {exc}",
-                metadata={"policy_blocked": True, "model": resolved_model, "role": requested_role},
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={"policy_blocked": True},
+                ),
             )
 
+        # Fail-Closed AGY Permission Grants (AC-04) before building env/spawning agy.exe
+        agy_allow_rules: List[str] = []
+        if harness_name == "antigravity":
+            ok_awp, agy_allow_rules, bad_path, awp_err = _validate_agy_allowed_write_paths(
+                c_dict.get("allowed_write_paths"),
+                sandbox,
+                forbidden_write_roots=list(c_dict.get("forbidden_write_roots") or []),
+            )
+            if not ok_awp:
+                duration_ms = int((time.time() - start_time) * 1000)
+                return WorkerResult(
+                    job_id=job_id,
+                    attempt_id=attempt_id,
+                    worker_type=f"cli_{harness_name}",
+                    status=STATUS_FAILED,
+                    exit_code=1,
+                    duration_ms=duration_ms,
+                    stdout="",
+                    stderr=f"Permission grant rejected for allowed_write_paths entry {bad_path!r}: {awp_err}",
+                    metadata=_make_meta(
+                        model_requested=model_requested,
+                        model_resolved=resolved_model,
+                        model_provider_id=model_provider_id,
+                        model_selection_verified=False,
+                        cli_version=cli_version,
+                        extra={
+                            "permission_grant_rejected": True,
+                            "rejected_path": bad_path,
+                        },
+                    ),
+                )
+
+        # Safe env with healthy temp dir fallback to .runtime/tmp (AC-17)
         env = os.environ.copy()
+        if temp_info.get("effective_temp"):
+            eff_temp = str(temp_info["effective_temp"])
+            env["TMPDIR"] = eff_temp
+            env["TEMP"] = eff_temp
+            env["TMP"] = eff_temp
         env["ORCHESTRA_MODEL"] = resolved_model
         env["ORCHESTRA_ENFORCED_MODEL"] = resolved_model
         env["ORCHESTRA_ROLE"] = requested_role
@@ -632,7 +1250,30 @@ class CLIHarnessWorker(WorkerAdapter):
         elif harness_name == "opencode":
             cmd = [resolved_exe, "--prompt", goal, "--standalone", str(sandbox)]
         elif harness_name == "antigravity":
-            cmd = [resolved_exe, "eval", goal]
+            agy_settings = json.dumps({"permissions": {"allow": agy_allow_rules}})
+            print_args_tpl = (harness_cfg or {}).get("print_args") or [
+                "--model",
+                "{model_id}",
+                "--sandbox",
+                "--settings",
+                "{settings_json}",
+                "--print-timeout",
+                "{timeout_seconds}s",
+                "--print={prompt}",
+            ]
+            replacements = {
+                "{model_id}": model_provider_id,
+                "{settings_json}": agy_settings,
+                "{timeout_seconds}": str(timeout_seconds),
+                "{prompt}": goal,
+                "{sandbox}": str(sandbox),
+            }
+            tpl_re = re.compile(r"\{(?:model_id|settings_json|timeout_seconds|prompt|sandbox)\}")
+            expanded_agy_args: List[str] = [
+                tpl_re.sub(lambda m: replacements[m.group(0)], str(arg_tpl))
+                for arg_tpl in print_args_tpl
+            ]
+            cmd = [resolved_exe, *expanded_agy_args]
         else:
             template = (harness_cfg or {}).get("run_args_template", ["--prompt", "{prompt}"])
             expanded = []
@@ -641,11 +1282,16 @@ class CLIHarnessWorker(WorkerAdapter):
             cmd = [resolved_exe, *expanded]
 
         model_flag = (harness_cfg or {}).get("model_flag")
-        if model_flag and isinstance(model_flag, str):
+        if model_flag and isinstance(model_flag, str) and harness_name != "antigravity":
             cmd.extend([model_flag, resolved_model])
 
         try:
             _validate_safe_argv(cmd, uses_cmd_wrapper=uses_cmd_wrapper)
+            if harness_name == "antigravity":
+                if "--dangerously-skip-permissions" in cmd or "eval" in cmd[1:]:
+                    raise ValueError("forbidden antigravity CLI flag")
+                if not any(isinstance(a, str) and a.startswith("--print=") and len(a) > len("--print=") and a[len("--print="):].strip() for a in cmd[1:]):
+                    raise ValueError("antigravity requires non-empty --print=<goal> argument")
         except ValueError as exc:
             duration_ms = int((time.time() - start_time) * 1000)
             return WorkerResult(
@@ -657,9 +1303,20 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout="",
                 stderr=f"Policy block: {exc}",
-                metadata={"policy_blocked": True, "model": resolved_model, "role": requested_role},
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={"policy_blocked": True},
+                ),
             )
 
+        safe_cmd = [
+            "--print=[REDACTED_PROMPT]" if str(x).startswith("--print=") else redact(str(x))
+            for x in cmd
+        ]
         pre_manifest = build_manifest(sandbox, exclude_dirs=(), exclude_suffixes=())
 
         try:
@@ -684,6 +1341,14 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout="",
                 stderr=f"Failed to start CLI process: {e}",
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={"command": safe_cmd, "probe": probe},
+                ),
             )
 
         try:
@@ -705,6 +1370,14 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout=stdout or "",
                 stderr=stderr or "CLI harness timed out.",
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={"command": safe_cmd, "probe": probe},
+                ),
             )
         finally:
             self._active_procs.pop(attempt_id, None)
@@ -721,19 +1394,54 @@ class CLIHarnessWorker(WorkerAdapter):
                 duration_ms=duration_ms,
                 stdout=stdout or "",
                 stderr=stderr or "Cancelled by operator.",
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={"command": safe_cmd, "probe": probe},
+                ),
             )
 
         post_manifest = build_manifest(sandbox, exclude_dirs=(), exclude_suffixes=())
         changed = changed_paths(diff_manifests(pre_manifest, post_manifest))
 
         awp = c_dict.get("allowed_write_paths")
-        if awp and changed:
-            policy = PathPolicy(
-                list(awp),
-                list(c_dict.get("forbidden_write_roots") or []),
-                sandbox_root=sandbox,
-            )
-            pol = policy.check_changed(changed, sandbox)
+        if awp is not None and changed:
+            try:
+                policy = PathPolicy(
+                    list(awp),
+                    list(c_dict.get("forbidden_write_roots") or []),
+                    sandbox_root=sandbox,
+                    workspace_root=REPO_ROOT,
+                )
+                pol = policy.check_changed(changed, sandbox)
+            except PathViolation as exc:
+                return WorkerResult(
+                    job_id=job_id,
+                    attempt_id=attempt_id,
+                    worker_type=f"cli_{harness_name}",
+                    status=STATUS_FAILED,
+                    changed_files=changed,
+                    stdout=stdout or "",
+                    stderr=((stderr or "") + f"\nScope violation: {exc.code}: {exc.detail}").strip(),
+                    exit_code=1,
+                    duration_ms=duration_ms,
+                    metadata=_make_meta(
+                        model_requested=model_requested,
+                        model_resolved=resolved_model,
+                        model_provider_id=model_provider_id,
+                        model_selection_verified=False,
+                        cli_version=cli_version,
+                        extra={
+                            "command": safe_cmd,
+                            "probe": probe,
+                            "scope_violation": True,
+                            "policy_violations": [{"path": "", "code": exc.code, "detail": exc.detail}],
+                        },
+                    ),
+                )
             if not pol.ok:
                 viol_summary = ", ".join(sorted({f"{v['path']}[{v['code']}]" for v in pol.violations})[:10])
                 return WorkerResult(
@@ -746,26 +1454,66 @@ class CLIHarnessWorker(WorkerAdapter):
                     stderr=((stderr or "") + f"\nScope violation: {viol_summary}").strip(),
                     exit_code=1,
                     duration_ms=duration_ms,
-                    metadata={
-                        "command": cmd,
-                        "probe": probe,
-                        "model": resolved_model,
-                        "role": requested_role,
-                        "scope_violation": True,
-                        "policy_violations": pol.violations,
-                    },
+                    metadata=_make_meta(
+                        model_requested=model_requested,
+                        model_resolved=resolved_model,
+                        model_provider_id=model_provider_id,
+                        model_selection_verified=False,
+                        cli_version=cli_version,
+                        extra={
+                            "command": safe_cmd,
+                            "probe": probe,
+                            "scope_violation": True,
+                            "policy_violations": pol.violations,
+                        },
+                    ),
                 )
 
-        status = STATUS_COMPLETED if exit_code == 0 else STATUS_FAILED
+        stdout_text = stdout or ""
+        stderr_text = stderr or ""
+        expected_ids = {(model_provider_id or resolved_model).lower()} - {""}
+        soft_failed, denied_actions, failure_reason, model_mismatch, json_confirmed_model = (
+            _detect_agy_soft_denial_and_failures(
+                harness_name, stdout_text, stderr_text, changed, expected_ids
+            )
+        )
+        if harness_name != "antigravity" and not denied_actions and not model_mismatch:
+            # Keep non-antigravity behavior unchanged when exit_code == 0 unless JSON explicitly failed
+            if soft_failed and not stdout_text.strip().startswith("{"):
+                soft_failed = False
+                failure_reason = None
+
+        status = STATUS_COMPLETED if (exit_code == 0 and not soft_failed) else STATUS_FAILED
+        model_selection_verified = bool(
+            status == STATUS_COMPLETED
+            and not model_mismatch
+            and json_confirmed_model
+        )
+        final_stderr = stderr_text
+        if soft_failed and failure_reason and not stderr_text.strip():
+            final_stderr = failure_reason
+
         return WorkerResult(
             job_id=job_id,
             attempt_id=attempt_id,
             worker_type=f"cli_{harness_name}",
             status=status,
             changed_files=changed,
-            stdout=stdout or "",
-            stderr=stderr or "",
+            stdout=stdout_text,
+            stderr=final_stderr,
             exit_code=exit_code,
             duration_ms=duration_ms,
-            metadata={"command": cmd, "probe": probe, "model": resolved_model, "role": requested_role},
+            metadata=_make_meta(
+                model_requested=model_requested,
+                model_resolved=resolved_model,
+                model_provider_id=model_provider_id,
+                model_selection_verified=model_selection_verified,
+                cli_version=cli_version,
+                denied_actions=denied_actions,
+                extra={
+                    "command": safe_cmd,
+                    "probe": probe,
+                    **({"failure_reason": failure_reason} if failure_reason else {}),
+                },
+            ),
         )

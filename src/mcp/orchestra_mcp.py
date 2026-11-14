@@ -5,6 +5,7 @@ to act as Orchestrator or Worker over standard JSON-RPC 2.0 stdio MCP.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -21,8 +22,10 @@ if str(REPO_ROOT) not in sys.path:
 
 import uuid
 
+from src.handoff.verifier import parse_handoff
 from src.orchestra.supervisor import Supervisor
-from src.sandbox.path_guard import PathPolicy, is_reparse_point
+from src.qa.runner import redact
+from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
 from src.sandbox.workdir_guard import get_protected_roots, validate_sandbox_dir
 from src.workers.base import (
     STATUS_AWAITING_WEBUI_PACKET,
@@ -34,9 +37,11 @@ from src.workers.base import (
     WorkerResult,
 )
 from src.workers.cli_harness_worker import (
+    ARGON_BLOCK_MESSAGE,
     CLIS,
     CLIHarnessWorker,
     probe_harness,
+    validate_model_policy,
 )
 from src.workers.mock_worker import MockWorker
 from src.workers.webui_cdp_worker import (
@@ -59,6 +64,8 @@ from src.webui.dashboard_server import HubStore
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_HUB_STORE = REPO_ROOT / ".runtime" / "webui_hub"
 _SAFE_JOB_ID_RE = re.compile(r"^[0-9a-zA-Z_-]{1,64}$")
+_SAFE_CONTENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-:]{1,128}$")
+_SAFE_CLI_HARNESSES = ("antigravity", "opencode", "hermes", "dsh", "codex")
 
 
 def _validate_job_id(raw_job_id: Any) -> str:
@@ -81,12 +88,23 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_list_jobs",
-        "description": "List active and recent Orchestra and WebUI jobs from local SQLite DB and Hub store.",
+        "description": "List active and recent Supervisor SQLite and WebUI Hub jobs.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "description": "Maximum jobs to return (default 20)"}
             },
+        },
+    },
+    {
+        "name": "orchestra_get_supervisor_job",
+        "description": "Inspect a Supervisor SQLite job along with its attempts, worker_result, qa_report, gate verdict, and handoff status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Supervisor job identifier"},
+            },
+            "required": ["job_id"],
         },
     },
     {
@@ -150,10 +168,46 @@ MCP_TOOLS = [
                 "job_id": {"type": "string", "description": "Job identifier"},
                 "worker_type": {
                     "type": "string",
-                    "description": "Worker type (mock, opencode, hermes, dsh, antigravity, webui_cdp, webui_packet)",
+                    "description": "Worker type (mock, cli_harness, antigravity, opencode, hermes, dsh, codex, webui_cdp, webui_packet)",
                 },
+                "harness_name": {
+                    "type": "string",
+                    "description": "Harness name when worker_type is cli_harness (antigravity, opencode, hermes, dsh, codex)",
+                },
+                "model": {"type": "string", "description": "Worker model ID (defaults to gemini-4-hydrogen-medium for antigravity)"},
                 "goal": {"type": "string", "description": "Goal or prompt for the worker"},
                 "sandbox_dir": {"type": "string", "description": "Sandboxed directory path"},
+                "allowed_write_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowed relative write paths inside the sandbox",
+                },
+                "forbidden_write_roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Forbidden relative write roots inside the sandbox",
+                },
+                "allowed_read_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowed relative read paths inside the sandbox",
+                },
+                "expected_content_token": {
+                    "type": "string",
+                    "description": "Optional deterministic token verified in produced output files during QA",
+                },
+                "batch_id": {"type": "string", "description": "Batch identifier for G7 batch gating"},
+                "batch_ordinal": {"type": "integer", "description": "1-based ordinal within batch_id"},
+                "project_id": {"type": "string", "description": "Project identifier"},
+                "dependencies": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Predecessor job IDs that must reach HANDOFF_VERIFIED",
+                },
+                "require_human_approval": {
+                    "type": "boolean",
+                    "description": "When true, submit as DRAFT and wait for operator approval instead of programmatic approval",
+                },
                 "mock_behavior": {"type": "string", "description": "Mock behavior mode (pass, fail, timeout, etc.) if worker_type is mock"},
                 "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds"},
             },
@@ -209,6 +263,218 @@ MCP_TOOLS = [
 ]
 
 
+def _read_json_file(path: Path) -> Optional[Any]:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _redact_obj(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact(val)
+    if isinstance(val, list):
+        return [_redact_obj(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _redact_obj(v) for k, v in val.items()}
+    return val
+
+
+def _build_cli_acceptance_check(
+    allowed_write_paths: List[str],
+    expected_content_token: Optional[str] = None,
+) -> str:
+    """Build a deterministic non-trivial Python acceptance check for CLI workers."""
+    validated: List[str] = []
+    for raw_p in allowed_write_paths:
+        validated.append(validate_relative_path(str(raw_p), allow_glob=True))
+    payload = {"paths": validated, "token": expected_content_token}
+    cfg_b64 = base64.b64encode(json.dumps(payload, ensure_ascii=True).encode("utf-8")).decode("ascii")
+    return (
+        'python -c "import base64,json,pathlib;'
+        f"cfg=json.loads(base64.b64decode('{cfg_b64}').decode());"
+        "ps=[f for p in cfg['paths'] for f in (pathlib.Path('.').glob(p) if ('*' in p or '?' in p) else [pathlib.Path(p)]) if f.is_file()];"
+        "assert ps and any(p.read_text(encoding='utf-8').strip() for p in ps), 'missing or empty output file';"
+        "tok=cfg.get('token');"
+        "assert (not tok) or any(tok in p.read_text(encoding='utf-8') for p in ps), 'expected token missing'\""
+    )
+
+
+def _relativize_runtime_path(raw_path: Optional[str], sup_runtime: Path) -> Optional[str]:
+    """Convert raw host filesystem paths inside runtime/repo roots into redacted relative strings."""
+    if not raw_path or not isinstance(raw_path, str):
+        return None
+    try:
+        candidate = Path(raw_path).resolve()
+    except Exception:
+        return redact(raw_path)
+    for prefix, base in ((".runtime", sup_runtime.resolve()), ("repo", REPO_ROOT.resolve())):
+        try:
+            rel = candidate.relative_to(base)
+            return redact(f"{prefix}/{rel.as_posix()}" if rel.parts else prefix)
+        except ValueError:
+            continue
+    return redact(candidate.name or raw_path)
+
+
+def _resolve_handoff_bundle(handoff_dir: Path) -> Dict[str, Any]:
+    """Resolve handoff JSON and markdown preview deterministically across legacy and Phase-1 naming."""
+    if not handoff_dir.is_dir():
+        return {"exists": False, "handoff_json": None, "handoff_md_preview": None}
+
+    handoff_json = _read_json_file(handoff_dir / "HANDOFF.json")
+    if handoff_json is None:
+        for jp in sorted(handoff_dir.glob("*.json")):
+            handoff_json = _read_json_file(jp)
+            if handoff_json is not None:
+                break
+
+    md_candidates: List[Path] = []
+    md_candidates.extend(sorted(handoff_dir.glob("FULL_SUMMARY_HANDOFF_*.md")))
+    md_candidates.extend(sorted(handoff_dir.glob("NEXT_CONTEXT_*.md")))
+    if (handoff_dir / "NEXT_CONTEXT.md").is_file():
+        md_candidates.append(handoff_dir / "NEXT_CONTEXT.md")
+    md_candidates.extend(sorted(handoff_dir.glob("*.md")))
+
+    handoff_md_file: Optional[Path] = None
+    for mp in md_candidates:
+        if mp.is_file():
+            handoff_md_file = mp
+            break
+
+    handoff_md_preview: Optional[str] = None
+    if handoff_md_file is not None:
+        raw_md = handoff_md_file.read_text(encoding="utf-8")
+        handoff_md_preview = redact(raw_md[:2000])
+        if handoff_json is None:
+            receipt, _ = parse_handoff(raw_md)
+            if receipt is not None:
+                handoff_json = receipt
+            elif "```json" in raw_md:
+                for block in re.findall(r"```json\s*(\{.*?\})\s*```", raw_md, re.DOTALL):
+                    try:
+                        parsed = json.loads(block)
+                        if isinstance(parsed, dict) and (
+                            "job_id" in parsed or "status" in parsed or "artifact_id" in parsed
+                        ):
+                            handoff_json = parsed
+                            break
+                    except Exception:
+                        continue
+
+    return {
+        "exists": bool(handoff_json is not None or handoff_md_file is not None),
+        "handoff_json": _redact_obj(handoff_json),
+        "handoff_md_preview": handoff_md_preview,
+    }
+
+
+def _query_supervisor_job_fallback(sup_runtime: Path, job_id: str) -> Dict[str, Any]:
+    """Read-only SQLite + evidence query fallback when SupervisorQueryService is unavailable."""
+    db_path = sup_runtime / "state" / "orchestra.db"
+    if not db_path.is_file():
+        raise FileNotFoundError("Supervisor database not available")
+    conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        crow = conn.execute("SELECT * FROM job_contracts WHERE job_id=?", (job_id,)).fetchone()
+        srow = conn.execute("SELECT * FROM job_states WHERE job_id=?", (job_id,)).fetchone()
+        if crow is None or srow is None:
+            raise FileNotFoundError(f"Unknown supervisor job: {job_id}")
+        contract = json.loads(crow["contract_json"])
+        att_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_num ASC",
+                (job_id,),
+            ).fetchall()
+        ]
+        audit_events = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM audit_events WHERE job_id=? ORDER BY event_seq ASC",
+                (job_id,),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    attempts: List[Dict[str, Any]] = []
+    latest_evidence: Dict[str, Any] = {"worker_result": None, "qa_report": None, "gate": None, "diff": None}
+    for att in att_rows:
+        att_num = att["attempt_num"]
+        if att.get("sandbox_path"):
+            att["sandbox_path"] = _relativize_runtime_path(att["sandbox_path"], sup_runtime)
+        if att.get("diff_patch_path"):
+            att["diff_patch_path"] = _relativize_runtime_path(att["diff_patch_path"], sup_runtime)
+        ev_dir = sup_runtime / "evidence" / job_id / f"attempt-{att_num}"
+        wr = _read_json_file(ev_dir / "worker_result.json")
+        qa = _read_json_file(ev_dir / "qa_report.json")
+        if isinstance(qa, dict) and qa.get("sandbox_dir"):
+            qa["sandbox_dir"] = _relativize_runtime_path(qa["sandbox_dir"], sup_runtime)
+        gt = _read_json_file(ev_dir / "gate.json")
+        df = _read_json_file(ev_dir / "diff.json")
+        ev_bundle = {
+            "worker_result": _redact_obj(wr),
+            "qa_report": _redact_obj(qa),
+            "gate": _redact_obj(gt),
+            "diff": _redact_obj(df),
+        }
+        attempts.append({**_redact_obj(att), **ev_bundle})
+        latest_evidence = ev_bundle
+
+    handoff_bundle = _resolve_handoff_bundle(sup_runtime / "handoffs" / job_id)
+
+    wr_meta = ((latest_evidence.get("worker_result") or {}).get("metadata") or {})
+    gate_verdict = (latest_evidence.get("gate") or {}).get("verdict")
+    cur_state = srow["current_state"]
+    approved_by = crow["approved_by"]
+    approval_state = crow["approval_state"]
+    app_prov = contract.get("approval_provenance") or (
+        "programmatic_mcp"
+        if (str(approved_by or "").startswith("mcp:") or approved_by == "mcp-orchestrator")
+        else "human_or_cli"
+    )
+    status_badge = (
+        "TECHNICAL_GATE_ACCEPTED"
+        if cur_state == "ACCEPTED"
+        else ("HANDOFF_VERIFIED" if cur_state == "HANDOFF_VERIFIED" else cur_state)
+    )
+    return {
+        "job_id": job_id,
+        "source_type": "supervisor_cli",
+        "batch_id": crow["batch_id"],
+        "batch_ordinal": crow["batch_ordinal"],
+        "project_id": crow["project_id"],
+        "worker_type": contract.get("worker_type"),
+        "harness_name": contract.get("harness_name"),
+        "model_requested": wr_meta.get("model_requested") or contract.get("model"),
+        "model_resolved": wr_meta.get("model_resolved"),
+        "model_provider_id": wr_meta.get("model_provider_id"),
+        "model_selection_verified": bool(wr_meta.get("model_selection_verified", False)),
+        "approval_state": approval_state,
+        "approved_by": approved_by,
+        "approval_provenance": app_prov,
+        "current_state": cur_state,
+        "status_badge": status_badge,
+        "active_attempt_id": srow["active_attempt_id"],
+        "rework_count": srow["rework_count"],
+        "infra_retry_count": srow["infra_retry_count"],
+        "gate_verdict": gate_verdict,
+        "handoff_verified": cur_state == "HANDOFF_VERIFIED",
+        "created_at": crow["approved_at"] or srow["updated_at"],
+        "updated_at": srow["updated_at"],
+        "goal": redact(str(contract.get("goal", ""))),
+        "contract": _redact_obj(contract),
+        "attempts": attempts,
+        "latest_evidence": latest_evidence,
+        "handoff": handoff_bundle,
+        "audit_events": _redact_obj(audit_events),
+    }
+
+
 class OrchestraMCPServer:
     """Stdio JSON-RPC 2.0 MCP server implementation."""
 
@@ -220,12 +486,23 @@ class OrchestraMCPServer:
         external_mcp_path: Optional[Path] = None,
         settings_db_path: Optional[Path] = None,
     ):
+        self._hub_store_dir_arg = hub_store_dir
         self.hub_store = HubStore(
             hub_store_dir or DEFAULT_HUB_STORE,
             workspace_root=workspace_root,
             external_mcp_path=external_mcp_path,
             settings_db_path=settings_db_path,
         )
+
+    def _resolve_sup_runtime(self) -> Path:
+        if self._hub_store_dir_arg is None:
+            return REPO_ROOT / ".runtime"
+        hub_dir = self.hub_store.dir.resolve()
+        if hub_dir == DEFAULT_HUB_STORE.resolve():
+            return REPO_ROOT / ".runtime"
+        if hub_dir.name == "webui_hub":
+            return hub_dir.parent
+        return hub_dir / "mcp_supervisor"
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict):
@@ -313,22 +590,63 @@ class OrchestraMCPServer:
                 raise ValueError("limit must be an integer") from exc
             limit = max(1, min(200, limit))
             hub_jobs = self.hub_store.list_jobs(limit=limit)
-            # Optional SQLite inspect if exists
-            db_jobs = []
-            db_path = REPO_ROOT / ".runtime" / "orchestra_state.db"
+            db_jobs: List[Dict[str, Any]] = []
+            sup_runtime = self._resolve_sup_runtime()
+            db_path = sup_runtime / "state" / "orchestra.db"
             if db_path.is_file():
+                conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+                conn.row_factory = sqlite3.Row
                 try:
-                    conn = sqlite3.connect(str(db_path))
-                    cur = conn.cursor()
-                    cur.execute("SELECT job_id, status FROM jobs ORDER BY rowid DESC LIMIT ?", (limit,))
-                    db_jobs = [{"job_id": r[0], "status": r[1]} for r in cur.fetchall()]
+                    rows = conn.execute(
+                        """
+                        SELECT c.job_id, c.batch_id, c.batch_ordinal, c.project_id,
+                               s.current_state, c.approval_state, c.approved_by,
+                               s.active_attempt_id, s.rework_count, s.infra_retry_count,
+                               s.updated_at
+                        FROM job_contracts c
+                        JOIN job_states s ON c.job_id = s.job_id
+                        ORDER BY s.updated_at DESC, c.rowid DESC
+                        LIMIT ?
+                        """,
+                        (limit,),
+                    ).fetchall()
+                    db_jobs = [
+                        _redact_obj(
+                            {
+                                "job_id": r["job_id"],
+                                "batch_id": r["batch_id"],
+                                "batch_ordinal": r["batch_ordinal"],
+                                "project_id": r["project_id"],
+                                "current_state": r["current_state"],
+                                "status": r["current_state"],
+                                "approval_state": r["approval_state"],
+                                "approved_by": r["approved_by"],
+                                "active_attempt_id": r["active_attempt_id"],
+                                "rework_count": r["rework_count"],
+                                "infra_retry_count": r["infra_retry_count"],
+                                "updated_at": r["updated_at"],
+                                "source_type": "supervisor_cli",
+                            }
+                        )
+                        for r in rows
+                    ]
+                finally:
                     conn.close()
-                except Exception:
-                    pass
             return {
                 "hub_jobs": hub_jobs,
                 "db_jobs": db_jobs,
             }
+
+        if name == "orchestra_get_supervisor_job":
+            job_id = _validate_job_id(args.get("job_id"))
+            sup_runtime = self._resolve_sup_runtime()
+            try:
+                from src.webui.dashboard_server import SupervisorQueryService
+            except ImportError:
+                SupervisorQueryService = None  # type: ignore[assignment]
+            if SupervisorQueryService is not None:
+                return SupervisorQueryService(sup_runtime).get_job(job_id)
+            return _query_supervisor_job_fallback(sup_runtime, job_id)
 
         if name == "orchestra_create_webui_packet":
             raw_job_id = args.get("job_id")
@@ -420,9 +738,12 @@ class OrchestraMCPServer:
 
             allowed_write_paths = list(args.get("allowed_write_paths") or ["solution.txt", "result.txt", "output.txt"])
             forbidden_write_roots = list(args.get("forbidden_write_roots") or [])
-            # Do not allow untrusted MCP callers to override QA allowlist or inject arbitrary shell checks.
-            allowed_commands = ["python"]
-            acceptance_checks = ['python -c "import sys; sys.exit(0)"']
+            expected_token_raw = args.get("expected_content_token")
+            expected_content_token: Optional[str] = None
+            if expected_token_raw is not None:
+                if not isinstance(expected_token_raw, str) or not _SAFE_CONTENT_TOKEN_RE.fullmatch(expected_token_raw):
+                    raise ValueError("Invalid expected_content_token (must match ^[A-Za-z0-9_.\\-:]{1,128}$)")
+                expected_content_token = expected_token_raw
 
             PathPolicy(
                 allowed_write_paths,
@@ -432,7 +753,45 @@ class OrchestraMCPServer:
                 workspace_root=REPO_ROOT,
             )
 
-            contract = {
+            is_cli_harness = wtype == "cli_harness" or wtype in _SAFE_CLI_HARNESSES
+            if wtype == "cli_harness":
+                harness_name = str(args.get("harness_name") or "antigravity").strip().lower()
+                if harness_name not in _SAFE_CLI_HARNESSES:
+                    raise ValueError(f"Unknown harness_name: {harness_name}")
+            elif wtype in _SAFE_CLI_HARNESSES:
+                harness_name = wtype
+            else:
+                harness_name = None
+
+            raw_model = args.get("model")
+            effective_model: Optional[str] = None
+            if is_cli_harness:
+                if raw_model is not None and (not isinstance(raw_model, str) or not raw_model.strip()):
+                    return {"ok": False, "error": "Invalid model: must be a non-empty string"}
+                effective_model = (
+                    raw_model.strip()
+                    if isinstance(raw_model, str)
+                    else ("gemini-4-hydrogen-medium" if harness_name == "antigravity" else None)
+                )
+            elif raw_model is not None:
+                if not isinstance(raw_model, str) or not raw_model.strip():
+                    return {"ok": False, "error": "Invalid model: must be a non-empty string"}
+                effective_model = raw_model.strip()
+
+            if effective_model is not None:
+                ok_m, _resolved_m, err_m = validate_model_policy(effective_model, role="worker")
+                if not ok_m:
+                    return {"ok": False, "error": err_m or ARGON_BLOCK_MESSAGE}
+
+            # Do not allow untrusted MCP callers to override QA allowlist or inject arbitrary shell checks.
+            allowed_commands = ["python"]
+            if is_cli_harness:
+                acceptance_checks = [_build_cli_acceptance_check(allowed_write_paths, expected_content_token)]
+            else:
+                acceptance_checks = ['python -c "import sys; sys.exit(0)"']
+
+            require_human_approval = args.get("require_human_approval") is True
+            contract: Dict[str, Any] = {
                 "schema_version": "1.0.0",
                 "plan_id": "MCP-RUN",
                 "phase_id": "MCP",
@@ -450,12 +809,19 @@ class OrchestraMCPServer:
                 "acceptance_checks": acceptance_checks,
                 "timeout_seconds": timeout,
                 "mock_behavior": args.get("mock_behavior", "pass"),
+                "approval_provenance": "pending_human_approval" if require_human_approval else "programmatic_mcp",
             }
+            if is_cli_harness:
+                contract["worker_type"] = "cli_harness"
+                contract["harness_name"] = harness_name
+            if effective_model is not None:
+                contract["model"] = effective_model
 
             if wtype == "mock":
                 worker = MockWorker(mode=args.get("mock_behavior"))
-            elif wtype in ("opencode", "hermes", "dsh", "antigravity", "codex"):
-                worker = CLIHarnessWorker(harness_name=wtype)
+            elif is_cli_harness:
+                assert harness_name is not None
+                worker = CLIHarnessWorker(harness_name=harness_name)
             elif wtype == "webui_cdp":
                 worker = WebUICDPWorker()
             elif wtype == "webui_packet":
@@ -463,10 +829,7 @@ class OrchestraMCPServer:
             else:
                 raise ValueError(f"Unknown worker_type: {wtype}")
 
-            if self.hub_store.dir.resolve() != DEFAULT_HUB_STORE.resolve():
-                sup_runtime = self.hub_store.dir / "mcp_supervisor"
-            else:
-                sup_runtime = REPO_ROOT / ".runtime"
+            sup_runtime = self._resolve_sup_runtime()
 
             sup = Supervisor(REPO_ROOT, runtime_root=sup_runtime)
             try:
@@ -478,7 +841,19 @@ class OrchestraMCPServer:
                     canonical_root=str(REPO_ROOT),
                     protected_paths=get_protected_roots(),
                 )
-                sup.approve_contract(job_id, "mcp-orchestrator")
+                if require_human_approval:
+                    return {
+                        "ok": True,
+                        "job_id": job_id,
+                        "worker_type": wtype,
+                        "final_state": "DRAFT",
+                        "accepted": False,
+                        "approval_state": "DRAFT",
+                        "approval_provenance": "pending_human_approval",
+                        "human_review_status": "PENDING_OPERATOR_APPROVAL",
+                        "governed_by": "Supervisor",
+                    }
+                sup.approve_contract(job_id, "mcp:programmatic_auto")
                 sup.check_batch_gate(job_id)
 
                 has_staged = any(sandbox_path.iterdir())
@@ -553,6 +928,14 @@ class OrchestraMCPServer:
                     final_status = STATUS_FAILED
                     final_exit = int(raw_exit) if raw_exit not in (None, 0) else 1
 
+                raw_stdout = str(wr_data.get("stdout", ""))
+                raw_stderr = str(wr_data.get("stderr", "") or ("; ".join(outcome.reasons) if not outcome.accepted else ""))
+                human_review_status = (
+                    "PENDING_OPERATOR_REVIEW"
+                    if outcome.accepted
+                    else ("PENDING_OPERATOR_APPROVAL" if outcome.final_state == "DRAFT" else "REJECTED_BY_TECHNICAL_GATE")
+                )
+
                 return {
                     "job_id": job_id,
                     "attempt_id": outcome.attempt_id,
@@ -560,14 +943,18 @@ class OrchestraMCPServer:
                     "status": final_status,
                     "exit_code": final_exit,
                     "changed_files": outcome.changed_files,
-                    "stdout": wr_data.get("stdout", ""),
-                    "stderr": wr_data.get("stderr", "") or ("; ".join(outcome.reasons) if not outcome.accepted else ""),
+                    "stdout": redact(raw_stdout),
+                    "stderr": redact(raw_stderr),
                     "final_state": outcome.final_state,
                     "gate_verdict": outcome.gate_verdict,
                     "accepted": outcome.accepted,
-                    "reasons": outcome.reasons,
-                    "failure_class": outcome.failure_class,
+                    "reasons": _redact_obj(outcome.reasons),
+                    "failure_class": redact(outcome.failure_class) if outcome.failure_class else outcome.failure_class,
                     "governed_by": "Supervisor",
+                    "approval_provenance": "programmatic_mcp",
+                    "approved_by": "mcp:programmatic_auto",
+                    "human_review_status": human_review_status,
+                    "technical_gate_only": True,
                 }
             finally:
                 sup.close()

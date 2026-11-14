@@ -17,14 +17,50 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 JOB_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 ROLES = ("B", "C", "D")
 
+_CSRF_CACHE: Dict[int, str] = {}
 
-def request(port: int, path: str, data: Optional[Dict[str, Any]] = None) -> Any:
+
+def fetch_csrf_token(port: int) -> str:
+    """Fetch CSRF token from /api/health and cache it for the given port."""
+    url = f"http://127.0.0.1:{port}/api/health"
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        token = str(data.get("csrf_token", ""))
+        _CSRF_CACHE[port] = token
+        return token
+
+
+def request(
+    port: int,
+    path: str,
+    data: Optional[Dict[str, Any]] = None,
+    *,
+    csrf_token: Optional[str] = None,
+    reviewer_token: Optional[str] = None,
+) -> Any:
     if not 1024 <= port <= 65535:
         raise ValueError("Invalid localhost port")
     root = f"http://127.0.0.1:{port}"
-    headers = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
+
+    headers: Dict[str, str] = {}
+    if data is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        if csrf_token is not None:
+            # Explicitly provided (e.g. bad token for testing) -> do not auto-replace
+            headers["X-Orchestra-CSRF"] = csrf_token
+        else:
+            token = _CSRF_CACHE.get(port)
+            if not token:
+                token = fetch_csrf_token(port)
+            headers["X-Orchestra-CSRF"] = token
+
+    if reviewer_token is not None:
+        headers["X-Orchestra-Reviewer-Token"] = reviewer_token
+
     body = json.dumps(data, ensure_ascii=False).encode("utf-8") if data is not None else None
     req = urllib.request.Request(
         root + path,
@@ -36,6 +72,21 @@ def request(port: int, path: str, data: Optional[Dict[str, Any]] = None) -> Any:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 403 and data is not None and csrf_token is None:
+            # Token might have expired or server restarted; re-fetch once and retry
+            try:
+                new_token = fetch_csrf_token(port)
+                headers["X-Orchestra-CSRF"] = new_token
+                retry_req = urllib.request.Request(
+                    root + path,
+                    headers=headers,
+                    data=body,
+                    method="POST",
+                )
+                with urllib.request.urlopen(retry_req, timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                pass
         detail = exc.read().decode("utf-8", errors="replace")[:300]
         raise RuntimeError(f"Dashboard HTTP {exc.code}: {detail}") from exc
 
@@ -65,7 +116,37 @@ def main() -> int:
     p_reg.add_argument("--project", default="shared", help="Project scope")
     p_reg.add_argument("--kind", default=None, help="Filter by kind (skill, tool, hook, knowledge)")
 
+    # supervisor-jobs
+    p_sup_jobs = sub.add_parser("supervisor-jobs", help="List supervisor jobs from orchestra.db")
+    p_sup_jobs.add_argument("--limit", type=int, default=50, help="Maximum jobs to list (1..200)")
+
+    # supervisor-view
+    p_sup_view = sub.add_parser("supervisor-view", help="View supervisor job details from orchestra.db")
+    p_sup_view.add_argument("--job", required=True, help="Job identifier")
+
     args = parser.parse_args()
+
+    if args.operation == "supervisor-jobs":
+        try:
+            res = request(args.port, f"/api/supervisor/jobs?limit={args.limit}")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        except Exception as exc:
+            print(f"SUPERVISOR_JOBS_FAILED: {exc}", file=sys.stderr)
+            return 2
+
+    if args.operation == "supervisor-view":
+        job_id = args.job
+        if not SAFE_ID_RE.fullmatch(job_id):
+            print(f"ERROR: Invalid job ID '{job_id}'", file=sys.stderr)
+            return 2
+        try:
+            res = request(args.port, f"/api/supervisor/jobs/{job_id}")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        except Exception as exc:
+            print(f"SUPERVISOR_VIEW_FAILED: {exc}", file=sys.stderr)
+            return 2
 
     if args.operation == "registry":
         params = {}

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -33,6 +34,7 @@ from src.mcp.proxy_mcp import (
     redact_env,
     encrypt_env,
 )
+from src.qa.runner import redact
 from src.sandbox.path_guard import PathViolation
 from src.webui.settings_store import DashboardSettingsStore
 from src.workers.webui_packet_worker import (
@@ -51,6 +53,7 @@ from src.workers.webui_packet_worker import (
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 JOB_ID_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 MAX_REQUEST_BYTES = 256 * 1024
 
 CLIS = ("antigravity", "opencode", "hermes", "dsh")
@@ -61,6 +64,32 @@ HEALTH_MODELS = [
     "claude-sonnet-5.5",
     "gemini-4-argon (review-only)",
 ]
+
+
+def _redact_data(obj: Any) -> Any:
+    """Recursively redact secrets in strings, dicts, and lists."""
+    if isinstance(obj, str):
+        return redact(obj)
+    elif isinstance(obj, dict):
+        return {k: _redact_data(v) for k, v in obj.items()}
+    elif isinstance(obj, list):
+        return [_redact_data(v) for v in obj]
+    return obj
+
+
+def _relativize_path(path_str: Any, runtime_root: Path) -> Any:
+    """Convert absolute host paths to workspace or runtime relative posix paths."""
+    if not isinstance(path_str, str) or not path_str.strip():
+        return path_str
+    try:
+        p = Path(path_str).resolve()
+        if p.is_relative_to(REPO_ROOT):
+            return p.relative_to(REPO_ROOT).as_posix()
+        if p.is_relative_to(runtime_root):
+            return f".runtime/{p.relative_to(runtime_root).as_posix()}"
+        return p.name
+    except Exception:
+        return path_str
 
 
 def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
@@ -77,6 +106,350 @@ def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
     token = secrets.token_urlsafe(32)
     kp.write_text(token, encoding="utf-8")
     return token
+
+
+class SupervisorQueryService:
+    """Read-only query service for Orchestra SQLite database and evidence artifacts."""
+
+    def __init__(self, runtime_root: Path):
+        self.runtime_root = Path(runtime_root).resolve()
+        self.db_path = self.runtime_root / "state" / "orchestra.db"
+        self.evidence_root = self.runtime_root / "evidence"
+        self.handoffs_root = self.runtime_root / "handoffs"
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self.db_path.is_file():
+            raise FileNotFoundError("Supervisor database not found")
+        conn = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _enrich_job(self, c_row: sqlite3.Row, conn: sqlite3.Connection) -> Dict[str, Any]:
+        c_dict = dict(c_row)
+        job_id = str(c_dict.get("job_id", ""))
+        contract_raw = c_dict.get("contract_json", "{}")
+        try:
+            contract = json.loads(contract_raw) if contract_raw else {}
+        except Exception:
+            contract = {}
+
+        current_state = str(c_dict.get("current_state", "UNKNOWN"))
+        approval_state = str(c_dict.get("approval_state", "PENDING"))
+        approved_by = c_dict.get("approved_by")
+        appr_by_str = str(approved_by or "").strip()
+        appr_prov_contract = contract.get("approval_provenance") if isinstance(contract, dict) else None
+
+        if (
+            appr_by_str.startswith("mcp:")
+            or appr_by_str == "mcp-orchestrator"
+            or appr_prov_contract == "programmatic_mcp"
+        ):
+            approval_provenance = "programmatic_mcp"
+        else:
+            approval_provenance = "human_or_cli"
+
+        if current_state == "ACCEPTED":
+            status_badge = "TECHNICAL_GATE_ACCEPTED"
+        elif current_state == "HANDOFF_VERIFIED":
+            status_badge = "HANDOFF_VERIFIED"
+        else:
+            status_badge = current_state
+
+        role_d_review_required = bool(contract.get("role_d_review_required", False))
+        if current_state == "DRAFT" and (
+            approval_state == "DRAFT"
+            or not approved_by
+            or appr_prov_contract == "pending_human_approval"
+        ):
+            human_review_status = "PENDING_OPERATOR_APPROVAL"
+        elif role_d_review_required:
+            human_review_status = "ROLE_D_REQUIRED"
+        elif current_state in ("ACCEPTED", "HANDOFF_VERIFIED"):
+            human_review_status = "PENDING_OPERATOR_REVIEW"
+        else:
+            human_review_status = "NONE"
+
+        handoff_verified = (current_state == "HANDOFF_VERIFIED")
+
+        # Query latest attempt
+        att_row = conn.execute(
+            "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_num DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+
+        worker_type = None
+        harness_name = None
+        model_requested = contract.get("model")
+        model_resolved = contract.get("model")
+        model_provider_id = contract.get("model")
+        model_selection_verified = False
+        gate_verdict = None
+
+        if att_row is not None:
+            att_dict = dict(att_row)
+            worker_type = att_dict.get("worker_type") or contract.get("worker_type") or contract.get("worker")
+            num = att_dict.get("attempt_num", 1)
+            evidence_dir = self.evidence_root / job_id / f"attempt-{num}"
+
+            # Check worker_result.json
+            wr_file = evidence_dir / "worker_result.json"
+            if wr_file.is_file():
+                try:
+                    wr_data = json.loads(wr_file.read_text(encoding="utf-8"))
+                    meta = wr_data.get("metadata", {})
+                    model_requested = meta.get("model_requested") or model_requested
+                    model_resolved = meta.get("model_resolved") or model_resolved
+                    model_provider_id = meta.get("model_provider_id") or meta.get("model_resolved") or model_provider_id
+                    model_selection_verified = bool(meta.get("model_selection_verified", False))
+                except Exception:
+                    pass
+
+            # Check gate.json
+            gate_file = evidence_dir / "gate.json"
+            if gate_file.is_file():
+                try:
+                    g_data = json.loads(gate_file.read_text(encoding="utf-8"))
+                    gate_verdict = g_data.get("verdict")
+                except Exception:
+                    pass
+
+        if not worker_type:
+            worker_type = contract.get("worker_type") or contract.get("worker") or "cli_harness"
+        harness_name = contract.get("harness_name") or contract.get("worker") or worker_type
+
+        # Check qa_verifications for gate_verdict if still None
+        if gate_verdict is None:
+            qa_row = conn.execute(
+                "SELECT gate_verdict FROM qa_verifications WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            if qa_row is not None:
+                gate_verdict = qa_row["gate_verdict"]
+
+        # Timestamp logic
+        updated_at = str(c_dict.get("updated_at") or c_dict.get("approved_at") or "")
+        created_at = contract.get("created_at") or c_dict.get("created_at")
+        if not created_at:
+            audit_first = conn.execute(
+                "SELECT created_at FROM audit_events WHERE job_id=? ORDER BY event_seq ASC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            if audit_first is not None:
+                created_at = audit_first["created_at"]
+            else:
+                created_at = c_dict.get("approved_at") or updated_at
+
+        return {
+            "job_id": job_id,
+            "source_type": "supervisor_cli",
+            "batch_id": str(c_dict.get("batch_id", "")),
+            "batch_ordinal": int(c_dict.get("batch_ordinal", 1)),
+            "project_id": str(c_dict.get("project_id", "")),
+            "worker_type": worker_type,
+            "harness_name": harness_name,
+            "model_requested": model_requested,
+            "model_resolved": model_resolved,
+            "model_provider_id": model_provider_id,
+            "model_selection_verified": model_selection_verified,
+            "approval_state": approval_state,
+            "approved_by": approved_by,
+            "approval_provenance": approval_provenance,
+            "current_state": current_state,
+            "status_badge": status_badge,
+            "human_review_status": human_review_status,
+            "active_attempt_id": c_dict.get("active_attempt_id"),
+            "rework_count": int(c_dict.get("rework_count", 0)),
+            "infra_retry_count": int(c_dict.get("infra_retry_count", 0)),
+            "gate_verdict": gate_verdict,
+            "handoff_verified": handoff_verified,
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+
+    def list_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        if not self.db_path.is_file():
+            return []
+        conn = self._connect()
+        try:
+            try:
+                rows = conn.execute(
+                    "SELECT c.*, s.current_state, s.rework_count, s.infra_retry_count, s.active_attempt_id, s.updated_at "
+                    "FROM job_contracts c JOIN job_states s ON c.job_id = s.job_id "
+                    "ORDER BY c.created_at DESC, c.rowid DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = conn.execute(
+                    "SELECT c.*, s.current_state, s.rework_count, s.infra_retry_count, s.active_attempt_id, s.updated_at "
+                    "FROM job_contracts c JOIN job_states s ON c.job_id = s.job_id "
+                    "ORDER BY s.updated_at DESC, c.rowid DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+
+            return [self._enrich_job(r, conn) for r in rows]
+        finally:
+            conn.close()
+
+    def get_job(self, job_id: str) -> Dict[str, Any]:
+        if not SAFE_ID_RE.fullmatch(job_id):
+            raise ValueError("Invalid job_id")
+        if not self.db_path.is_file():
+            raise FileNotFoundError("Supervisor database not found")
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT c.*, s.current_state, s.rework_count, s.infra_retry_count, s.active_attempt_id, s.updated_at "
+                "FROM job_contracts c JOIN job_states s ON c.job_id = s.job_id WHERE c.job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                raise FileNotFoundError(f"Supervisor job '{job_id}' not found")
+
+            enriched = self._enrich_job(row, conn)
+            contract_raw = row["contract_json"]
+            try:
+                contract = json.loads(contract_raw) if contract_raw else {}
+            except Exception:
+                contract = {}
+
+            # Redacted goal & contract
+            goal = _redact_data(contract.get("goal", ""))
+            redacted_contract = _redact_data(contract)
+
+            # Query all attempts
+            att_rows = conn.execute(
+                "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_num ASC",
+                (job_id,),
+            ).fetchall()
+
+            attempts = []
+            latest_ev = {"worker_result": None, "qa_report": None, "gate": None, "diff": None}
+
+            for ar in att_rows:
+                ad = dict(ar)
+                if "sandbox_path" in ad and ad["sandbox_path"]:
+                    ad["sandbox_path"] = _relativize_path(ad["sandbox_path"], self.runtime_root)
+                if "diff_patch_path" in ad and ad["diff_patch_path"]:
+                    ad["diff_patch_path"] = _relativize_path(ad["diff_patch_path"], self.runtime_root)
+                ad = _redact_data(ad)
+
+                num = ad["attempt_num"]
+                ev_dir = self.evidence_root / job_id / f"attempt-{num}"
+
+                wr = None
+                qa = None
+                gate = None
+                diff = None
+
+                wr_file = ev_dir / "worker_result.json"
+                if wr_file.is_file():
+                    try:
+                        wr = _redact_data(json.loads(wr_file.read_text(encoding="utf-8")))
+                    except Exception:
+                        pass
+
+                qa_file = ev_dir / "qa_report.json"
+                if qa_file.is_file():
+                    try:
+                        qa_raw = json.loads(qa_file.read_text(encoding="utf-8"))
+                        if isinstance(qa_raw, dict) and "sandbox_dir" in qa_raw and qa_raw["sandbox_dir"]:
+                            qa_raw["sandbox_dir"] = _relativize_path(qa_raw["sandbox_dir"], self.runtime_root)
+                        qa = _redact_data(qa_raw)
+                    except Exception:
+                        pass
+
+                gate_file = ev_dir / "gate.json"
+                if gate_file.is_file():
+                    try:
+                        gate = _redact_data(json.loads(gate_file.read_text(encoding="utf-8")))
+                    except Exception:
+                        pass
+
+                diff_file = ev_dir / "diff.json"
+                if diff_file.is_file():
+                    try:
+                        diff = _redact_data(json.loads(diff_file.read_text(encoding="utf-8")))
+                    except Exception:
+                        pass
+
+                ad["worker_result"] = wr
+                ad["qa_report"] = qa
+                ad["gate"] = gate
+                ad["diff"] = diff
+                attempts.append(ad)
+
+                latest_ev = {
+                    "worker_result": wr,
+                    "qa_report": qa,
+                    "gate": gate,
+                    "diff": diff,
+                }
+
+            # Handoff detection
+            handoff_dir = self.handoffs_root / job_id
+            handoff_info = {"exists": False, "handoff_json": None, "handoff_md_preview": None}
+            if handoff_dir.is_dir():
+                handoff_json = None
+                handoff_md_preview = None
+
+                # Search for json
+                json_files = sorted(handoff_dir.glob("*.json"))
+                if json_files:
+                    try:
+                        handoff_json = _redact_data(json.loads(json_files[0].read_text(encoding="utf-8")))
+                    except Exception:
+                        pass
+
+                # Search for md (deterministic: FULL_SUMMARY_HANDOFF_*.md preferred)
+                summary_mds = sorted(handoff_dir.glob("FULL_SUMMARY_HANDOFF_*.md"))
+                md_files = summary_mds if summary_mds else sorted(handoff_dir.glob("*.md"))
+                if md_files:
+                    try:
+                        md_text = md_files[0].read_text(encoding="utf-8")
+                        handoff_md_preview = redact(md_text[:4000])
+                        if handoff_json is None:
+                            try:
+                                from src.handoff.verifier import parse_handoff
+                                receipt, _ = parse_handoff(md_text)
+                                if receipt:
+                                    handoff_json = _redact_data(receipt)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                if handoff_json is not None or handoff_md_preview is not None:
+                    handoff_info = {
+                        "exists": True,
+                        "handoff_json": handoff_json,
+                        "handoff_md_preview": handoff_md_preview,
+                    }
+
+            # Query audit events
+            audit_rows = conn.execute(
+                "SELECT * FROM audit_events WHERE job_id=? ORDER BY event_seq ASC",
+                (job_id,),
+            ).fetchall()
+            audit_events = []
+            for a_r in audit_rows:
+                a_dict = dict(a_r)
+                if "payload_json" in a_dict and isinstance(a_dict["payload_json"], str):
+                    try:
+                        a_dict["payload"] = _redact_data(json.loads(a_dict["payload_json"]))
+                    except Exception:
+                        a_dict["payload"] = _redact_data(a_dict["payload_json"])
+                audit_events.append(_redact_data(a_dict))
+
+            detail = dict(enriched)
+            detail["goal"] = goal
+            detail["contract"] = redacted_contract
+            detail["attempts"] = attempts
+            detail["latest_evidence"] = latest_ev
+            detail["handoff"] = handoff_info
+            detail["audit_events"] = audit_events
+            return _redact_data(detail)
+        finally:
+            conn.close()
 
 
 class RegistryStore:
@@ -336,6 +709,7 @@ class HubStore:
                 "model": state.get("model", "gemini-3.8-flash"),
                 "created_utc": state["created_utc"],
                 "status": overall_status,
+                "source_type": "webui_relay",
                 "slots": slots,
                 "prompts": prompts,
                 "packets": packets,
@@ -361,6 +735,7 @@ class HubStore:
                             "created_utc": v["created_utc"],
                             "status": v["status"],
                             "missing": v["missing"],
+                            "source_type": "webui_relay",
                         })
                 except Exception:
                     continue
@@ -413,6 +788,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     store: HubStore
     server_csrf_token: str = ""
     reviewer_token: str = ""
+    supervisor_query: Optional[SupervisorQueryService] = None
 
     def log_message(self, format: str, *args: Any) -> None:
         pass  # Suppress default noisy stdio logging during test runs
@@ -592,7 +968,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             limit = max(1, min(200, limit))
             jobs = self.store.list_jobs(limit=limit)
-            self._send_json(200, {"jobs": jobs})
+            resp: Dict[str, Any] = {"jobs": jobs}
+            inc_sup = query.get("include_supervisor", [None])[0]
+            if inc_sup is not None and inc_sup.lower() in ("1", "true"):
+                sup_svc = getattr(self, "supervisor_query", None)
+                resp["supervisor_jobs"] = sup_svc.list_jobs(limit=limit) if sup_svc else []
+            self._send_json(200, resp)
             return
 
         # Get job
@@ -605,6 +986,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": f"Job '{job_id}' not found"})
             except ValueError as e:
                 self._send_json(400, {"error": str(e)})
+            return
+
+        # Supervisor CLI jobs from orchestra.db
+        if path == "/api/supervisor/jobs":
+            raw_limit = query.get("limit", ["50"])[0]
+            try:
+                limit = int(raw_limit)
+            except (ValueError, TypeError):
+                self._send_json(400, {"error": "Invalid 'limit' query parameter (must be an integer)"})
+                return
+            if limit < 1 or limit > 200:
+                self._send_json(400, {"error": "Parameter 'limit' must be between 1 and 200"})
+                return
+            sup_svc = getattr(self, "supervisor_query", None)
+            jobs = sup_svc.list_jobs(limit=limit) if sup_svc else []
+            self._send_json(200, {"jobs": jobs, "source": "orchestra.db"})
+            return
+
+        if path.startswith("/api/supervisor/jobs/"):
+            job_id = path.removeprefix("/api/supervisor/jobs/").strip("/")
+            sup_svc = getattr(self, "supervisor_query", None)
+            if not sup_svc:
+                self._send_json(404, {"error": "Supervisor query service unavailable"})
+                return
+            try:
+                view = sup_svc.get_job(job_id)
+                self._send_json(200, view)
+            except FileNotFoundError as exc:
+                self._send_json(404, {"error": str(exc)})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
             return
 
         # Registry
@@ -887,18 +1299,34 @@ class DashboardServer:
         workspace_root: Optional[Path] = None,
         external_mcp_path: Optional[Path] = None,
         settings_db_path: Optional[Path] = None,
+        supervisor_runtime_root: Optional[Path] = None,
     ):
         if host not in ("127.0.0.1", "localhost"):
             raise ValueError("Dashboard server must bind strictly to 127.0.0.1")
         self.host = "127.0.0.1"
         self.requested_port = port
-        self.storage_dir = storage_dir or (REPO_ROOT / ".runtime" / "webui_hub")
+        self.workspace_root = Path(workspace_root).resolve() if workspace_root else REPO_ROOT
+        self.storage_dir = Path(storage_dir) if storage_dir else (REPO_ROOT / ".runtime" / "webui_hub")
         self.store = HubStore(
             self.storage_dir,
-            workspace_root=workspace_root,
+            workspace_root=self.workspace_root,
             external_mcp_path=external_mcp_path,
             settings_db_path=settings_db_path,
         )
+
+        if supervisor_runtime_root is not None:
+            self.supervisor_runtime_root = Path(supervisor_runtime_root).resolve()
+        elif storage_dir is not None and (
+            (Path(storage_dir).resolve().parent / "state" / "orchestra.db").exists()
+            or Path(storage_dir).name == "webui_hub"
+        ):
+            self.supervisor_runtime_root = Path(storage_dir).resolve().parent
+        elif storage_dir is not None and (Path(storage_dir).resolve() / "state" / "orchestra.db").exists():
+            self.supervisor_runtime_root = Path(storage_dir).resolve()
+        else:
+            self.supervisor_runtime_root = self.workspace_root / ".runtime"
+
+        self.supervisor_query = SupervisorQueryService(self.supervisor_runtime_root)
 
         self.csrf_token = secrets.token_urlsafe(32)
         key_file = (self.storage_dir.parent / "keys" / "reviewer.key") if self.storage_dir else None
@@ -906,15 +1334,15 @@ class DashboardServer:
 
         csrf_tok = self.csrf_token
         rev_tok = self.reviewer_token
+        sup_query = self.supervisor_query
 
         class CustomHandler(DashboardHandler):
             store = self.store
             server_csrf_token = csrf_tok
             reviewer_token = rev_tok
+            supervisor_query = sup_query
 
         self.httpd = ThreadingHTTPServer((self.host, self.requested_port), CustomHandler)
-        self.port = self.httpd.server_port
-        self._thread: Optional[threading.Thread] = None
         self.port = self.httpd.server_port
         self._thread: Optional[threading.Thread] = None
 

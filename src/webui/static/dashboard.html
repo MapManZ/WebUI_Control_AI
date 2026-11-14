@@ -111,6 +111,35 @@
       <div class="content-container">
         <!-- TAB 1: Context Relay Board -->
         <div id="tab-relay" class="tab-panel">
+          <!-- Supervisor CLI Jobs (Orchestra SQLite Engine) -->
+          <section id="supervisor-jobs-section" class="card-panel supervisor-panel" title="รายการงาน Supervisor CLI จากฐานข้อมูล SQLite WAL (.runtime/state/orchestra.db)" data-tooltip="งาน Supervisor CLI จาก orchestra.db พร้อมผลตรวจรับ Gate G0-G5 และสถานะ Handoff">
+            <div class="panel-header">
+              <div>
+                <span class="badge-num">SUPERVISOR CLI / ORCHESTRA SQLITE</span>
+                <h2 title="Supervisor CLI Jobs: งานที่รันผ่าน Supervisor CLI (เช่น Antigravity, OpenCode, Hermes, DSH)" data-tooltip="งานจาก CLI Harness พร้อมผลตรวจรับทางเทคนิคและหลักฐานใน SQLite WAL">
+                  Supervisor CLI Jobs (Orchestra Engine) <span class="tooltip-badge" title="งานที่ประมวลผลผ่าน Supervisor CLI Harness และบันทึกลงใน .runtime/state/orchestra.db">?</span>
+                </h2>
+              </div>
+              <div class="bundle-actions">
+                <span class="pill-tag green" id="supervisor-sync-badge">WAL SYNCED</span>
+                <button id="supervisor-refresh-btn" class="btn btn-ghost btn-sm" type="button" title="รีเฟรชรายการงาน Supervisor จาก orchestra.db">↻ Refresh Jobs</button>
+              </div>
+            </div>
+
+            <div class="supervisor-container">
+              <div class="supervisor-list-wrapper">
+                <div class="section-subheading">CLI Harness Contracts &amp; Execution States</div>
+                <div id="supervisor-job-list" class="supervisor-job-list">
+                  <span class="empty-hint">Loading Supervisor jobs from orchestra.db...</span>
+                </div>
+              </div>
+
+              <div id="supervisor-detail-panel" class="supervisor-detail-panel">
+                <span class="empty-hint">Select a Supervisor CLI job above to inspect verification evidence, QA checks, and audit trail.</span>
+              </div>
+            </div>
+          </section>
+
           <!-- Section 1: Dispatch Job -->
           <section class="card-panel">
             <div class="panel-header">

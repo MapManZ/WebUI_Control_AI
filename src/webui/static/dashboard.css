@@ -749,3 +749,241 @@ textarea {
   background: #471d23;
 }
 
+/* Supervisor CLI Jobs Panel */
+.supervisor-panel {
+  border-left: 3px solid var(--accent-purple);
+  margin-bottom: 20px;
+}
+
+.supervisor-container {
+  display: grid;
+  grid-template-columns: 360px 1fr;
+  gap: 16px;
+  margin-top: 12px;
+}
+
+@media (max-width: 1024px) {
+  .supervisor-container {
+    grid-template-columns: 1fr;
+  }
+}
+
+.supervisor-list-wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.section-subheading {
+  font-size: 11px;
+  text-transform: uppercase;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.supervisor-job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 540px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.supervisor-job-row {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 10px 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.supervisor-job-row:hover {
+  border-color: var(--accent-blue);
+  background: var(--bg-surface);
+}
+
+.supervisor-job-row.selected {
+  border-color: var(--accent-blue);
+  background: rgba(56, 139, 253, 0.08);
+  border-left: 3px solid var(--accent-blue);
+}
+
+.sup-row-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.sup-job-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: #79c0ff;
+  word-break: break-all;
+}
+
+.sup-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sup-meta-item {
+  background: rgba(255, 255, 255, 0.04);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.supervisor-detail-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 600px;
+  overflow-y: auto;
+  padding-right: 6px;
+}
+
+.supervisor-card {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 14px 16px;
+}
+
+.sup-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-bright);
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: 6px;
+}
+
+.sup-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.sup-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sup-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.sup-value {
+  font-size: 12px;
+  color: var(--text-bright);
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.sup-gates-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+}
+
+.sup-gate-item {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.sup-tag-ok {
+  color: #3fb950;
+  font-weight: 600;
+}
+
+.sup-tag-fail {
+  color: #f85149;
+  font-weight: 600;
+}
+
+.sup-gate-reason {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.sup-qa-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sup-check-item {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.sup-check-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.sup-check-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-bright);
+  font-weight: 600;
+}
+
+.sup-check-cmd {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  background: var(--bg-primary);
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  color: #79c0ff;
+  word-break: break-all;
+  white-space: pre-wrap;
+  margin-bottom: 4px;
+}
+
+.sup-check-meta {
+  display: flex;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.status-tag.active {
+  background: rgba(56, 139, 253, 0.15);
+  color: #58a6ff;
+  border: 1px solid #388bfd;
+}
+
+.status-tag.failed {
+  background: rgba(248, 81, 73, 0.15);
+  color: #f85149;
+  border: 1px solid #da3633;
+}
+
