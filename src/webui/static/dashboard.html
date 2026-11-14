@@ -47,7 +47,8 @@
 
       <div class="nav-section-title" title="แผงควบคุมหลัก: สลับระหว่างหน้าส่งงาน (Relay Board), เชื่อมต่อ MCP ภายนอก และตั้งค่าระบบ" data-tooltip="แผงควบคุมหลักสำหรับสลับหน้าจอการทำงาน">CONTROL PLANE</div>
       <nav class="nav-tabs" aria-label="Dashboard sections">
-        <button type="button" class="nav-pill active" data-tab="relay" title="หน้ากระดานส่งต่อคำสั่ง (Context Relay Board): สร้างใบสั่งงาน B/C/D ตรวจสอบ SHA-256 และจัดการคลังข้อมูลอ้างอิง" data-tooltip="กระดานส่งต่อคำสั่ง 3 บริบท (B/C/D) และคลังอ้างอิง">▦ Context Relay Board</button>
+        <button type="button" class="nav-pill active" data-tab="relay" title="หน้ากระดานส่งต่อคำสั่ง (Context Relay Board): สร้างใบสั่งงาน Brainstorm ปรับบทบาท/โมเดล และทำงานต่อจากงานเดิม" data-tooltip="กระดานส่งต่อคำสั่ง Brainstorm, Continue Work และคลังอ้างอิง">▦ Context Relay Board</button>
+        <button type="button" class="nav-pill" data-tab="catalog" title="จัดการบทบาท, ผู้ให้บริการ และโมเดล (Roles & Models Studio): เพิ่ม แก้ไข ลบ Roles, Providers, Models และ Team Presets" data-tooltip="เพิ่มและแก้ไข Roles, Providers, Models สำหรับทุกงาน">🎛️ Roles &amp; Models Studio</button>
         <button type="button" class="nav-pill" data-tab="mcp" title="การเชื่อมต่อ MCP ภายนอก (MCP Integrations): ลงทะเบียน ทดสอบ และจัดการเซิร์ฟเวอร์ MCP เช่น Lnwjud" data-tooltip="เชื่อมต่อและทดสอบ MCP ภายนอก เช่น Lnwjud">🔌 MCP Integrations</button>
         <button type="button" class="nav-pill" data-tab="settings" title="ตั้งค่าระบบ (Settings): จัดการ Active Working Directory, รายชื่อ MCP ภายนอก และสิทธิ์ Model Policy Overrides" data-tooltip="ตั้งค่าโฟลเดอร์ทำงาน, MCP ภายนอก และนโยบายโมเดล">⚙ Settings</button>
       </nav>
@@ -140,20 +141,47 @@
             </div>
           </section>
 
-          <!-- Section 1: Dispatch Job -->
+          <!-- Section 1: Dispatch Job / Brainstorm & Continuation -->
           <section class="card-panel">
             <div class="panel-header">
               <div>
-                <span class="badge-num">01 / DISPATCH</span>
-                <h2 title="สร้างใบสั่งงานใหม่ (New Orchestra Assignment): แบ่งงานออกเป็น 3 บริบท (B วิเคราะห์, C ตรวจสอบ, D ทบทวน) พร้อมลายเซ็น SHA-256" data-tooltip="สร้างใบสั่งงานใหม่ 3 บริบท (B/C/D) พร้อมลายเซ็นป้องกันการปลอมแปลง SHA-256">
-                  New Orchestra Assignment <span class="tooltip-badge" title="สร้างใบสั่งงานใหม่เพื่อแจกจ่ายไปยัง 3 เว็บแชต AI (B/C/D) พร้อมรหัสตรวจสอบความถูกต้อง SHA-256">?</span>
+                <span class="badge-num">01 / DISPATCH &amp; BRAINSTORM</span>
+                <h2 title="สร้างใบสั่งงานใหม่ (New Orchestra Assignment): จัดทีม Brainstorm แบบกำหนดเอง หรือทำงานต่อจากโปรเจกต์/งานเดิม" data-tooltip="สร้างใบสั่งงานใหม่ หรือทำงานต่อจากงานเดิม พร้อมกำหนด Roles, Providers และ Models ได้อิสระ">
+                  New Orchestra Assignment / Brainstorm <span class="tooltip-badge" title="เลือกระหว่างเปิดงานใหม่หรือทำต่อจากงานเดิม จัดทีม AI และกำหนดโมเดลแยกแต่ละบทบาทได้">?</span>
                 </h2>
               </div>
-              <span class="panel-subtitle" title="สร้างชุดคำสั่ง B, C, D ที่มีค่าแฮช SHA-256 กำกับทุกชุด">Create verified B/C/D work packets</span>
+              <span class="panel-subtitle" title="รองรับทั้ง Brainstorm ภาษาคน และ B/C/D SHA-256">Human-friendly Brainstorm &amp; Continuation</span>
             </div>
 
             <form id="create-job-form">
-              <div class="form-grid-3">
+              <!-- Workflow Mode Bar: New vs Continue Existing Work -->
+              <div class="workflow-mode-bar">
+                <div class="form-grid-3">
+                  <div class="form-group">
+                    <label for="workflow-mode-select" title="เลือกโหมดการทำงาน: เปิดงานใหม่ หรือ ทำต่อจากงานเดิม / Round ถัดไป">
+                      โหมดงาน (Workflow Mode) <span class="tooltip-badge" title="เปิดงานใหม่ หรือ ดึงบริบทจากงาน Supervisor / Brainstorm รอบก่อนมาต่อยอด">?</span>
+                    </label>
+                    <select id="workflow-mode-select">
+                      <option value="new" selected>🆕 เปิดงานใหม่ (New Task / Brainstorm)</option>
+                      <option value="continue">🔄 ทำต่อจากงานเดิม / รอบถัดไป (Continue Existing Work)</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label for="continue-source-job" title="เลือกงานเดิมที่ต้องการสานต่อ (รองรับทั้งงาน Brainstorm และ Supervisor CLI)">
+                      อ้างอิงจากงานเดิม (Source Job)
+                    </label>
+                    <select id="continue-source-job" disabled>
+                      <option value="">-- เลือกงานเดิมเมื่อใช้โหมดทำต่อ --</option>
+                    </select>
+                  </div>
+                  <div class="form-group workflow-load-col">
+                    <label>&nbsp;</label>
+                    <button id="load-source-job-btn" type="button" class="btn btn-ghost btn-sm" disabled title="ดึงโจทย์งานและบริบทล่าสุดจากงานที่เลือก">📥 ดึงโจทย์ &amp; บริบทมาต่อยอด</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-grid-4">
                 <div class="form-group">
                   <label for="case-id" title="รหัสอ้างอิงเคสงาน (Case Identifier): ใช้ตั้งชื่อและจัดกลุ่มงานในประวัติ เช่น ORCH-DISPATCH-001" data-tooltip="รหัสเคสงานสำหรับอ้างอิงและค้นหาในประวัติ">
                     Case Identifier <span class="tooltip-badge" title="รหัสอ้างอิงเคสงาน เช่น ORCH-DISPATCH-001 ช่วยแยกแยะงานแต่ละชิ้นในประวัติ">?</span>
@@ -161,9 +189,9 @@
                   <input id="case-id" required maxlength="96" value="ORCH-DISPATCH-001" title="กรอกรหัสอ้างอิงเคสงาน (สูงสุด 96 ตัวอักษร)">
                 </div>
                 <div class="form-group">
-                  <label for="model-tier" title="ระดับโมเดล (Model Tier): เลือกโมเดลตามความซับซ้อนของงาน (Flash งานทั่วไป, Hydrogen งานคิดวิเคราะห์, Sonnet งานยาก, Argon ตรวจรับเท่านั้น)" data-tooltip="เลือกระดับโมเดลให้เหมาะกับบทบาทและความยากของงาน">
+                  <label for="model-tier" title="ระดับโมเดล (Model Tier): โมเดลตั้งต้นของงาน (แต่ละ Role ด้านล่างสามารถเลือกโมเดลเฉพาะตัวแยกได้)" data-tooltip="เลือกโมเดลหลักเริ่มต้นของใบสั่งงาน">
                     Model Tier <span id="model-tier-badge" class="badge model-badge flash">Default Worker</span>
-                    <span class="tooltip-badge" title="นโยบายโมเดล 4 ระดับ: Flash (งานหลักเร็ว), Hydrogen (วิเคราะห์ซับซ้อน), Sonnet (งานยากพิเศษ), Argon (ตรวจรับและ Merge เท่านั้น)">?</span>
+                    <span class="tooltip-badge" title="นโยบายโมเดล: เลือกจาก Catalog ปัจจุบันได้ หรือปรับแยกทีละ Role ใน Roster ด้านล่าง">?</span>
                   </label>
                   <select id="model-tier" title="เลือกระดับโมเดลสำหรับใบสั่งงานนี้">
                     <option value="gemini-3.8-flash" selected>Gemini 3.8 Flash [Default Worker]</option>
@@ -173,67 +201,122 @@
                   </select>
                 </div>
                 <div class="form-group">
+                  <label for="response-mode" title="รูปแบบการตอบของ AI: ภาษาคน Markdown (ใช้งานง่าย) หรือ JSON เคร่งครัด">
+                    Response Style <span class="tooltip-badge" title="Human Markdown: อ่านง่าย ก๊อปข้อความตอบจากแชตวางได้ทันที | Strict JSON: ตรวจสอบสคีมาเข้มงวด">?</span>
+                  </label>
+                  <select id="response-mode">
+                    <option value="human_markdown" selected>💬 Human Markdown / Smart Paste (ใช้งานง่าย)</option>
+                    <option value="strict_json">🔒 Strict JSON Packet (เข้มงวด)</option>
+                  </select>
+                </div>
+                <div class="form-group">
                   <label for="ttl" title="กรอบเวลาส่งคำตอบ (Deadline Window): กำหนดอายุของชุดคำสั่ง หากส่งคำตอบเกินเวลา ระบบจะปฏิเสธอัตโนมัติ" data-tooltip="กำหนดเวลาหมดอายุของชุดคำสั่ง (TTL)">
                     Deadline Window <span class="tooltip-badge" title="ระยะเวลาหมดอายุ (TTL) ของ Work Packet เพื่อป้องกันการนำคำตอบเก่าที่หมดอายุมาใช้ซ้ำ">?</span>
                   </label>
                   <select id="ttl" title="เลือกกรอบเวลาหมดอายุของ Work Packet">
-                    <option value="300" selected>5 minutes (300s)</option>
-                    <option value="600">10 minutes (600s)</option>
+                    <option value="300">5 minutes (300s)</option>
+                    <option value="600" selected>10 minutes (600s)</option>
                     <option value="1800">30 minutes (1800s)</option>
                     <option value="3600">1 hour (3600s)</option>
                   </select>
                 </div>
               </div>
 
-              <div class="form-grid-3 provider-assignment-row">
-                <div class="form-group">
-                  <label for="provider-b" title="เลือกเว็บแชต AI สำหรับบทบาท Context B (Analyst - ผู้วิเคราะห์หลัก)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท B (นักวิเคราะห์)">
-                    Context B Provider <span class="tooltip-badge" title="บทบาท B (Analyst): วิเคราะห์โจทย์หลักและสรุปหลักฐาน">?</span>
-                  </label>
-                  <select id="provider-b" title="เลือกค่าย AI สำหรับ Context B">
-                    <option value="claude" selected>Claude (Anthropic)</option>
-                    <option value="chatgpt">ChatGPT (OpenAI)</option>
-                    <option value="gemini">Gemini (Google)</option>
-                    <option value="glm">GLM (Zhipu)</option>
-                    <option value="deepseek">DeepSeek</option>
-                  </select>
+              <!-- Workspace Context Attachment Drawer (Brownfield Support) -->
+              <details id="workspace-context-details" class="context-drawer">
+                <summary class="context-summary">
+                  <span>📂 แนบบริบทโค้ด/โปรเจกต์ปัจจุบัน (Attach Existing Project Context — Tree, Git, Files)</span>
+                  <span id="workspace-ctx-pill" class="pill-tag">Optional</span>
+                </summary>
+                <div class="context-drawer-body">
+                  <div class="context-controls-row">
+                    <label class="checkbox-inline"><input type="checkbox" id="attach-tree-chk" checked> แนบโครงสร้างโฟลเดอร์ (Project Tree)</label>
+                    <label class="checkbox-inline"><input type="checkbox" id="attach-git-chk" checked> แนบสถานะ Git &amp; Commits ล่าสุด</label>
+                    <button id="refresh-workspace-ctx-btn" type="button" class="btn btn-ghost btn-sm">↻ โหลดไฟล์ในโปรเจกต์</button>
+                  </div>
+                  <div id="workspace-git-preview" class="workspace-git-preview">กำลังเตรียมข้อมูลโปรเจกต์...</div>
+                  <div class="form-group" style="margin-top:8px;">
+                    <label>เลือกไฟล์จาก Active Working Directory เพื่อส่งให้ทีม AI อ่านประกอบ (สูงสุด 10 ไฟล์ ภายใต้ PathGuard):</label>
+                    <div id="workspace-files-checklist" class="file-checklist-grid">
+                      <span class="empty-hint">กดปุ่มโหลดไฟล์เพื่อแสดงรายการไฟล์ในโปรเจกต์</span>
+                    </div>
+                  </div>
                 </div>
-                <div class="form-group">
-                  <label for="provider-c" title="เลือกเว็บแชต AI สำหรับบทบาท Context C (Verifier - ผู้ตรวจสอบตัวเลขและช่องโหว่)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท C (ผู้ตรวจสอบ)">
-                    Context C Provider <span class="tooltip-badge" title="บทบาท C (Verifier): ตรวจสอบความถูกต้อง สมมติฐาน และหลักฐานที่ขาดหาย">?</span>
-                  </label>
-                  <select id="provider-c" title="เลือกค่าย AI สำหรับ Context C">
-                    <option value="chatgpt" selected>ChatGPT (OpenAI)</option>
-                    <option value="claude">Claude (Anthropic)</option>
-                    <option value="gemini">Gemini (Google)</option>
-                    <option value="glm">GLM (Zhipu)</option>
-                    <option value="deepseek">DeepSeek</option>
-                  </select>
+              </details>
+
+              <!-- Dynamic Multi-Agent Brainstorm Roster -->
+              <div class="roster-builder">
+                <div class="roster-header">
+                  <div>
+                    <strong>👥 ทีม AI สำหรับงานนี้ (Dynamic Brainstorm Roster)</strong>
+                    <span class="help-text">เพิ่ม/ลบ บทบาท (Roles), เปลี่ยนค่าย AI (Providers), และเลือก Model แยกแต่ละบทบาทได้อย่างอิสระ</span>
+                  </div>
+                  <div class="preset-toolbar">
+                    <select id="team-preset-select" title="เลือกชุดทีมสำเร็จรูป">
+                      <option value="brainstorm_practical">Preset: Multi-Agent Brainstorm (3 Roles)</option>
+                      <option value="iterative_dev">Preset: Brownfield Iterative Dev (4 Roles)</option>
+                      <option value="classic_bcd">Preset: Classic B / C / D Verification</option>
+                    </select>
+                    <button id="apply-preset-btn" type="button" class="btn btn-ghost btn-sm">ใช้ Preset</button>
+                    <button id="add-participant-btn" type="button" class="btn btn-primary btn-sm">+ เพิ่ม Role</button>
+                  </div>
                 </div>
-                <div class="form-group">
-                  <label for="provider-d" title="เลือกเว็บแชต AI สำหรับบทบาท Context D (Reviewer - ผู้ทบทวนอิสระ)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท D (ผู้ทบทวน)">
-                    Context D Provider <span class="tooltip-badge" title="บทบาท D (Reviewer): ท้าทายข้อขัดแย้ง ตรวจสอบกรณีขอบ และข้อจำกัด">?</span>
-                  </label>
-                  <select id="provider-d" title="เลือกค่าย AI สำหรับ Context D">
-                    <option value="gemini" selected>Gemini (Google)</option>
-                    <option value="claude">Claude (Anthropic)</option>
-                    <option value="chatgpt">ChatGPT (OpenAI)</option>
-                    <option value="glm">GLM (Zhipu)</option>
-                    <option value="deepseek">DeepSeek</option>
-                  </select>
-                </div>
+                <div id="dynamic-roster-list" class="dynamic-roster-list"></div>
               </div>
 
+              <!-- Legacy B/C/D quick selects kept synced in collapsible details for backward compatibility -->
+              <details class="legacy-provider-fallback">
+                <summary class="help-text">⚙️ Legacy Classic B/C/D Provider Mapping (Synced with Roster B/C/D)</summary>
+                <div class="form-grid-3 provider-assignment-row" style="margin-top:8px;">
+                  <div class="form-group">
+                    <label for="provider-b" title="เลือกเว็บแชต AI สำหรับบทบาท Context B (Analyst - ผู้วิเคราะห์หลัก)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท B (นักวิเคราะห์)">
+                      Context B Provider <span class="tooltip-badge" title="บทบาท B (Analyst): วิเคราะห์โจทย์หลักและสรุปหลักฐาน">?</span>
+                    </label>
+                    <select id="provider-b" title="เลือกค่าย AI สำหรับ Context B">
+                      <option value="claude" selected>Claude (Anthropic)</option>
+                      <option value="chatgpt">ChatGPT (OpenAI)</option>
+                      <option value="gemini">Gemini (Google)</option>
+                      <option value="glm">GLM (Zhipu)</option>
+                      <option value="deepseek">DeepSeek</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label for="provider-c" title="เลือกเว็บแชต AI สำหรับบทบาท Context C (Verifier - ผู้ตรวจสอบตัวเลขและช่องโหว่)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท C (ผู้ตรวจสอบ)">
+                      Context C Provider <span class="tooltip-badge" title="บทบาท C (Verifier): ตรวจสอบความถูกต้อง สมมติฐาน และหลักฐานที่ขาดหาย">?</span>
+                    </label>
+                    <select id="provider-c" title="เลือกค่าย AI สำหรับ Context C">
+                      <option value="chatgpt" selected>ChatGPT (OpenAI)</option>
+                      <option value="claude">Claude (Anthropic)</option>
+                      <option value="gemini">Gemini (Google)</option>
+                      <option value="glm">GLM (Zhipu)</option>
+                      <option value="deepseek">DeepSeek</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label for="provider-d" title="เลือกเว็บแชต AI สำหรับบทบาท Context D (Reviewer - ผู้ทบทวนอิสระ)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท D (ผู้ทบทวน)">
+                      Context D Provider <span class="tooltip-badge" title="บทบาท D (Reviewer): ท้าทายข้อขัดแย้ง ตรวจสอบกรณีขอบ และข้อจำกัด">?</span>
+                    </label>
+                    <select id="provider-d" title="เลือกค่าย AI สำหรับ Context D">
+                      <option value="gemini" selected>Gemini (Google)</option>
+                      <option value="claude">Claude (Anthropic)</option>
+                      <option value="chatgpt">ChatGPT (OpenAI)</option>
+                      <option value="glm">GLM (Zhipu)</option>
+                      <option value="deepseek">DeepSeek</option>
+                    </select>
+                  </div>
+                </div>
+              </details>
+
               <div class="form-group">
-                <label for="scenario" title="โจทย์และสถานการณ์ทำงาน (Task Brief & Input Scenario): รายละเอียดงานที่ต้องการให้ AI ทั้ง 3 บทบาทช่วยวิเคราะห์" data-tooltip="ระบุรายละเอียดโจทย์หรือปัญหาที่ต้องการให้ AI วิเคราะห์">
-                  Task Brief &amp; Input Scenario <span class="tooltip-badge" title="คำอธิบายโจทย์ ขอบเขต และข้อกำหนดที่จะถูกส่งไปพร้อมลายเซ็น SHA-256">?</span>
+                <label for="scenario" title="โจทย์และสถานการณ์ทำงาน (Task Brief & Input Scenario): รายละเอียดงานที่ต้องการให้ AI ช่วยวิเคราะห์หรือปรับปรุง" data-tooltip="ระบุรายละเอียดโจทย์หรือเป้าหมายที่ต้องการให้ AI ช่วยคิด/พัฒนาต่อ">
+                  Task Brief &amp; Goal (โจทย์งาน / ประเด็น Brainstorm) <span class="tooltip-badge" title="คำอธิบายโจทย์ ขอบเขต และข้อกำหนดที่จะถูกส่งไปพร้อมบริบทโปรเจกต์และลายเซ็น SHA-256">?</span>
                 </label>
-                <textarea id="scenario" rows="3" required title="พิมพ์คำอธิบายงานหรือโจทย์ที่ต้องการวิเคราะห์" placeholder="Enter research, architecture, or audit scenario...">Analyze multi-agent architecture and verify zero-mutation safety boundary constraints.</textarea>
+                <textarea id="scenario" rows="3" required title="พิมพ์คำอธิบายงานหรือโจทย์ที่ต้องการวิเคราะห์" placeholder="อธิบายเป้าหมาย ปัญหาที่ต้องการแก้ หรือหัวข้อที่อยากให้ทีม AI ช่วยกัน Brainstorm...">Analyze multi-agent architecture and propose practical improvements for existing code workflows.</textarea>
               </div>
 
               <div class="form-actions">
-                <span class="help-text" title="ระบบสร้างชุดคำสั่ง 3 ชุดพร้อม SHA-256 และแยกบริบทอ้างอิงเพื่อป้องกัน Prompt Injection">Generates 3 cryptographic SHA-256 work packets with untrusted reference boundaries.</span>
-                <button type="submit" class="btn btn-primary" title="กดเพื่อสร้าง Work Packet ทั้ง 3 บทบาท (B/C/D) พร้อมปุ่มคัดลอก 1-Click" data-tooltip="สร้างใบสั่งงาน B/C/D พร้อมลายเซ็น SHA-256">Dispatch Job Packets ↗</button>
+                <span id="dispatch-help-text" class="help-text" title="ระบบสร้างชุดคำสั่งที่ปลอดภัยพร้อม SHA-256 และบริบทโปรเจกต์">พร้อมสร้างชุดคำสั่ง Brainstorm ตาม Roster และแนบบริบทโปรเจกต์ที่เลือก</span>
+                <button id="dispatch-submit-btn" type="submit" class="btn btn-primary" title="กดเพื่อสร้าง Work Packet ตามทีม Roles ที่กำหนด พร้อมปุ่มคัดลอก 1-Click" data-tooltip="สร้างใบสั่งงาน Brainstorm / Continue Work">Dispatch Brainstorm / Job Packets ↗</button>
               </div>
             </form>
           </section>
@@ -242,18 +325,38 @@
           <section id="active-job-panel" class="card-panel hidden">
             <div class="panel-header">
               <div>
-                <span class="badge-num">02 / ACTIVE RELAY</span>
-                <h2 id="active-job-title" title="กระดานส่งต่อคำสั่งงานปัจจุบัน (Active Relay): คัดลอก Prompt ไปวางในเว็บ AI และนำ JSON คำตอบกลับมาส่งที่นี่" data-tooltip="จัดการคัดลอก Prompt และวางคำตอบ JSON ของงานปัจจุบัน">Job Details</h2>
+                <span class="badge-num">02 / ACTIVE BRAINSTORM &amp; RELAY</span>
+                <h2 id="active-job-title" title="กระดานส่งต่อคำสั่งงานปัจจุบัน (Active Relay): คัดลอก Prompt ไปวางใน AI และวางคำตอบกลับมาที่นี่" data-tooltip="จัดการคัดลอก Prompt และวางคำตอบภาษาคนหรือ JSON ของงานปัจจุบัน">Job Details</h2>
               </div>
               <div class="job-meta">
                 <span>JOB ID: <code id="active-job-id">-</code></span>
+                <span id="active-job-round" class="pill-tag green">Round 1</span>
+                <span id="active-job-parent" class="pill-tag hidden">From: -</span>
                 <span>MODEL: <span id="active-job-model" class="badge model-badge flash">gemini-3.8-flash</span></span>
                 <span>STATUS: <span id="active-job-status" class="status-tag">PENDING</span></span>
                 <button id="refresh-job-btn" class="btn btn-ghost btn-sm" type="button" title="รีเฟรชสถานะของงานปัจจุบันจากเซิร์ฟเวอร์">↻ Refresh</button>
               </div>
             </div>
 
-            <div class="worker-cards-grid">
+            <div id="active-job-goal-banner" class="sup-goal-banner hidden"></div>
+
+            <!-- Inline Edit Active Roles/Providers/Models Drawer -->
+            <details id="edit-active-participants-details" class="context-drawer" style="margin-bottom:14px;">
+              <summary class="context-summary">
+                <span>⚙️ แก้ไข/เพิ่มบทบาท &amp; โมเดลในงานนี้ (Edit Active Job Roles, Providers &amp; Models)</span>
+                <span class="pill-tag">Live Update</span>
+              </summary>
+              <div class="context-drawer-body">
+                <p class="help-text">คุณสามารถเพิ่มบทบาทใหม่ หรือเปลี่ยน Provider/Model ของบทบาทที่ยังไม่สมบูรณ์ได้โดยไม่กระทบคำตอบที่ส่งเข้ามาแล้ว</p>
+                <div id="active-roster-editor" class="dynamic-roster-list" style="margin-top:8px;"></div>
+                <div class="bundle-actions" style="margin-top:10px;">
+                  <button id="add-active-participant-btn" type="button" class="btn btn-ghost btn-sm">+ เพิ่ม Role ในงานนี้</button>
+                  <button id="save-active-participants-btn" type="button" class="btn btn-primary btn-sm">💾 บันทึกการเปลี่ยน Roster งานนี้</button>
+                </div>
+              </div>
+            </details>
+
+            <div id="worker-cards-grid" class="worker-cards-grid">
               <!-- Context B Card -->
               <article class="worker-card" data-role="B" title="การ์ดบทบาท B (Analyst): คัดลอก Prompt ไปวางในเว็บ AI และนำผลลัพธ์ JSON กลับมาวางด้านล่าง">
                 <div class="card-top">
@@ -321,19 +424,27 @@
               </article>
             </div>
 
-            <!-- Section 3: Synthesis & Bundle Export -->
-            <div class="synthesis-panel" title="ส่วนสังเคราะห์ผลลัพธ์ (Synthesis & Review): รวมคำตอบที่ผ่านการตรวจสอบครบทั้ง 3 บทบาทเป็น JSON Bundle">
+            <!-- Section 3: Human Synthesis & Bundle Export -->
+            <div class="synthesis-panel" title="ส่วนสังเคราะห์ผลลัพธ์ (Synthesis & Review): เปรียบเทียบมุมมองของทุกบทบาท อ่านเข้าใจง่าย และเปิดรอบถัดไปได้ทันที">
               <div class="synthesis-header">
                 <div>
                   <span class="badge-num">03 / SYNTHESIS &amp; REVIEW</span>
-                  <h3 title="รวมผลลัพธ์จาก B/C/D ที่ผ่านการตรวจสอบ SHA-256 แล้ว เพื่อนำไปส่งต่อให้ Reviewer/Orchestrator" data-tooltip="รวมคำตอบที่ผ่านการตรวจสอบแล้วทั้ง 3 บริบท">Verified Multi-Context Bundle</h3>
+                  <h3 title="สรุปผลลัพธ์จากทีม AI ทุกบทบาทในรูปแบบที่คนอ่านเข้าใจง่าย พร้อมปุ่มส่งต่อรอบถัดไป" data-tooltip="เปรียบเทียบความเห็นและสังเคราะห์ข้อสรุปจากทีม AI">Human Synthesis &amp; Multi-Context Summary</h3>
                 </div>
                 <div class="bundle-actions">
-                  <button id="copy-bundle-btn" class="btn btn-primary btn-sm" disabled title="คัดลอก Verified Bundle ทั้งหมดไปยัง Clipboard">📋 Copy Verified Bundle</button>
-                  <button id="download-bundle-btn" class="btn btn-ghost btn-sm" disabled title="ดาวน์โหลด Verified Bundle เป็นไฟล์ JSON">↓ Export JSON Bundle</button>
+                  <button id="copy-synthesis-prompt-btn" type="button" class="btn btn-primary btn-sm" disabled title="คัดลอกชุดสรุปทั้งหมดเพื่อนำไปให้ Reviewer/Argon สรุปหรือตัดสินใจขั้นสุดท้าย">✨ Copy Synthesis Prompt</button>
+                  <button id="continue-next-round-btn" type="button" class="btn btn-ghost btn-sm" title="นำสรุปของรอบนี้ไปเปิดรอบ Brainstorm / ทำงานต่อ (Round N+1)">🔁 Start Next Round (R+1)</button>
+                  <button id="copy-bundle-btn" class="btn btn-ghost btn-sm" disabled title="คัดลอก Verified Bundle ทั้งหมดไปยัง Clipboard">📋 Copy JSON Bundle</button>
+                  <button id="download-bundle-btn" class="btn btn-ghost btn-sm" disabled title="ดาวน์โหลด Verified Bundle เป็นไฟล์ JSON">↓ Export JSON</button>
                 </div>
               </div>
-              <pre id="bundle-preview" class="code-preview">Submit validated responses from all 3 contexts to unlock synthesis bundle.</pre>
+              <div id="human-synthesis-cards" class="synthesis-cards-grid">
+                <span class="empty-hint">ส่งคำตอบจากทีม AI อย่างน้อย 1 บทบาท เพื่อแสดงการเปรียบเทียบผลลัพธ์และข้อจำกัดแบบอ่านง่ายที่นี่</span>
+              </div>
+              <details class="tech-drawer" style="margin-top:12px;">
+                <summary>🔍 Technical Inspector: Raw Verified Bundle JSON</summary>
+                <pre id="bundle-preview" class="code-preview">Submit validated responses from contexts to unlock synthesis bundle.</pre>
+              </details>
             </div>
           </section>
 
@@ -557,6 +668,131 @@
                 </div>
               </div>
             </form>
+          </section>
+        </div>
+
+        <!-- TAB 4: Roles, Providers & Models Studio -->
+        <div id="tab-catalog" class="tab-panel hidden">
+          <section class="card-panel">
+            <div class="panel-header">
+              <div>
+                <span class="badge-num">STUDIO / AGENT CATALOG</span>
+                <h2>Roles, Providers &amp; Models Studio</h2>
+              </div>
+              <div class="bundle-actions">
+                <span class="pill-tag green">SQLite Persisted</span>
+                <button id="refresh-catalog-btn" type="button" class="btn btn-ghost btn-sm">↻ Refresh Catalog</button>
+              </div>
+            </div>
+            <p class="role-desc">เพิ่ม แก้ไข หรือลบ บทบาท (Roles), ผู้ให้บริการ (WebUI / Local CLI / Custom Providers) และรายชื่อโมเดล (Models) สำหรับนำไปใช้จัดทีม Brainstorm ในแต่ละงานได้อย่างอิสระ (หมายเหตุ: Gemini 4 Argon สงวนสิทธิ์เป็น Review &amp; Merge Only เสมอ)</p>
+
+            <div class="studio-grid">
+              <!-- Roles Manager -->
+              <div class="settings-block">
+                <h3>1. Agent Roles (บทบาทการทำงาน)</h3>
+                <form id="catalog-role-form" class="studio-form">
+                  <div class="form-grid-2">
+                    <div class="form-group">
+                      <label for="cat-role-id">Role ID</label>
+                      <input id="cat-role-id" required pattern="[0-9a-zA-Z_.-]{1,64}" placeholder="e.g. ARCH or SECURITY">
+                    </div>
+                    <div class="form-group">
+                      <label for="cat-role-name">Display Name</label>
+                      <input id="cat-role-name" required placeholder="e.g. Security Auditor">
+                    </div>
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="form-group">
+                      <label for="cat-role-provider">Default Provider</label>
+                      <select id="cat-role-provider"></select>
+                    </div>
+                    <div class="form-group">
+                      <label for="cat-role-model">Default Model</label>
+                      <select id="cat-role-model"></select>
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="cat-role-task">Role Instruction / Focus</label>
+                    <textarea id="cat-role-task" rows="2" required placeholder="อธิบายหน้าที่ของบทบาทนี้เวลาวิเคราะห์งาน..."></textarea>
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-sm">💾 Save / Add Role</button>
+                </form>
+                <div id="catalog-roles-list" class="catalog-list"></div>
+              </div>
+
+              <!-- Providers Manager -->
+              <div class="settings-block">
+                <h3>2. Providers (WebUI / Local CLI / Custom)</h3>
+                <form id="catalog-provider-form" class="studio-form">
+                  <div class="form-grid-2">
+                    <div class="form-group">
+                      <label for="cat-prov-id">Provider ID</label>
+                      <input id="cat-prov-id" required pattern="[0-9a-zA-Z_.-]{1,64}" placeholder="e.g. perplexity or antigravity">
+                    </div>
+                    <div class="form-group">
+                      <label for="cat-prov-name">Provider Name</label>
+                      <input id="cat-prov-name" required placeholder="e.g. Perplexity Pro">
+                    </div>
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="form-group">
+                      <label for="cat-prov-kind">Type</label>
+                      <select id="cat-prov-kind">
+                        <option value="webui" selected>WebUI Chat</option>
+                        <option value="cli">Local CLI</option>
+                        <option value="custom">Custom Endpoint</option>
+                      </select>
+                    </div>
+                    <div class="form-group">
+                      <label for="cat-prov-model">Default Model</label>
+                      <select id="cat-prov-model"></select>
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="cat-prov-desc">Description</label>
+                    <input id="cat-prov-desc" placeholder="รายละเอียดการใช้งานหรือ URL อ้างอิง">
+                  </div>
+                  <button type="submit" class="btn btn-primary btn-sm">💾 Save / Add Provider</button>
+                </form>
+                <div id="catalog-providers-list" class="catalog-list"></div>
+              </div>
+            </div>
+
+            <!-- Models Manager -->
+            <div class="settings-block" style="margin-top:16px;">
+              <h3>3. Models Catalog (โมเดลที่เลือกใช้ได้ในแต่ละ Role)</h3>
+              <form id="catalog-model-form" class="studio-form">
+                <div class="form-grid-4">
+                  <div class="form-group">
+                    <label for="cat-model-id">Model ID</label>
+                    <input id="cat-model-id" required pattern="[0-9a-zA-Z_.-]{1,64}" placeholder="e.g. gpt-5.4-thinking">
+                  </div>
+                  <div class="form-group">
+                    <label for="cat-model-name">Display Name</label>
+                    <input id="cat-model-name" required placeholder="e.g. GPT-5.4 Thinking">
+                  </div>
+                  <div class="form-group">
+                    <label for="cat-model-provider">Provider</label>
+                    <select id="cat-model-provider"></select>
+                  </div>
+                  <div class="form-group">
+                    <label for="cat-model-tier">Tier Label</label>
+                    <select id="cat-model-tier">
+                      <option value="worker_default">Worker Default</option>
+                      <option value="worker_reasoning" selected>Worker Reasoning</option>
+                      <option value="hard_tasks">Hard Tasks Only</option>
+                      <option value="external_webui">External WebUI</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-actions" style="margin-top:6px;">
+                  <span class="help-text">หมายเหตุ: ระบบบังคับล็อกให้โมเดลที่มีชื่อ `argon` เป็น Review &amp; Merge Only อัตโนมัติ</span>
+                  <button type="submit" class="btn btn-primary btn-sm">💾 Save / Add Model</button>
+                </div>
+              </form>
+              <div id="catalog-models-list" class="catalog-list catalog-models-grid"></div>
+            </div>
           </section>
         </div>
       </div>

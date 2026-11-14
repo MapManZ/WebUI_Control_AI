@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -35,7 +36,8 @@ from src.mcp.proxy_mcp import (
     encrypt_env,
 )
 from src.qa.runner import redact
-from src.sandbox.path_guard import PathViolation
+from src.sandbox.path_guard import PathViolation, is_reparse_point, resolve_in_root, validate_relative_path
+from src.sandbox.workdir_guard import PROTECTED_REL_SUBPATHS, validate_workdir
 from src.webui.settings_store import DashboardSettingsStore
 from src.workers.webui_packet_worker import (
     DEFAULT_ROLES,
@@ -45,6 +47,8 @@ from src.workers.webui_packet_worker import (
     compute_digest,
     iso_utc,
     make_bundle,
+    make_packet,
+    parse_flexible_reply,
     parse_iso_utc,
     prompt_for,
     utc_now,
@@ -241,6 +245,7 @@ class SupervisorQueryService:
 
         return {
             "job_id": job_id,
+            "goal": _redact_data(contract.get("goal", "")),
             "source_type": "supervisor_cli",
             "batch_id": str(c_dict.get("batch_id", "")),
             "batch_ordinal": int(c_dict.get("batch_ordinal", 1)),
@@ -547,6 +552,156 @@ class RegistryStore:
             return entry
 
 
+_EXCLUDED_CONTEXT_DIRS = {
+    ".git",
+    ".runtime",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+}
+
+
+def collect_workspace_context(
+    working_dir: Path | str,
+    workspace_root: Path | str,
+    *,
+    requested_files: Optional[List[str]] = None,
+    include_tree: bool = True,
+    include_git: bool = True,
+    max_files_list: int = 120,
+    max_file_chars: int = 8000,
+) -> Dict[str, Any]:
+    """Read-only, PathGuard-enforced workspace context snapshot for continuing existing projects."""
+    workdir_info = validate_workdir(str(working_dir), workspace_root)
+    wd_path = Path(workdir_info["working_directory"])
+    ws_path = Path(workdir_info["workspace_root"])
+
+    available_files: List[str] = []
+    tree_lines: List[str] = []
+    for cur_root, dirnames, filenames in os.walk(wd_path):
+        # Prune protected or noisy directories and reparse points
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            if d in _EXCLUDED_CONTEXT_DIRS or d.startswith("."):
+                continue
+            cand_dir = Path(cur_root) / d
+            if is_reparse_point(cand_dir):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        rel_dir = Path(cur_root).relative_to(wd_path).as_posix()
+        if include_tree and len(tree_lines) < 80 and rel_dir != ".":
+            tree_lines.append(f"{rel_dir}/")
+
+        for fname in sorted(filenames):
+            fpath = Path(cur_root) / fname
+            if is_reparse_point(fpath):
+                continue
+            rel_file = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+            if len(available_files) < max_files_list:
+                available_files.append(rel_file)
+            if include_tree and len(tree_lines) < 80:
+                tree_lines.append(f"  {rel_file}")
+        if len(available_files) >= max_files_list and (not include_tree or len(tree_lines) >= 80):
+            break
+
+    git_summary = ""
+    if include_git:
+        parts: List[str] = []
+        try:
+            st = subprocess.run(
+                ["git", "status", "--short"],
+                cwd=str(ws_path),
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=3,
+            )
+            if st.returncode == 0:
+                status_txt = redact((st.stdout or "").strip())
+                parts.append("Git Status:\n" + (status_txt or "(clean working tree)"))
+        except Exception:
+            pass
+        try:
+            lg = subprocess.run(
+                ["git", "log", "-n", "5", "--oneline"],
+                cwd=str(ws_path),
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=3,
+            )
+            if lg.returncode == 0 and lg.stdout.strip():
+                parts.append("Recent Commits:\n" + redact(lg.stdout.strip()))
+        except Exception:
+            pass
+        git_summary = "\n\n".join(parts)
+
+    attached_files: List[Dict[str, str]] = []
+    if requested_files:
+        for raw_rel in list(requested_files)[:10]:
+            rel_norm = validate_relative_path(str(raw_rel), allow_glob=False)
+            top_part = rel_norm.split("/", 1)[0]
+            if top_part in _EXCLUDED_CONTEXT_DIRS:
+                raise PathViolation("PROTECTED_PATH", f"Access to protected subpath denied: {rel_norm}")
+            resolved = resolve_in_root(wd_path, rel_norm, must_exist=True)
+            if not resolved.is_file():
+                raise PathViolation("NOT_A_FILE", f"Requested context path is not a file: {rel_norm}")
+            content = resolved.read_text(encoding="utf-8", errors="replace")[:max_file_chars]
+            attached_files.append({
+                "path": rel_norm,
+                "content": redact(content),
+            })
+
+    return {
+        "ok": True,
+        "working_directory": workdir_info["working_directory"],
+        "relative_path": workdir_info["relative_path"],
+        "available_files": available_files,
+        "project_tree": "\n".join(tree_lines) if include_tree else "",
+        "git_summary": git_summary,
+        "attached_files": attached_files,
+    }
+
+
+def _build_synthesis_prompt(
+    case_id: str,
+    job_id: str,
+    round_num: int,
+    scenario: str,
+    slots: Dict[str, Dict[str, Any]],
+) -> str:
+    """Build a human-friendly synthesis prompt summarizing all role contributions."""
+    lines: List[str] = [
+        f"=== MULTI-AGENT SYNTHESIS SUMMARY (CASE: {case_id} | ROUND {round_num} | JOB: {job_id}) ===",
+        f"Goal / Scenario:\n{scenario}\n",
+        "--- CONTRIBUTIONS BY ROLE ---",
+    ]
+    for cid, slot in slots.items():
+        role_name = slot.get("role", cid)
+        prov = str(slot.get("provider", "-")).upper()
+        model = slot.get("model") or "default"
+        st = slot.get("status", "pending")
+        lines.append(f"\n[{cid}: {role_name} | Provider: {prov} | Model: {model} | Status: {st}]")
+        res = slot.get("result")
+        if isinstance(res, dict):
+            lines.append("Finding:\n" + str(res.get("finding", "")).strip())
+            ev = res.get("evidence") or []
+            if ev:
+                lines.append("Evidence:\n" + "\n".join(f"- {item}" for item in ev))
+            lim = res.get("limitations") or []
+            if lim:
+                lines.append("Limitations / Risks:\n" + "\n".join(f"- {item}" for item in lim))
+        else:
+            lines.append("(No verified response submitted yet)")
+    lines.append("\n--- NEXT ACTION ---")
+    lines.append("Synthesize consensus, resolve disagreements, and list concrete next steps.")
+    return "\n".join(lines)
+
+
 class HubStore:
     """Thread-safe persistent storage for WebUI relay jobs, settings, and external MCP configs."""
 
@@ -566,6 +721,7 @@ class HubStore:
         default_hub = (REPO_ROOT / ".runtime" / "webui_hub").resolve()
         is_default_hub = self.dir.resolve() == default_hub
         resolved_workspace = workspace_root or REPO_ROOT
+        self.workspace_root = Path(resolved_workspace).resolve()
 
         if settings_db_path is None:
             settings_db_path = (
@@ -620,19 +776,35 @@ class HubStore:
         job_id: Optional[str] = None,
         provider_map: Optional[Dict[str, str]] = None,
         model: Optional[str] = None,
+        *,
+        participants: Optional[List[Dict[str, Any]]] = None,
+        round_num: int = 1,
+        parent_job_id: Optional[str] = None,
+        existing_context: Optional[Dict[str, Any]] = None,
+        response_mode: str = "strict_json",
     ) -> Dict[str, Any]:
         with self._lock:
+            redacted_ctx = _redact_data(existing_context) if isinstance(existing_context, dict) else None
             bundle = make_bundle(
                 case_id=case_id,
                 scenario=scenario,
                 ttl_seconds=ttl_seconds,
                 job_id=job_id,
                 provider_map=provider_map,
+                participants=participants,
+                round_num=round_num,
+                parent_job_id=parent_job_id,
+                existing_context=redacted_ctx,
+                model=model,
+                response_mode=response_mode,
             )
             state = {
                 "bundle": bundle,
                 "replies": {},
                 "model": model or "gemini-3.8-flash",
+                "round": round_num,
+                "parent_job_id": parent_job_id,
+                "response_mode": bundle.get("response_mode", "strict_json"),
                 "created_utc": iso_utc(utc_now()),
             }
             self._write_state(bundle["job_id"], state)
@@ -645,12 +817,15 @@ class HubStore:
             packets = bundle.get("packets", {})
             replies = state.get("replies", {})
             now = utc_now()
+            response_mode = bundle.get("response_mode", state.get("response_mode", "strict_json"))
 
             slots = {}
             accepted: Dict[str, Any] = {}
             issues: List[str] = []
 
             for role, packet in packets.items():
+                pkt_model = packet.get("model") or state.get("model", "gemini-3.8-flash")
+                pkt_task = packet.get("task", "")
                 record = replies.get(role)
                 if record:
                     rec_time = parse_iso_utc(record["received_utc"])
@@ -660,6 +835,8 @@ class HubStore:
                         slots[role] = {
                             "role": packet.get("role", role),
                             "provider": packet.get("provider", "chatgpt"),
+                            "model": pkt_model,
+                            "task": pkt_task,
                             "status": validation["data"].get("status", "completed"),
                             "result": validation["data"],
                             "received_utc": record["received_utc"],
@@ -669,6 +846,8 @@ class HubStore:
                         slots[role] = {
                             "role": packet.get("role", role),
                             "provider": packet.get("provider", "chatgpt"),
+                            "model": pkt_model,
+                            "task": pkt_task,
                             "status": "invalid",
                             "error": validation.get("issues"),
                         }
@@ -678,6 +857,8 @@ class HubStore:
                     slots[role] = {
                         "role": packet.get("role", role),
                         "provider": packet.get("provider", "chatgpt"),
+                        "model": pkt_model,
+                        "task": pkt_task,
                         "status": "expired" if expired else "pending",
                         "result": None,
                         "received_utc": None,
@@ -685,7 +866,9 @@ class HubStore:
 
             # Overall status calculation
             any_expired = any(s["status"] == "expired" for s in slots.values())
-            all_completed = len(accepted) == len(packets) and all(r.get("status") == "completed" for r in accepted.values())
+            all_completed = len(packets) > 0 and len(accepted) == len(packets) and all(
+                r.get("status") == "completed" for r in accepted.values()
+            )
             any_blocked = any(r.get("status") == "blocked" for r in accepted.values())
 
             if issues:
@@ -701,11 +884,28 @@ class HubStore:
 
             missing = [r for r, s in slots.items() if s["status"] in ("pending", "expired")]
 
-            prompts = {role: prompt_for(packet) for role, packet in packets.items()}
+            prompts = {
+                role: prompt_for(packet, response_mode=response_mode)
+                for role, packet in packets.items()
+            }
+            first_pkt = next(iter(packets.values()), {})
+            scenario_text = bundle.get("scenario") or first_pkt.get("scenario", "")
+            round_num = int(bundle.get("round", state.get("round", 1)))
+            parent_job_id = bundle.get("parent_job_id", state.get("parent_job_id"))
+            existing_ctx = bundle.get("existing_context") or first_pkt.get("existing_context")
+            synthesis_prompt = _build_synthesis_prompt(
+                bundle["case_id"], bundle["job_id"], round_num, scenario_text, slots
+            )
 
             return {
                 "job_id": bundle["job_id"],
                 "case_id": bundle["case_id"],
+                "round": round_num,
+                "parent_job_id": parent_job_id,
+                "scenario": scenario_text,
+                "existing_context": existing_ctx,
+                "response_mode": response_mode,
+                "participants": bundle.get("participants"),
                 "model": state.get("model", "gemini-3.8-flash"),
                 "created_utc": state["created_utc"],
                 "status": overall_status,
@@ -715,6 +915,7 @@ class HubStore:
                 "packets": packets,
                 "issues": issues,
                 "missing": missing,
+                "synthesis_prompt": synthesis_prompt,
                 "decision_authority": "HUMAN_OPERATOR_REVIEW",
             }
 
@@ -732,6 +933,10 @@ class HubStore:
                         jobs.append({
                             "job_id": v["job_id"],
                             "case_id": v["case_id"],
+                            "round": v.get("round", 1),
+                            "parent_job_id": v.get("parent_job_id"),
+                            "scenario_preview": (v.get("scenario") or "")[:140],
+                            "role_count": len(v.get("slots", {})),
                             "created_utc": v["created_utc"],
                             "status": v["status"],
                             "missing": v["missing"],
@@ -744,20 +949,31 @@ class HubStore:
     def submit_reply(
         self,
         job_id: str,
-        response: Dict[str, Any],
+        response: Any,
         allow_overwrite: bool = False,
+        *,
+        flexible: bool = False,
+        context_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             state = self._read_state(job_id)
-            if not isinstance(response, dict):
-                raise ValueError("Response must be a JSON object")
-
-            role = response.get("context_id")
             bundle = state.get("bundle", {})
             packets = bundle.get("packets", {})
 
+            if isinstance(response, dict):
+                role = context_id or response.get("context_id")
+            else:
+                role = context_id
+                if not flexible:
+                    raise ValueError("Response must be a JSON object")
+
             if role not in packets:
                 raise ValueError(f"Unknown context_id/role '{role}'. Job contains roles: {list(packets.keys())}")
+
+            packet = packets[role]
+            normalized_response = parse_flexible_reply(packet, response) if flexible else response
+            if not isinstance(normalized_response, dict):
+                raise ValueError("Response must be a JSON object")
 
             replies = state.setdefault("replies", {})
             if role in replies:
@@ -768,18 +984,168 @@ class HubStore:
                         raise ValueError(f"Conflict: Role '{role}' already has a completed reply for job '{job_id}'")
                     state.setdefault("reply_history", []).append(prior)
 
-            packet = packets[role]
             now = utc_now()
-            validation = verify_and_import_response(packet, response, received_at=now)
+            validation = verify_and_import_response(packet, normalized_response, received_at=now)
             if not validation.get("valid"):
                 raise ValueError(f"Response validation failed: {', '.join(validation.get('issues', []))}")
 
             replies[role] = {
-                "response": response,
+                "response": normalized_response,
                 "received_utc": iso_utc(now),
             }
             self._write_state(job_id, state)
             return self.view_job(job_id)
+
+    def update_job_participants(
+        self,
+        job_id: str,
+        participants: List[Dict[str, Any]],
+        *,
+        scenario: Optional[str] = None,
+        response_mode: Optional[str] = None,
+        ttl_seconds: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Add, edit, or remove role/provider/model slots on an active job while preserving matching replies."""
+        if not participants or not isinstance(participants, list):
+            raise ValueError("participants must be a non-empty list")
+        with self._lock:
+            state = self._read_state(job_id)
+            old_bundle = state.get("bundle", {})
+            old_packets = old_bundle.get("packets", {})
+            old_replies = state.get("replies", {})
+            first_pkt = next(iter(old_packets.values()), {})
+            effective_scenario = (scenario.strip() if isinstance(scenario, str) and scenario.strip()
+                                  else (old_bundle.get("scenario") or first_pkt.get("scenario", "")))
+            effective_round = int(old_bundle.get("round", state.get("round", 1)))
+            effective_parent = old_bundle.get("parent_job_id", state.get("parent_job_id"))
+            effective_ctx = old_bundle.get("existing_context") or first_pkt.get("existing_context")
+            effective_ttl = int(ttl_seconds or 600)
+            scenario_changed = effective_scenario != (old_bundle.get("scenario") or first_pkt.get("scenario", ""))
+
+            fresh_bundle = make_bundle(
+                case_id=old_bundle["case_id"],
+                scenario=effective_scenario,
+                ttl_seconds=effective_ttl,
+                job_id=job_id,
+                participants=participants,
+                round_num=effective_round,
+                parent_job_id=effective_parent,
+                existing_context=effective_ctx,
+                model=state.get("model"),
+                response_mode=response_mode or old_bundle.get("response_mode", "strict_json"),
+            )
+
+            # Preserve exact signed packets (and valid replies) for unchanged participant configs
+            kept_replies: Dict[str, Any] = {}
+            new_packets = fresh_bundle["packets"]
+            for cid, npkt in new_packets.items():
+                opkt = old_packets.get(cid)
+                if (
+                    opkt
+                    and not scenario_changed
+                    and opkt.get("role") == npkt.get("role")
+                    and opkt.get("provider") == npkt.get("provider")
+                    and opkt.get("model") == npkt.get("model")
+                    and opkt.get("task") == npkt.get("task")
+                ):
+                    new_packets[cid] = opkt
+                    if cid in old_replies:
+                        kept_replies[cid] = old_replies[cid]
+
+            state["bundle"] = fresh_bundle
+            state["replies"] = kept_replies
+            state["response_mode"] = fresh_bundle["response_mode"]
+            self._write_state(job_id, state)
+            return self.view_job(job_id)
+
+    def continue_job(
+        self,
+        source_job_id: str,
+        *,
+        supervisor_query: Optional[SupervisorQueryService] = None,
+        new_case_id: Optional[str] = None,
+        follow_up_goal: Optional[str] = None,
+        participants: Optional[List[Dict[str, Any]]] = None,
+        existing_context: Optional[Dict[str, Any]] = None,
+        ttl_seconds: int = 600,
+        model: Optional[str] = None,
+        response_mode: str = "human_markdown",
+    ) -> Dict[str, Any]:
+        """Create Round N+1 or a follow-up brainstorm/dev job continuing from an existing Relay or Supervisor job."""
+        prev_round = 1
+        prev_case = source_job_id
+        prev_scenario = ""
+        prev_participants = None
+        summary_parts: List[str] = []
+
+        found_in_hub = False
+        try:
+            src_view = self.view_job(source_job_id)
+            found_in_hub = True
+            prev_round = int(src_view.get("round", 1))
+            prev_case = str(src_view.get("case_id") or source_job_id)
+            prev_scenario = str(src_view.get("scenario") or "")
+            summary_parts.append(src_view.get("synthesis_prompt") or prev_scenario)
+            if src_view.get("participants"):
+                prev_participants = src_view["participants"]
+            else:
+                prev_participants = [
+                    {
+                        "context_id": cid,
+                        "role": slot.get("role", cid),
+                        "provider": slot.get("provider", "chatgpt"),
+                        "model": slot.get("model") or src_view.get("model", "gemini-3.8-flash"),
+                        "task": (src_view.get("packets", {}).get(cid, {}) or {}).get("task", ""),
+                    }
+                    for cid, slot in src_view.get("slots", {}).items()
+                ]
+        except FileNotFoundError:
+            pass
+
+        if not found_in_hub:
+            if supervisor_query is None:
+                raise FileNotFoundError(f"Source job '{source_job_id}' not found")
+            sup_det = supervisor_query.get_job(source_job_id)
+            prev_case = source_job_id
+            prev_scenario = str(sup_det.get("goal") or f"Continue work from {source_job_id}")
+            summary_parts.append(f"Source Supervisor Job: {source_job_id} (State: {sup_det.get('current_state')}, Gate: {sup_det.get('gate_verdict')})")
+            summary_parts.append(f"Original Goal: {prev_scenario}")
+            latest_gate = (sup_det.get("latest_evidence") or {}).get("gate") or {}
+            ch_files = latest_gate.get("changed_files") or (
+                ((sup_det.get("latest_evidence") or {}).get("worker_result") or {}).get("claimed_changed_files") or []
+            )
+            if ch_files:
+                summary_parts.append("Changed Files in Source Job: " + ", ".join(str(x) for x in ch_files))
+            h_preview = (sup_det.get("handoff") or {}).get("handoff_md_preview")
+            if h_preview:
+                summary_parts.append("Handoff Summary:\n" + str(h_preview)[:2000])
+            else:
+                stdout_prev = ((sup_det.get("latest_evidence") or {}).get("worker_result") or {}).get("stdout")
+                if stdout_prev:
+                    summary_parts.append("Worker Output Preview:\n" + str(stdout_prev)[:1200])
+
+        merged_ctx: Dict[str, Any] = dict(existing_context) if isinstance(existing_context, dict) else {}
+        merged_ctx["parent_job_id"] = source_job_id
+        merged_ctx["previous_summary"] = redact("\n\n".join(p for p in summary_parts if p).strip())[:5000]
+
+        next_round = prev_round + 1
+        effective_case = (new_case_id or f"{prev_case}-R{next_round}").strip()[:96]
+        effective_scenario = (follow_up_goal or "").strip() or (
+            f"[Continue from {source_job_id} - Round {next_round}] Build on the previous findings/changes: {prev_scenario}"
+        )
+        effective_participants = participants if participants else prev_participants
+
+        return self.create_job(
+            case_id=effective_case,
+            scenario=effective_scenario,
+            ttl_seconds=ttl_seconds,
+            model=model,
+            participants=effective_participants,
+            round_num=next_round,
+            parent_job_id=source_job_id,
+            existing_context=merged_ctx,
+            response_mode=response_mode,
+        )
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -915,6 +1281,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8")
         return json.loads(body) if body.strip() else {}
 
+    def _collect_optional_context(self, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Assemble optional workspace context (tree, git, files) & previous summary from request body."""
+        base_ctx: Dict[str, Any] = {}
+        raw_existing = body.get("existing_context")
+        if isinstance(raw_existing, dict):
+            base_ctx.update(raw_existing)
+
+        attach_tree = bool(body.get("attach_tree", False))
+        attach_git = bool(body.get("attach_git", False))
+        raw_files = body.get("attach_files")
+        req_files = [str(f).strip() for f in raw_files if str(f).strip()] if isinstance(raw_files, list) else []
+
+        if attach_tree or attach_git or req_files:
+            wd_info = self.store.settings.get_workdir()
+            ws_ctx = collect_workspace_context(
+                wd_info["working_directory"],
+                self.store.workspace_root,
+                requested_files=req_files or None,
+                include_tree=attach_tree,
+                include_git=attach_git,
+            )
+            if attach_tree and ws_ctx.get("project_tree") and not base_ctx.get("project_tree"):
+                base_ctx["project_tree"] = ws_ctx["project_tree"]
+            if attach_git and ws_ctx.get("git_summary") and not base_ctx.get("git_summary"):
+                base_ctx["git_summary"] = ws_ctx["git_summary"]
+            if ws_ctx.get("attached_files"):
+                existing_attached = list(base_ctx.get("attached_files") or [])
+                existing_paths = {str(x.get("path")) for x in existing_attached if isinstance(x, dict)}
+                for item in ws_ctx["attached_files"]:
+                    if item["path"] not in existing_paths:
+                        existing_attached.append(item)
+                base_ctx["attached_files"] = existing_attached
+
+        return base_ctx or None
+
     def do_GET(self) -> None:
         if not self._validate_host():
             self._send_json(403, {"error": "Forbidden: Invalid Host header"})
@@ -936,6 +1337,40 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "working_directory": workdir_info["working_directory"],
                 "timestamp_utc": iso_utc(utc_now()),
             })
+            return
+
+        # Agent Catalog (Roles, Providers, Models, Team Presets)
+        if path == "/api/catalog":
+            self._send_json(200, {"ok": True, "catalog": self.store.settings.get_agent_catalog()})
+            return
+
+        # Workspace Context Snapshot (PathGuard-enforced read-only)
+        if path == "/api/workspace/context":
+            try:
+                raw_tree = str(query.get("tree", ["1"])[0]).strip().lower()
+                raw_git = str(query.get("git", ["1"])[0]).strip().lower()
+                inc_tree = raw_tree not in ("0", "false", "no")
+                inc_git = raw_git not in ("0", "false", "no")
+                files_params = query.get("files", [])
+                req_files: List[str] = []
+                for fp in files_params:
+                    for part in str(fp).split(","):
+                        part = part.strip()
+                        if part:
+                            req_files.append(part)
+                wd_info = self.store.settings.get_workdir()
+                ctx = collect_workspace_context(
+                    wd_info["working_directory"],
+                    self.store.workspace_root,
+                    requested_files=req_files or None,
+                    include_tree=inc_tree,
+                    include_git=inc_git,
+                )
+                self._send_json(200, ctx)
+            except PathViolation as e:
+                self._send_json(403, {"error": str(e), "code": e.code})
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
             return
 
         # Active Working Directory
@@ -1077,6 +1512,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 job_id = body.get("job_id")
                 provider_map = body.get("provider_map")
                 model = body.get("model")
+                participants = body.get("participants")
+                raw_round = body.get("round_num", body.get("round", 1))
+                try:
+                    round_num = max(1, int(raw_round))
+                except (ValueError, TypeError):
+                    round_num = 1
+                parent_job_id = body.get("parent_job_id")
+                response_mode = str(body.get("response_mode", "strict_json")).strip() or "strict_json"
+                existing_context = self._collect_optional_context(body)
                 job_view = self.store.create_job(
                     case_id=case_id,
                     scenario=scenario,
@@ -1084,8 +1528,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     job_id=job_id,
                     provider_map=provider_map,
                     model=model,
+                    participants=participants,
+                    round_num=round_num,
+                    parent_job_id=parent_job_id,
+                    existing_context=existing_context,
+                    response_mode=response_mode,
                 )
                 self._send_json(201, job_view)
+            except PathViolation as e:
+                self._send_json(403, {"error": str(e), "code": e.code})
             except Exception as e:
                 self._send_json(400, {"error": str(e)})
             return
@@ -1096,14 +1547,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
             job_id = match_submit.group(1)
             try:
                 body = self._read_json_body()
-                resp_payload = body.get("response", body)
-                allow_overwrite = bool(body.get("allow_overwrite", False))
-                view = self.store.submit_reply(job_id, resp_payload, allow_overwrite=allow_overwrite)
+                flexible = bool(body.get("flexible", False))
+                context_id = body.get("context_id")
+                if "raw_text" in body:
+                    resp_payload = body.get("raw_text")
+                    flexible = True
+                    allow_overwrite = bool(body.get("allow_overwrite", True))
+                else:
+                    resp_payload = body.get("response", body)
+                    allow_overwrite = bool(body.get("allow_overwrite", False))
+                view = self.store.submit_reply(
+                    job_id,
+                    resp_payload,
+                    allow_overwrite=allow_overwrite,
+                    flexible=flexible,
+                    context_id=str(context_id).strip() if context_id is not None else None,
+                )
+                accepted_role = context_id or (resp_payload.get("context_id") if isinstance(resp_payload, dict) else None)
                 self._send_json(200, {
                     "ok": True,
                     "job_id": job_id,
                     "status": view["status"],
-                    "accepted_role": resp_payload.get("context_id"),
+                    "accepted_role": accepted_role,
+                    "job": view,
                 })
             except FileNotFoundError:
                 self._send_json(404, {"error": f"Job '{job_id}' not found"})
@@ -1261,6 +1727,83 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(e)})
             return
 
+        # Continue existing Relay or Supervisor job (Round N -> Round N+1)
+        match_continue = re.fullmatch(r"/api/jobs/([0-9a-zA-Z_-]+)/continue", path)
+        if match_continue:
+            source_job_id = match_continue.group(1)
+            try:
+                body = self._read_json_body()
+                raw_ttl = body.get("ttl", body.get("timeout_seconds", 600))
+                try:
+                    ttl = max(1, min(3600, int(raw_ttl)))
+                except (ValueError, TypeError):
+                    self._send_json(400, {"error": "Invalid ttl/timeout_seconds (must be an integer)"})
+                    return
+                existing_context = self._collect_optional_context(body)
+                follow_up_goal = body.get("follow_up_goal") or body.get("scenario") or body.get("goal")
+                job_view = self.store.continue_job(
+                    source_job_id,
+                    supervisor_query=getattr(self, "supervisor_query", None),
+                    new_case_id=body.get("new_case_id") or body.get("case_id"),
+                    follow_up_goal=str(follow_up_goal).strip() if follow_up_goal else None,
+                    participants=body.get("participants"),
+                    existing_context=existing_context,
+                    ttl_seconds=ttl,
+                    model=body.get("model"),
+                    response_mode=str(body.get("response_mode", "human_markdown")).strip() or "human_markdown",
+                )
+                self._send_json(201, job_view)
+            except FileNotFoundError as e:
+                self._send_json(404, {"error": str(e)})
+            except PathViolation as e:
+                self._send_json(403, {"error": str(e), "code": e.code})
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
+        # Update active job participants / roles / models dynamically
+        match_participants = re.fullmatch(r"/api/jobs/([0-9a-zA-Z_-]+)/participants", path)
+        if match_participants:
+            job_id = match_participants.group(1)
+            try:
+                body = self._read_json_body()
+                raw_ttl = body.get("ttl", body.get("timeout_seconds"))
+                ttl_val = None
+                if raw_ttl is not None:
+                    ttl_val = max(1, min(3600, int(raw_ttl)))
+                view = self.store.update_job_participants(
+                    job_id,
+                    body.get("participants", []),
+                    scenario=body.get("scenario"),
+                    response_mode=body.get("response_mode"),
+                    ttl_seconds=ttl_val,
+                )
+                self._send_json(200, view)
+            except FileNotFoundError:
+                self._send_json(404, {"error": f"Job '{job_id}' not found"})
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
+        # Create/Update/Delete Agent Catalog (Roles, Providers, Models, Team Presets)
+        if path == "/api/catalog":
+            try:
+                body = self._read_json_body()
+                action = str(body.get("action", "update")).strip().lower()
+                section = str(body.get("section", "")).strip()
+                role = "reviewer" if self._is_valid_reviewer() else "operator"
+                if action == "upsert":
+                    catalog = self.store.settings.upsert_catalog_entry(section, body.get("entry", {}), role=role)
+                elif action == "delete":
+                    item_id = str(body.get("id", "")).strip()
+                    catalog = self.store.settings.remove_catalog_entry(section, item_id, role=role)
+                else:
+                    catalog = self.store.settings.update_agent_catalog(body.get("agent_catalog", body), role=role)
+                self._send_json(200, {"ok": True, "catalog": catalog})
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
         self.send_error(404, "Endpoint not found")
 
     def do_DELETE(self) -> None:
@@ -1271,6 +1814,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         parsed = urlsplit(self.path)
         path = parsed.path
+
+        match_cat = re.fullmatch(r"/api/catalog/(roles|providers|models|team_presets)/([0-9a-zA-Z_.-]+)", path)
+        if match_cat:
+            section, item_id = match_cat.group(1), match_cat.group(2)
+            try:
+                role = "reviewer" if self._is_valid_reviewer() else "operator"
+                catalog = self.store.settings.remove_catalog_entry(section, item_id, role=role)
+                self._send_json(200, {"ok": True, "removed": item_id, "catalog": catalog})
+            except ValueError as e:
+                err_msg = str(e)
+                status = 404 if "not found" in err_msg.lower() else 400
+                self._send_json(status, {"error": err_msg})
+            return
+
         if path.startswith("/api/mcp/external/"):
             name = path.removeprefix("/api/mcp/external/").strip("/")
             removed = self.store.external_mcp.remove_server(name)
