@@ -52,14 +52,25 @@
       "url": "https://chat.z.ai/",
       "fallback_urls": ["https://chatglm.cn/"],
       "selectors": {
-        "input": "textarea[placeholder*='输入']",
-        "send": "button.enter-icon",
-        "assistant": "div.chat-message-assistant"
+        "input": "textarea#chat-input, textarea, div[contenteditable='true']",
+        "send": "button#send-message-button, button.sendMessageButton, button[type='submit'], button.enter-icon",
+        "assistant": "div.chat-assistant, div.chat-message-assistant, div.markdown-body"
       },
+      "auth_selectors": "input[type='password'], a[href*='login'], a[href*='sign_in'], button[class*='login']",
+      "auth_url_keywords": ["login", "signin", "sign_in", "auth", "passport"],
       "delivery_modes": ["cdp", "mcp", "packet_copy_paste"],
       "model_selection": {
-        "dropdown": "div.model-selector",
-        "default_model": "glm-4-plus"
+        "dropdown": "button.modelSelectorButton, button[aria-label='Select a model']",
+        "default_model": "glm-5.2",
+        "available_models": {
+          "glm-5.3-flash": "x-preview-l",
+          "5.3-flash": "x-preview-l",
+          "x-preview-l": "x-preview-l",
+          "glm-5.3": "glm-5.3",
+          "5.3": "glm-5.3",
+          "glm-5.2": "glm-5.2",
+          "5.2": "glm-5.2"
+        }
       }
     },
     "deepseek": {
@@ -67,14 +78,24 @@
       "url": "https://chat.deepseek.com/",
       "fallback_urls": ["https://chat.deepseek.com/chat"],
       "selectors": {
-        "input": "textarea#chat-input",
-        "send": "div[role='button'][aria-label='Send']",
-        "assistant": "div.ds-markdown"
+        "input": "textarea#chat-input, textarea, div[contenteditable='true']",
+        "send": "div.ds-button--primary.ds-button--circle[role='button'], div.ds-button--primary[role='button'], button[type='submit']",
+        "assistant": "div.ds-markdown.ds-assistant-message-main-content, div.ds-markdown, div.markdown-body"
       },
+      "auth_selectors": "input[type='password'], a[href*='login'], a[href*='sign_in'], button[class*='login']",
+      "auth_url_keywords": ["login", "signin", "sign_in", "auth"],
       "delivery_modes": ["cdp", "mcp", "packet_copy_paste"],
       "model_selection": {
-        "dropdown": "div.model-selector-button",
-        "default_model": "deepseek-chat"
+        "dropdown": "div.ds-toggle-button",
+        "default_model": "deepseek-chat",
+        "available_models": {
+          "deepseek-chat": "deepseek-chat",
+          "deepseek-reasoner": "deepseek-reasoner",
+          "deepthink": "deepseek-reasoner"
+        }
+      },
+      "feature_toggles": {
+        "deepthink": "div.ds-toggle-button"
       }
     }
   }

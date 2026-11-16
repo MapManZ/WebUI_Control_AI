@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.cli.doctor import run_doctor
+from src.cli.doctor import ensure_python314_on_process_path, resolve_python314_executable, run_doctor
 from src.state.db import StateDB
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -88,7 +88,7 @@ def _write_json(path: Path, payload: Dict[str, Any]) -> None:
 
 
 def _build_mcp_configs(root: Path, mcp_script_path: str) -> Dict[str, Dict[str, Any]]:
-    python_exe = sys.executable or "python"
+    python_exe = resolve_python314_executable() or sys.executable or "python"
     repo_str = str(root.resolve())
     standard_entry = {
         "command": python_exe,
@@ -96,6 +96,7 @@ def _build_mcp_configs(root: Path, mcp_script_path: str) -> Dict[str, Dict[str, 
         "env": {
             "PYTHONPATH": repo_str,
             "PYTHONUTF8": "1",
+            "ORCHESTRA_PYTHON": python_exe,
         },
     }
     return {
@@ -118,6 +119,7 @@ def _build_mcp_configs(root: Path, mcp_script_path: str) -> Dict[str, Dict[str, 
                     "environment": {
                         "PYTHONPATH": repo_str,
                         "PYTHONUTF8": "1",
+                        "ORCHESTRA_PYTHON": python_exe,
                     },
                     "enabled": True,
                 }

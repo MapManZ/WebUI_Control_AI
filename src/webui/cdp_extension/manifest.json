@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "WebUI Control AI - Zero-Restart CDP Bridge",
+  "version": "1.0.0",
+  "description": "Attaches Chrome DevTools Protocol commands to already-open WebUI tabs in your running browser without restarting it.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*",
+    "https://claude.ai/*",
+    "https://gemini.google.com/*",
+    "https://chat.z.ai/*",
+    "https://*.chatglm.cn/*",
+    "https://chat.deepseek.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}

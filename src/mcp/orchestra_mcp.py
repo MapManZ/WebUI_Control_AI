@@ -40,6 +40,7 @@ from src.workers.cli_harness_worker import (
     ARGON_BLOCK_MESSAGE,
     CLIS,
     CLIHarnessWorker,
+    _is_pid_alive,
     probe_harness,
     validate_model_policy,
 )
@@ -99,6 +100,17 @@ MCP_TOOLS = [
     {
         "name": "orchestra_get_supervisor_job",
         "description": "Inspect a Supervisor SQLite job along with its attempts, worker_result, qa_report, gate verdict, and handoff status.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Supervisor job identifier"},
+            },
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": "orchestra_job_status",
+        "description": "Inspect live or completed Supervisor job status, active worker PID liveness, structured execution log entries, and gate verdict for idempotent polling/recovery.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -174,7 +186,9 @@ MCP_TOOLS = [
                     "type": "string",
                     "description": "Harness name when worker_type is cli_harness (antigravity, opencode, hermes, dsh, codex)",
                 },
-                "model": {"type": "string", "description": "Worker model ID (defaults to gemini-4-hydrogen-medium for antigravity)"},
+                "model": {"type": "string", "description": "Worker model ID (defaults to gemini-4-hydrogen-medium for antigravity; for webui_cdp supports glm-5.3-flash, glm-5.3, glm-5.2, 5.3->5.2, deepseek-reasoner, deepseek-chat)"},
+                "webui_model": {"type": "string", "description": "Explicit WebUI model selector or transition string (e.g. glm-5.2, glm-5.3, glm-5.3-flash, 5.3->5.2, deepseek-reasoner) when worker_type is webui_cdp"},
+                "deepthink": {"type": "boolean", "description": "Enable or disable DeepSeek DeepThink reasoning mode when worker_type is webui_cdp"},
                 "goal": {"type": "string", "description": "Goal or prompt for the worker"},
                 "sandbox_dir": {"type": "string", "description": "Sandboxed directory path"},
                 "allowed_write_paths": {
@@ -207,6 +221,34 @@ MCP_TOOLS = [
                 "require_human_approval": {
                     "type": "boolean",
                     "description": "When true, submit as DRAFT and wait for operator approval instead of programmatic approval",
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "description": "Read-only prompt mode: verifies non-empty worker stdout/response_text instead of requiring output files",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Target WebUI provider (chatgpt, claude, gemini, glm, deepseek) when worker_type is webui_cdp",
+                },
+                "approve_send": {
+                    "type": "boolean",
+                    "description": "Explicitly authorize sending prompt via browser CDP when worker_type is webui_cdp",
+                },
+                "cdp_port": {
+                    "type": "integer",
+                    "description": "Browser CDP port (default 9222) when worker_type is webui_cdp",
+                },
+                "auto_launch_browser": {
+                    "type": "boolean",
+                    "description": "Launch a non-destructive side-by-side CDP browser profile if cdp_port is closed (never closes existing browser)",
+                },
+                "auto_open_tab": {
+                    "type": "boolean",
+                    "description": "Automatically open the target provider tab over CDP if missing (default true)",
+                },
+                "allow_retry": {
+                    "type": "boolean",
+                    "description": "Allow retry when an existing job is in REWORK_REQUIRED state instead of returning cached status",
                 },
                 "mock_behavior": {"type": "string", "description": "Mock behavior mode (pass, fail, timeout, etc.) if worker_type is mock"},
                 "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds"},
@@ -285,8 +327,27 @@ def _redact_obj(val: Any) -> Any:
 def _build_cli_acceptance_check(
     allowed_write_paths: List[str],
     expected_content_token: Optional[str] = None,
+    *,
+    read_only: bool = False,
 ) -> str:
-    """Build a deterministic non-trivial Python acceptance check for CLI workers."""
+    """Build a deterministic non-trivial Python acceptance check for CLI/WebUI workers."""
+    if read_only:
+        payload = {"token": expected_content_token}
+        cfg_b64 = base64.b64encode(json.dumps(payload, ensure_ascii=True).encode("utf-8")).decode("ascii")
+        return (
+            'python -c "import base64,json,os,pathlib;'
+            f"cfg=json.loads(base64.b64decode('{cfg_b64}').decode());"
+            "ev=os.environ.get('ORCHESTRA_EVIDENCE_DIR','');"
+            "assert ev, 'ORCHESTRA_EVIDENCE_DIR missing';"
+            "wr=json.loads((pathlib.Path(ev)/'worker_result.json').read_text(encoding='utf-8'));"
+            "assert wr.get('status')=='COMPLETED', 'worker not COMPLETED';"
+            "assert int(wr.get('exit_code') or 0)==0, 'nonzero exit';"
+            "meta=wr.get('metadata') or {};"
+            "txt=(str(meta.get('response_text') or '') or str(wr.get('stdout') or '')).strip();"
+            "assert txt, 'empty worker response';"
+            "tok=cfg.get('token');"
+            "assert (not tok) or (tok in txt), 'expected token missing'\""
+        )
     validated: List[str] = []
     for raw_p in allowed_write_paths:
         validated.append(validate_relative_path(str(raw_p), allow_glob=True))
@@ -300,6 +361,73 @@ def _build_cli_acceptance_check(
         "tok=cfg.get('token');"
         "assert (not tok) or any(tok in p.read_text(encoding='utf-8') for p in ps), 'expected token missing'\""
     )
+
+
+def _load_runtime_execution_trace(
+    sup_runtime: Path,
+    job_id: str,
+    wr_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Load structured execution_log.jsonl entries and active_pid.json liveness safely."""
+    candidate_dirs: List[Path] = []
+    if isinstance(wr_meta, dict) and wr_meta.get("execution_log_path"):
+        try:
+            candidate_dirs.append(Path(str(wr_meta["execution_log_path"])).resolve().parent)
+        except Exception:
+            pass
+    candidate_dirs.extend([
+        sup_runtime / "evidence" / job_id,
+        sup_runtime / "sandboxes" / job_id / f".evidence_{job_id}",
+        REPO_ROOT / ".runtime" / "evidence" / job_id,
+    ])
+
+    seen_dirs = set()
+    ordered_dirs: List[Path] = []
+    for d in candidate_dirs:
+        key = str(d)
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            ordered_dirs.append(d)
+
+    log_entries: List[Dict[str, Any]] = []
+    found_log_path: Optional[str] = None
+    for d in ordered_dirs:
+        log_file = d / "execution_log.jsonl"
+        if log_file.is_file():
+            found_log_path = _relativize_runtime_path(str(log_file), sup_runtime)
+            try:
+                lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                for line in lines[-50:]:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        log_entries.append(_redact_obj(json.loads(raw)))
+                    except Exception:
+                        log_entries.append({"raw": redact(raw)})
+            except Exception:
+                pass
+            break
+
+    active_pid_info: Optional[Dict[str, Any]] = None
+    for d in ordered_dirs:
+        pid_file = d / "active_pid.json"
+        if pid_file.is_file():
+            data = _read_json_file(pid_file)
+            if isinstance(data, dict):
+                pid_val = data.get("pid")
+                alive = _is_pid_alive(int(pid_val)) if isinstance(pid_val, int) or (isinstance(pid_val, str) and pid_val.isdigit()) else False
+                active_pid_info = {
+                    **_redact_obj(data),
+                    "alive": alive,
+                }
+            break
+
+    return {
+        "execution_log": log_entries,
+        "execution_log_path": found_log_path,
+        "active_pid_info": active_pid_info,
+    }
 
 
 def _relativize_runtime_path(raw_path: Optional[str], sup_runtime: Path) -> Optional[str]:
@@ -637,7 +765,7 @@ class OrchestraMCPServer:
                 "db_jobs": db_jobs,
             }
 
-        if name == "orchestra_get_supervisor_job":
+        if name in ("orchestra_get_supervisor_job", "orchestra_job_status"):
             job_id = _validate_job_id(args.get("job_id"))
             sup_runtime = self._resolve_sup_runtime()
             try:
@@ -645,8 +773,22 @@ class OrchestraMCPServer:
             except ImportError:
                 SupervisorQueryService = None  # type: ignore[assignment]
             if SupervisorQueryService is not None:
-                return SupervisorQueryService(sup_runtime).get_job(job_id)
-            return _query_supervisor_job_fallback(sup_runtime, job_id)
+                info = SupervisorQueryService(sup_runtime).get_job(job_id)
+            else:
+                info = _query_supervisor_job_fallback(sup_runtime, job_id)
+            if isinstance(info, dict):
+                wr = ((info.get("latest_evidence") or {}).get("worker_result") or {})
+                wr_meta = wr.get("metadata") if isinstance(wr, dict) else None
+                trace = _load_runtime_execution_trace(sup_runtime, job_id, wr_meta)
+                info = {
+                    **info,
+                    "execution_log": trace["execution_log"],
+                    "execution_log_path": trace["execution_log_path"],
+                    "active_pid_info": trace["active_pid_info"],
+                }
+                if name == "orchestra_job_status":
+                    info.setdefault("ok", True)
+            return info
 
         if name == "orchestra_create_webui_packet":
             raw_job_id = args.get("job_id")
@@ -736,7 +878,22 @@ class OrchestraMCPServer:
             raw_timeout = int(args["timeout_seconds"] if args.get("timeout_seconds") is not None else 120)
             timeout = max(1, min(3600, raw_timeout))
 
-            allowed_write_paths = list(args.get("allowed_write_paths") or ["solution.txt", "result.txt", "output.txt"])
+            read_only = bool(args.get("read_only", False))
+            if read_only:
+                if args.get("allowed_write_paths") is not None:
+                    allowed_write_paths = list(args.get("allowed_write_paths") or [])
+                elif wtype in ("webui_cdp", "webui_packet"):
+                    allowed_write_paths = ["packet_*.json", "prompt_*.txt"]
+                else:
+                    allowed_write_paths = []
+            else:
+                if args.get("allowed_write_paths") is not None:
+                    allowed_write_paths = list(args.get("allowed_write_paths") or [])
+                elif wtype in ("webui_cdp", "webui_packet"):
+                    allowed_write_paths = ["packet_*.json", "prompt_*.txt", "solution.txt", "result.txt", "output.txt"]
+                else:
+                    allowed_write_paths = ["solution.txt", "result.txt", "output.txt"]
+
             forbidden_write_roots = list(args.get("forbidden_write_roots") or [])
             expected_token_raw = args.get("expected_content_token")
             expected_content_token: Optional[str] = None
@@ -763,9 +920,37 @@ class OrchestraMCPServer:
             else:
                 harness_name = None
 
+            webui_provider: Optional[str] = None
+            approve_send = bool(args.get("approve_send", False))
+            cdp_port = int(args.get("cdp_port") if args.get("cdp_port") is not None else 9222)
+            auto_launch_browser = bool(args.get("auto_launch_browser", False))
+            auto_open_tab = bool(args.get("auto_open_tab", True))
+            if wtype in ("webui_cdp", "webui_packet"):
+                raw_prov = args.get("provider")
+                if raw_prov is not None:
+                    cand_prov = str(raw_prov).strip().lower()
+                    if cand_prov not in PROVIDERS:
+                        raise ValueError(f"Unknown WebUI provider: {cand_prov}")
+                    webui_provider = cand_prov
+
             raw_model = args.get("model")
+            raw_webui_model = args.get("webui_model")
+            raw_deepthink = args.get("deepthink")
             effective_model: Optional[str] = None
-            if is_cli_harness:
+            webui_model: Optional[str] = None
+            deepthink_flag: Optional[bool] = None
+
+            if wtype in ("webui_cdp", "webui_packet"):
+                chosen_wm = raw_webui_model if raw_webui_model is not None else raw_model
+                if chosen_wm is not None:
+                    if not isinstance(chosen_wm, str) or not chosen_wm.strip():
+                        return {"ok": False, "error": "Invalid webui_model/model: must be a non-empty string"}
+                    webui_model = chosen_wm.strip()
+                if raw_deepthink is not None:
+                    if not isinstance(raw_deepthink, bool):
+                        return {"ok": False, "error": "Invalid deepthink: must be a boolean"}
+                    deepthink_flag = raw_deepthink
+            elif is_cli_harness:
                 if raw_model is not None and (not isinstance(raw_model, str) or not raw_model.strip()):
                     return {"ok": False, "error": "Invalid model: must be a non-empty string"}
                 effective_model = (
@@ -785,8 +970,10 @@ class OrchestraMCPServer:
 
             # Do not allow untrusted MCP callers to override QA allowlist or inject arbitrary shell checks.
             allowed_commands = ["python"]
-            if is_cli_harness:
-                acceptance_checks = [_build_cli_acceptance_check(allowed_write_paths, expected_content_token)]
+            if read_only and (is_cli_harness or wtype in ("webui_cdp", "webui_packet")):
+                acceptance_checks = [_build_cli_acceptance_check(allowed_write_paths, expected_content_token, read_only=True)]
+            elif is_cli_harness:
+                acceptance_checks = [_build_cli_acceptance_check(allowed_write_paths, expected_content_token, read_only=False)]
             else:
                 acceptance_checks = ['python -c "import sys; sys.exit(0)"']
 
@@ -811,9 +998,27 @@ class OrchestraMCPServer:
                 "mock_behavior": args.get("mock_behavior", "pass"),
                 "approval_provenance": "pending_human_approval" if require_human_approval else "programmatic_mcp",
             }
+            if read_only:
+                contract["read_only"] = True
             if is_cli_harness:
                 contract["worker_type"] = "cli_harness"
                 contract["harness_name"] = harness_name
+            if wtype in ("webui_cdp", "webui_packet"):
+                contract["worker_type"] = wtype
+                if webui_provider:
+                    contract["provider"] = webui_provider
+                if webui_model is not None:
+                    contract["webui_model"] = webui_model
+                if deepthink_flag is not None:
+                    contract["deepthink"] = deepthink_flag
+                if "approve_send" in args:
+                    contract["approve_send"] = approve_send
+                if "cdp_port" in args:
+                    contract["cdp_port"] = cdp_port
+                if "auto_launch_browser" in args:
+                    contract["auto_launch_browser"] = auto_launch_browser
+                if "auto_open_tab" in args:
+                    contract["auto_open_tab"] = auto_open_tab
             if effective_model is not None:
                 contract["model"] = effective_model
 
@@ -823,7 +1028,12 @@ class OrchestraMCPServer:
                 assert harness_name is not None
                 worker = CLIHarnessWorker(harness_name=harness_name)
             elif wtype == "webui_cdp":
-                worker = WebUICDPWorker()
+                worker = WebUICDPWorker(
+                    cdp_port=cdp_port,
+                    approve_send=approve_send,
+                    auto_launch_browser=auto_launch_browser,
+                    auto_open_tab=auto_open_tab,
+                )
             elif wtype == "webui_packet":
                 worker = WebUIPacketWorker()
             else:
@@ -833,28 +1043,138 @@ class OrchestraMCPServer:
 
             sup = Supervisor(REPO_ROOT, runtime_root=sup_runtime)
             try:
-                errs = sup.validate_contract(contract)
-                if errs:
-                    raise ValueError("; ".join(errs))
-                sup.submit_contract(
-                    contract,
-                    canonical_root=str(REPO_ROOT),
-                    protected_paths=get_protected_roots(),
-                )
-                if require_human_approval:
-                    return {
-                        "ok": True,
-                        "job_id": job_id,
-                        "worker_type": wtype,
-                        "final_state": "DRAFT",
-                        "accepted": False,
-                        "approval_state": "DRAFT",
-                        "approval_provenance": "pending_human_approval",
-                        "human_review_status": "PENDING_OPERATOR_APPROVAL",
-                        "governed_by": "Supervisor",
-                    }
-                sup.approve_contract(job_id, "mcp:programmatic_auto")
-                sup.check_batch_gate(job_id)
+                existing_state = sup.db.get_state_row(job_id)
+                existing_contract = sup.db.get_contract_row(job_id)
+                resuming_rework = False
+                if existing_state is not None and existing_contract is not None:
+                    cur_state = str(existing_state["current_state"])
+                    attempt_id_existing = existing_state["active_attempt_id"]
+                    contract_meta = json.loads(existing_contract["contract_json"])
+                    att_existing = sup.db.get_attempt(attempt_id_existing) if attempt_id_existing else None
+                    wr_prev: Dict[str, Any] = {}
+                    gt_prev: Dict[str, Any] = {}
+                    if att_existing:
+                        ev_prev = sup.runtime_root / "evidence" / job_id / f"attempt-{att_existing['attempt_num']}"
+                        wr_prev = _read_json_file(ev_prev / "worker_result.json") or {}
+                        gt_prev = _read_json_file(ev_prev / "gate.json") or {}
+                    wr_prev_meta = wr_prev.get("metadata") if isinstance(wr_prev.get("metadata"), dict) else {}
+                    trace_prev = _load_runtime_execution_trace(sup.runtime_root, job_id, wr_prev_meta)
+
+                    if cur_state == "REWORK_REQUIRED" and args.get("allow_retry") is True:
+                        resuming_rework = True
+                    elif cur_state in ("LEASED", "PREFLIGHT_PASSED", "RUNNING", "QA_RUNNING", "REVIEWING"):
+                        return {
+                            "ok": True,
+                            "idempotent_attached": True,
+                            "job_id": job_id,
+                            "attempt_id": attempt_id_existing,
+                            "worker_type": contract_meta.get("worker_type") or wtype,
+                            "status": "RUNNING",
+                            "final_state": cur_state,
+                            "accepted": False,
+                            "active_pid_info": trace_prev["active_pid_info"],
+                            "execution_log": trace_prev["execution_log"],
+                            "execution_log_path": trace_prev["execution_log_path"],
+                            "governed_by": "Supervisor",
+                        }
+                    elif cur_state in ("ACCEPTED", "HANDOFF_VERIFIED", "CLOSED"):
+                        last_prev_log = (
+                            trace_prev["execution_log"][-1]
+                            if trace_prev["execution_log"] and isinstance(trace_prev["execution_log"][-1], dict)
+                            else {}
+                        )
+                        prev_thinking = wr_prev_meta.get("thinking_text") or last_prev_log.get("thinking_preview")
+                        return {
+                            "ok": True,
+                            "idempotent_replay": True,
+                            "job_id": job_id,
+                            "attempt_id": attempt_id_existing,
+                            "worker_type": contract_meta.get("worker_type") or wtype,
+                            "status": STATUS_COMPLETED,
+                            "exit_code": int(wr_prev.get("exit_code") or 0),
+                            "changed_files": list(wr_prev.get("claimed_changed_files") or []),
+                            "stdout": redact(str(wr_prev.get("stdout", ""))),
+                            "stderr": redact(str(wr_prev.get("stderr", ""))),
+                            "final_state": cur_state,
+                            "gate_verdict": gt_prev.get("verdict") or "ACCEPTED",
+                            "accepted": True,
+                            "model_requested": wr_prev_meta.get("model_requested") or last_prev_log.get("model_requested") or contract_meta.get("webui_model") or contract_meta.get("model"),
+                            "model_resolved": wr_prev_meta.get("model_resolved") or last_prev_log.get("model_resolved"),
+                            "model_provider_id": wr_prev_meta.get("model_provider_id") or last_prev_log.get("model_provider_id"),
+                            "model_selection_verified": bool(wr_prev_meta.get("model_selection_verified", last_prev_log.get("model_selection_verified", False))),
+                            "model_transition_history": wr_prev_meta.get("model_transition_history") if "model_transition_history" in wr_prev_meta else last_prev_log.get("model_transition_history"),
+                            "deepthink_enabled": wr_prev_meta.get("deepthink_enabled") if "deepthink_enabled" in wr_prev_meta else last_prev_log.get("deepthink_enabled"),
+                            "thinking_text": redact(str(prev_thinking)) if prev_thinking is not None else None,
+                            "response_text": redact(str(wr_prev_meta["response_text"])) if wr_prev_meta.get("response_text") is not None else None,
+                            "timeout_phase": wr_prev_meta.get("timeout_phase"),
+                            "child_process_cleaned_up": wr_prev_meta.get("child_process_cleaned_up"),
+                            "webui_status": wr_prev_meta.get("webui_status"),
+                            "execution_log_path": trace_prev["execution_log_path"] or wr_prev_meta.get("execution_log_path"),
+                            "execution_log": trace_prev["execution_log"],
+                            "active_pid_info": trace_prev["active_pid_info"],
+                            "governed_by": "Supervisor",
+                            "approval_provenance": contract_meta.get("approval_provenance", "programmatic_mcp"),
+                            "approved_by": existing_contract["approved_by"],
+                            "human_review_status": "PENDING_OPERATOR_REVIEW" if cur_state == "ACCEPTED" else cur_state,
+                            "technical_gate_only": True,
+                        }
+                    else:
+                        raw_wstatus_prev = wr_prev.get("status")
+                        raw_exit_prev = wr_prev.get("exit_code")
+                        return {
+                            "ok": False if cur_state in ("FAILED", "PREFLIGHT_FAILED", "BLOCKED", "CANCELLED") else True,
+                            "idempotent_replay": True,
+                            "job_id": job_id,
+                            "attempt_id": attempt_id_existing,
+                            "worker_type": contract_meta.get("worker_type") or wtype,
+                            "status": str(raw_wstatus_prev or cur_state),
+                            "exit_code": int(raw_exit_prev) if raw_exit_prev is not None else (0 if cur_state == "DRAFT" else 1),
+                            "changed_files": list(wr_prev.get("claimed_changed_files") or []),
+                            "stdout": redact(str(wr_prev.get("stdout", ""))),
+                            "stderr": redact(str(wr_prev.get("stderr", ""))),
+                            "final_state": cur_state,
+                            "gate_verdict": gt_prev.get("verdict"),
+                            "accepted": False,
+                            "model_requested": wr_prev_meta.get("model_requested") or contract_meta.get("webui_model") or contract_meta.get("model"),
+                            "model_resolved": wr_prev_meta.get("model_resolved"),
+                            "model_provider_id": wr_prev_meta.get("model_provider_id"),
+                            "model_selection_verified": bool(wr_prev_meta.get("model_selection_verified", False)),
+                            "model_transition_history": wr_prev_meta.get("model_transition_history"),
+                            "deepthink_enabled": wr_prev_meta.get("deepthink_enabled"),
+                            "thinking_text": redact(str(wr_prev_meta["thinking_text"])) if wr_prev_meta.get("thinking_text") is not None else None,
+                            "response_text": redact(str(wr_prev_meta["response_text"])) if wr_prev_meta.get("response_text") is not None else None,
+                            "timeout_phase": wr_prev_meta.get("timeout_phase"),
+                            "child_process_cleaned_up": wr_prev_meta.get("child_process_cleaned_up"),
+                            "webui_status": wr_prev_meta.get("webui_status"),
+                            "execution_log_path": trace_prev["execution_log_path"] or wr_prev_meta.get("execution_log_path"),
+                            "execution_log": trace_prev["execution_log"],
+                            "active_pid_info": trace_prev["active_pid_info"],
+                            "governed_by": "Supervisor",
+                        }
+
+                if not resuming_rework:
+                    errs = sup.validate_contract(contract)
+                    if errs:
+                        raise ValueError("; ".join(errs))
+                    sup.submit_contract(
+                        contract,
+                        canonical_root=str(REPO_ROOT),
+                        protected_paths=get_protected_roots(),
+                    )
+                    if require_human_approval:
+                        return {
+                            "ok": True,
+                            "job_id": job_id,
+                            "worker_type": wtype,
+                            "final_state": "DRAFT",
+                            "accepted": False,
+                            "approval_state": "DRAFT",
+                            "approval_provenance": "pending_human_approval",
+                            "human_review_status": "PENDING_OPERATOR_APPROVAL",
+                            "governed_by": "Supervisor",
+                        }
+                    sup.approve_contract(job_id, "mcp:programmatic_auto")
+                    sup.check_batch_gate(job_id)
 
                 has_staged = any(sandbox_path.iterdir())
                 outcome = sup.run_job_attempt(
@@ -935,11 +1255,21 @@ class OrchestraMCPServer:
                     if outcome.accepted
                     else ("PENDING_OPERATOR_APPROVAL" if outcome.final_state == "DRAFT" else "REJECTED_BY_TECHNICAL_GATE")
                 )
+                wr_meta = wr_data.get("metadata") if isinstance(wr_data.get("metadata"), dict) else {}
+                trace = _load_runtime_execution_trace(sup.runtime_root, job_id, wr_meta)
+                last_log = (
+                    trace["execution_log"][-1]
+                    if trace["execution_log"] and isinstance(trace["execution_log"][-1], dict)
+                    else {}
+                )
+                duration_ms_val = last_log.get("duration_ms")
+                thinking_val = wr_meta.get("thinking_text") or last_log.get("thinking_preview")
 
                 return {
                     "job_id": job_id,
                     "attempt_id": outcome.attempt_id,
                     "worker_type": wtype,
+                    "harness_name": harness_name,
                     "status": final_status,
                     "exit_code": final_exit,
                     "changed_files": outcome.changed_files,
@@ -950,6 +1280,21 @@ class OrchestraMCPServer:
                     "accepted": outcome.accepted,
                     "reasons": _redact_obj(outcome.reasons),
                     "failure_class": redact(outcome.failure_class) if outcome.failure_class else outcome.failure_class,
+                    "model_requested": wr_meta.get("model_requested") or last_log.get("model_requested") or contract.get("webui_model") or contract.get("model"),
+                    "model_resolved": wr_meta.get("model_resolved") or last_log.get("model_resolved"),
+                    "model_provider_id": wr_meta.get("model_provider_id") or last_log.get("model_provider_id"),
+                    "model_selection_verified": bool(wr_meta.get("model_selection_verified", last_log.get("model_selection_verified", False))),
+                    "model_transition_history": wr_meta.get("model_transition_history") if "model_transition_history" in wr_meta else last_log.get("model_transition_history"),
+                    "deepthink_enabled": wr_meta.get("deepthink_enabled") if "deepthink_enabled" in wr_meta else last_log.get("deepthink_enabled"),
+                    "thinking_text": redact(str(thinking_val)) if thinking_val is not None else None,
+                    "response_text": redact(str(wr_meta["response_text"])) if wr_meta.get("response_text") is not None else None,
+                    "timeout_phase": wr_meta.get("timeout_phase"),
+                    "child_process_cleaned_up": wr_meta.get("child_process_cleaned_up"),
+                    "webui_status": wr_meta.get("webui_status"),
+                    "duration_ms": duration_ms_val,
+                    "execution_log_path": trace["execution_log_path"] or wr_meta.get("execution_log_path"),
+                    "execution_log": trace["execution_log"],
+                    "active_pid_info": trace["active_pid_info"],
                     "governed_by": "Supervisor",
                     "approval_provenance": "programmatic_mcp",
                     "approved_by": "mcp:programmatic_auto",

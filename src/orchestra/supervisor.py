@@ -155,7 +155,8 @@ class Supervisor:
         if not isinstance(c.get("acceptance_checks"), list) or not c.get("acceptance_checks"):
             errs.append("acceptance_checks must be a non-empty list")
         awp = c.get("allowed_write_paths")
-        if not isinstance(awp, list) or not awp:
+        is_read_only = bool(c.get("read_only", False))
+        if not isinstance(awp, list) or (not awp and not is_read_only):
             errs.append("allowed_write_paths must be a non-empty list")
         else:
             for p in awp:
@@ -399,24 +400,45 @@ class Supervisor:
         def _safe_str_or_none(val: Any) -> str | None:
             return redact(str(val)) if val is not None else None
 
+        def _redact_meta(val: Any) -> Any:
+            if isinstance(val, str):
+                return redact(val)
+            if isinstance(val, list):
+                return [_redact_meta(x) for x in val]
+            if isinstance(val, dict):
+                return {str(k): _redact_meta(v) for k, v in val.items()}
+            return val
+
         denied_raw = wr_meta.get("denied_actions") or []
         safe_denied = (
             [redact(str(x)) for x in denied_raw]
             if isinstance(denied_raw, (list, tuple))
             else [redact(str(denied_raw))]
         )
+        hist_raw = wr_meta.get("model_transition_history")
+        deepthink_raw = wr_meta.get("deepthink_enabled")
         safe_metadata = {
             "model_requested": _safe_str_or_none(
-                wr_meta.get("model_requested") if "model_requested" in wr_meta else contract.get("model")
+                wr_meta.get("model_requested")
+                if "model_requested" in wr_meta
+                else (contract.get("webui_model") or contract.get("model"))
             ),
             "model_resolved": _safe_str_or_none(wr_meta.get("model_resolved") or wr_meta.get("model")),
             "model_provider_id": _safe_str_or_none(wr_meta.get("model_provider_id")),
             "model_selection_verified": bool(wr_meta.get("model_selection_verified", False)),
+            "model_transition_history": _redact_meta(hist_raw) if isinstance(hist_raw, list) else None,
+            "deepthink_enabled": deepthink_raw if isinstance(deepthink_raw, bool) else None,
+            "thinking_text": _safe_str_or_none(wr_meta.get("thinking_text")),
             "cli_version": _safe_str_or_none(wr_meta.get("cli_version")),
             "denied_actions": safe_denied,
             "permission_grant_rejected": bool(wr_meta.get("permission_grant_rejected", False)),
             "scope_violation": bool(wr_meta.get("scope_violation", False)),
             "role": _safe_str_or_none(wr_meta.get("role")),
+            "timeout_phase": _safe_str_or_none(wr_meta.get("timeout_phase")),
+            "child_process_cleaned_up": wr_meta.get("child_process_cleaned_up"),
+            "execution_log_path": _safe_str_or_none(wr_meta.get("execution_log_path")),
+            "webui_status": _safe_str_or_none(wr_meta.get("webui_status")),
+            "response_text": _safe_str_or_none(wr_meta.get("response_text")),
         }
         (evidence_dir / "worker_result.json").write_text(json.dumps({
             "status": worker_status, "exit_code": getattr(wr, "exit_code", None),
@@ -447,7 +469,8 @@ class Supervisor:
         self.fsm.transition(job_id, fsm.QA_RUNNING, lease_token=tok, lease_generation=gen, attempt_id=attempt_id)
         self._hook("before_qa", state=st)
         report = self.qa.run_checks(contract, sandbox.path, job_id, attempt_id,
-                                    disallow_secret_leak=contract.get("disallow_secret_leak", True))
+                                    disallow_secret_leak=contract.get("disallow_secret_leak", True),
+                                    extra_env={"ORCHESTRA_EVIDENCE_DIR": str(evidence_dir)})
         st["report"] = report
         self._hook("after_qa", state=st)
         post_manifest = build_manifest(sandbox.path, exclude_dirs=())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -12,6 +13,9 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+MIN_PYTHON_VERSION = (3, 14)
+_PYTHON_VERSION_RE = re.compile(r"Python\s+(\d+)\.(\d+)(?:\.(\d+))?", re.IGNORECASE)
 
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -192,9 +196,94 @@ def _run_cmd(cmd: List[str] | str, timeout: int = 10) -> Tuple[bool, str]:
         return False, str(e)
 
 
+def parse_python_version_string(version_text: Optional[str]) -> Optional[Tuple[int, int, int]]:
+    """Parse major/minor/micro from ``python --version`` output."""
+    if not version_text:
+        return None
+    m = _PYTHON_VERSION_RE.search(version_text)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _probe_python_executable(candidate: str) -> Optional[Tuple[str, Tuple[int, int, int]]]:
+    """Verify that *candidate* resolves to a runnable Python interpreter >= 3.14."""
+    try:
+        resolved = shutil.which(candidate) if not Path(candidate).is_file() else str(Path(candidate).resolve())
+        if not resolved or not Path(resolved).is_file():
+            return None
+        ok, out = _run_cmd([resolved, "--version"], timeout=5)
+        if not ok:
+            return None
+        ver = parse_python_version_string(out)
+        if ver and ver >= MIN_PYTHON_VERSION:
+            return resolved, ver
+    except Exception:
+        return None
+    return None
+
+
+def resolve_python314_executable() -> Optional[str]:
+    """Explicitly locate a Python >= 3.14 interpreter without altering system PATH."""
+    candidates: List[str] = []
+    env_override = (os.environ.get("ORCHESTRA_PYTHON") or "").strip()
+    if env_override:
+        candidates.append(env_override)
+    if sys.version_info >= MIN_PYTHON_VERSION and sys.executable:
+        candidates.append(sys.executable)
+    candidates.extend([
+        r"C:\Python314\python.exe",
+        r"C:\Python315\python.exe",
+    ])
+    for cand in candidates:
+        probed = _probe_python_executable(cand)
+        if probed:
+            return probed[0]
+
+    # Query Python Launcher for Windows (`py -3.14`)
+    py_launcher = shutil.which("py")
+    if py_launcher:
+        ok, out = _run_cmd([py_launcher, "-3.14", "-c", "import sys; print(sys.executable)"], timeout=5)
+        if ok and out:
+            probed = _probe_python_executable(out.splitlines()[0].strip())
+            if probed:
+                return probed[0]
+
+    which_python = shutil.which("python")
+    if which_python:
+        probed = _probe_python_executable(which_python)
+        if probed:
+            return probed[0]
+    return None
+
+
+def ensure_python314_on_process_path() -> Optional[str]:
+    """Prepend verified Python >= 3.14 dir to process PATH so child ``python`` calls avoid < 3.14."""
+    py314 = resolve_python314_executable()
+    if not py314:
+        return None
+    py_dir = str(Path(py314).resolve().parent)
+    scripts_dir = str(Path(py314).resolve().parent / "Scripts")
+    current_path = os.environ.get("PATH", "")
+    parts = [p for p in current_path.split(os.pathsep) if p]
+    norm_head = os.path.normcase(parts[0]) if parts else ""
+    if norm_head != os.path.normcase(py_dir):
+        prefix = [py_dir]
+        if Path(scripts_dir).is_dir():
+            prefix.append(scripts_dir)
+        filtered = [p for p in parts if os.path.normcase(p) not in {os.path.normcase(x) for x in prefix}]
+        os.environ["PATH"] = os.pathsep.join(prefix + filtered)
+    os.environ["ORCHESTRA_PYTHON"] = py314
+    return py314
+
+
 def check_runtime(cmd_name: str, version_flag: str = "--version") -> Dict[str, Any]:
     """Check availability of a system CLI runtime."""
     which_path = shutil.which(cmd_name)
+    if cmd_name == "python":
+        py314 = resolve_python314_executable()
+        if not which_path and py314:
+            which_path = py314
     if not which_path:
         return {
             "ok": False,
@@ -204,15 +293,26 @@ def check_runtime(cmd_name: str, version_flag: str = "--version") -> Dict[str, A
             "error": "Executable not found in PATH",
         }
 
-    ok, out = _run_cmd([cmd_name, version_flag])
+    probe_target = which_path if cmd_name == "python" else cmd_name
+    ok, out = _run_cmd([probe_target, version_flag])
     first_line = out.splitlines()[0] if out else ""
-    return {
+    result: Dict[str, Any] = {
         "ok": ok,
         "command": cmd_name,
         "path": which_path,
         "version": first_line if ok else None,
         "error": None if ok else out,
     }
+    if cmd_name == "python" and ok:
+        parsed_ver = parse_python_version_string(first_line)
+        result["executable"] = which_path
+        result["parsed_version"] = ".".join(str(x) for x in parsed_ver) if parsed_ver else None
+        if parsed_ver and parsed_ver < MIN_PYTHON_VERSION:
+            result["ok"] = False
+            result["error"] = (
+                f"Python >= 3.14 required; PATH resolved '{which_path}' ({first_line})"
+            )
+    return result
 
 
 def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
@@ -222,7 +322,8 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
     else:
         root_path = Path(repo_root).resolve()
 
-    # 0. Checking Temporary Directory Health & Scoped Fallback (before probing child CLIs)
+    # 0. Ensure Python >= 3.14 on process PATH and verify Temp Directory Health
+    py314_resolved = ensure_python314_on_process_path()
     temp_directory = ensure_healthy_tempdir(root_path, apply_env=True)
 
     # 1. Probing Runtimes
@@ -235,12 +336,16 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
         "uv": check_runtime("uv"),
     }
 
-    # Verify python is at least 3.14
-    if runtimes["python"]["ok"]:
-        py_ver = sys.version_info
-        if py_ver < (3, 14):
-            runtimes["python"]["ok"] = False
-            runtimes["python"]["error"] = f"Python >= 3.14 required; found {py_ver.major}.{py_ver.minor}.{py_ver.micro}"
+    # Verify active Python process is at least 3.14 (detect mismatch if launched via 3.13)
+    py_ver = sys.version_info
+    runtimes["python"]["active_process_version"] = f"{py_ver.major}.{py_ver.minor}.{py_ver.micro}"
+    runtimes["python"]["resolved_python314"] = py314_resolved
+    if py_ver < MIN_PYTHON_VERSION:
+        runtimes["python"]["ok"] = False
+        hint = f" (expected {py314_resolved})" if py314_resolved else ""
+        runtimes["python"]["error"] = (
+            f"Python >= 3.14 required; active process is {py_ver.major}.{py_ver.minor}.{py_ver.micro}{hint}"
+        )
 
     # 2. Probing CLI Harnesses
     harnesses_config_path = root_path / "config" / "harnesses.json"

@@ -1,0 +1,220 @@
+/* Zero-Restart MV3 Bridge Extension for WebUI Control AI. */
+const RELAY_WS_URL = "ws://127.0.0.1:9222/__extension_bridge";
+const KEEPALIVE_ALARM = "webui_cdp_keepalive";
+
+let ws = null;
+let reconnectTimer = null;
+let reconnectDelayMs = 2000;
+const attachedTabs = new Set();
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source && typeof source.tabId === "number") {
+    attachedTabs.delete(source.tabId);
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  attachedTabs.delete(tabId);
+});
+
+async function ensureAttached(tabId) {
+  if (attachedTabs.has(tabId)) return;
+  try {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    attachedTabs.add(tabId);
+  } catch (err) {
+    const msg = String((err && err.message) || err || "");
+    if (msg.toLowerCase().includes("already attached")) {
+      attachedTabs.add(tabId);
+      return;
+    }
+    throw err;
+  }
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab && tab.status === "complete") {
+        return tab;
+      }
+    } catch (_) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return await chrome.tabs.get(tabId);
+}
+
+async function handleAction(action, payload) {
+  if (action === "list_tabs") {
+    const tabs = await chrome.tabs.query({});
+    return tabs.map((t) => ({
+      id: String(t.id),
+      type: "page",
+      title: t.title || "",
+      url: t.url || "",
+    }));
+  }
+
+  if (action === "open_tab") {
+    const targetUrl = String((payload && payload.url) || "").trim();
+    if (!targetUrl) throw new Error("open_tab requires payload.url");
+    const created = await chrome.tabs.create({
+      url: targetUrl,
+      active: Boolean(payload && payload.active),
+    });
+    const finalTab = await waitForTabComplete(created.id, 4000).catch(() => created);
+    return {
+      id: String(finalTab.id),
+      type: "page",
+      title: finalTab.title || "",
+      url: finalTab.url || targetUrl,
+    };
+  }
+
+  if (action === "cdp_command") {
+    const tabId = Number(payload && payload.tabId);
+    const method = String((payload && payload.method) || "");
+    const params = (payload && payload.params) || {};
+    if (!Number.isInteger(tabId) || tabId <= 0) {
+      throw new Error("Invalid tabId: " + String(payload && payload.tabId));
+    }
+    if (!method) {
+      throw new Error("cdp_command requires method");
+    }
+
+    try {
+      await ensureAttached(tabId);
+      const result = await chrome.debugger.sendCommand({ tabId }, method, params);
+      return { result: result || {} };
+    } catch (dbgErr) {
+      if (method === "Input.insertText" && typeof params.text === "string") {
+        const execRes = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          args: [params.text],
+          func: (txt) => {
+            const el = document.activeElement;
+            if (!el) return false;
+            if ("value" in el) {
+              el.value = (el.value || "") + txt;
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              return true;
+            }
+            if (el.isContentEditable) {
+              el.focus();
+              document.execCommand("insertText", false, txt);
+              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: txt }));
+              return true;
+            }
+            return false;
+          },
+        });
+        if (execRes && execRes[0] && execRes[0].result) {
+          return { result: {} };
+        }
+      }
+      throw dbgErr;
+    }
+  }
+
+  throw new Error("Unknown bridge action: " + action);
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectBridge();
+  }, reconnectDelayMs);
+  reconnectDelayMs = Math.min(5000, Math.round(reconnectDelayMs * 1.4));
+}
+
+function connectBridge() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  try {
+    ws = new WebSocket(RELAY_WS_URL);
+  } catch (_) {
+    scheduleReconnect();
+    return;
+  }
+
+  ws.addEventListener("open", () => {
+    reconnectDelayMs = 2000;
+    try {
+      ws.send(JSON.stringify({ type: "hello", client: "mv3_extension" }));
+    } catch (_) {}
+  });
+
+  ws.addEventListener("message", async (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(ev.data || ""));
+    } catch (_) {
+      return;
+    }
+    if (!msg || !msg.reqId) return;
+    try {
+      const data = await handleAction(msg.action, msg.payload || {});
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ reqId: msg.reqId, ok: true, data }));
+      }
+    } catch (err) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            reqId: msg.reqId,
+            ok: false,
+            error: (err && err.message) || String(err || "Unknown extension error"),
+          })
+        );
+      }
+    }
+  });
+
+  ws.addEventListener("close", () => {
+    ws = null;
+    scheduleReconnect();
+  });
+
+  ws.addEventListener("error", () => {
+    try {
+      ws && ws.close();
+    } catch (_) {}
+  });
+}
+
+function ensureKeepaliveAlarm() {
+  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm && alarm.name === KEEPALIVE_ALARM) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connectBridge();
+    } else {
+      try {
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      } catch (_) {}
+    }
+  }
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  ensureKeepaliveAlarm();
+  connectBridge();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  ensureKeepaliveAlarm();
+  connectBridge();
+});
+
+ensureKeepaliveAlarm();
+connectBridge();

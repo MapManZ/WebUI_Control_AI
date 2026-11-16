@@ -101,7 +101,20 @@
       "executable": "%LOCALAPPDATA%\\Programs\\ai.opencode.desktop\\resources\\opencode-cli.exe",
       "wrapper": "bin\\opencode-cli.cmd",
       "version_args": ["--version"],
-      "run_args_template": ["--prompt", "{prompt}", "--standalone", "{sandbox}"],
+      "default_model": "opencode/big-pickle",
+      "model_id_map": {
+        "gemini-3.8-flash": "opencode/big-pickle",
+        "gemini-3.8-flash-medium": "opencode/big-pickle",
+        "gemini-3.8-flash-high": "opencode/big-pickle",
+        "gemini-4-hydrogen": "opencode/big-pickle",
+        "gemini-4-hydrogen-medium": "opencode/big-pickle",
+        "gemini-4-hydrogen-high": "opencode/big-pickle",
+        "claude-sonnet-5.5": "opencode/big-pickle",
+        "gemini-4-argon": "opencode/big-pickle",
+        "gemini-4-argon-medium": "opencode/big-pickle",
+        "gemini-4-argon-high": "opencode/big-pickle"
+      },
+      "run_args_template": ["run", "--standalone", "--format", "json", "--model", "{model_id}", "{prompt}"],
       "protocols": ["cli", "acp", "mcp"],
       "optional": false,
       "description": "OpenCode local autonomous coding agent"

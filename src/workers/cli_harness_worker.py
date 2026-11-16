@@ -1,12 +1,15 @@
 """CLI harness worker adapter supporting local CLIs (Antigravity, OpenCode, Hermes, DSH, Codex)."""
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,6 +29,7 @@ from src.workers.base import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_REAL_POPEN = subprocess.Popen
 CONFIG_PATH = REPO_ROOT / "config" / "harnesses.json"
 
 CLIS = ("antigravity", "opencode", "hermes", "dsh")
@@ -153,7 +157,20 @@ DEFAULT_HARNESSES: Dict[str, Dict[str, Any]] = {
         "executable": r"%LOCALAPPDATA%\Programs\ai.opencode.desktop\resources\opencode-cli.exe",
         "wrapper": r"bin\opencode-cli.cmd",
         "version_args": ["--version"],
-        "run_args_template": ["--prompt", "{prompt}", "--standalone", "{sandbox}"],
+        "default_model": "opencode/big-pickle",
+        "model_id_map": {
+            "gemini-3.8-flash": "opencode/big-pickle",
+            "gemini-3.8-flash-medium": "opencode/big-pickle",
+            "gemini-3.8-flash-high": "opencode/big-pickle",
+            "gemini-4-hydrogen": "opencode/big-pickle",
+            "gemini-4-hydrogen-medium": "opencode/big-pickle",
+            "gemini-4-hydrogen-high": "opencode/big-pickle",
+            "claude-sonnet-5.5": "opencode/big-pickle",
+            "gemini-4-argon": "opencode/big-pickle",
+            "gemini-4-argon-medium": "opencode/big-pickle",
+            "gemini-4-argon-high": "opencode/big-pickle",
+        },
+        "run_args_template": ["run", "--standalone", "--format", "json", "--model", "{model_id}", "{prompt}"],
         "protocols": ["cli", "acp", "mcp"],
         "optional": False,
     },
@@ -295,7 +312,61 @@ def validate_model_policy(
     return True, resolved_model, None
 
 
-def kill_process_tree(pid: int) -> None:
+_PROTECTED_PROCESS_NAMES = {"tunnel-client.exe", "serena.exe"}
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Best-effort check whether an OS PID is currently alive (never throws)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=5,
+            )
+            out = (res.stdout or "").strip()
+            if not out or "No tasks are running" in out:
+                return False
+            return f'"{pid}"' in out or f",{pid}," in out
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _is_protected_process(pid: int) -> bool:
+    """Return True if *pid* belongs to current process or protected MCP infrastructure."""
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=5,
+        )
+        out = (res.stdout or "").strip().lower()
+        return any(name in out for name in _PROTECTED_PROCESS_NAMES)
+    except Exception:
+        return False
+
+
+def kill_process_tree(pid: int) -> bool:
+    """Terminate a child process tree unless protected; return True when verified dead."""
+    if not isinstance(pid, int) or pid <= 0:
+        return True
+    if _is_protected_process(pid):
+        return False
     if os.name == "nt":
         try:
             subprocess.run(
@@ -307,6 +378,14 @@ def kill_process_tree(pid: int) -> None:
             )
         except Exception:
             pass
+    else:
+        try:
+            import signal
+
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    return not _is_pid_alive(pid)
 
 
 _CMD_METACHARS = ("&", "|", ">", "<", "%", "^", "!", "(", ")", "`", "\r", "\n", '"')
@@ -549,6 +628,107 @@ _CANONICAL_DISPLAY_ALIASES: Dict[str, str] = {
 }
 
 
+def _read_hermes_configured_model() -> str:
+    """Safely inspect non-secret configured model from ~/.hermes/config.yaml."""
+    cfg_path = Path.home() / ".hermes" / "config.yaml"
+    if cfg_path.is_file():
+        try:
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            in_model_block = False
+            for raw_line in text.splitlines():
+                line = raw_line.split("#", 1)[0].rstrip()
+                if not line.strip():
+                    continue
+                lower = line.lower()
+                if any(tok in lower for tok in ("key", "token", "secret", "password", "auth")):
+                    continue
+                m_top = re.match(r"^(?:default_model|model)\s*:\s*(['\"]?)([A-Za-z0-9._:/-]+)\1\s*$", line)
+                if m_top:
+                    return m_top.group(2)
+                if re.match(r"^model\s*:\s*$", line):
+                    in_model_block = True
+                    continue
+                if in_model_block:
+                    if not line.startswith((" ", "\t")):
+                        in_model_block = False
+                    else:
+                        m_sub = re.match(r"^\s+(?:default|name|id|model)\s*:\s*(['\"]?)([A-Za-z0-9._:/-]+)\1\s*$", line)
+                        if m_sub:
+                            return m_sub.group(2)
+        except Exception:
+            pass
+    return "hermes-default"
+
+
+def _parse_opencode_ndjson(stdout_text: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Extract clean text, sessionID, and error message from OpenCode NDJSON stdout."""
+    text_parts: List[str] = []
+    session_id: Optional[str] = None
+    error_msg: Optional[str] = None
+    for raw_line in (stdout_text or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if not session_id and isinstance(obj.get("sessionID"), str):
+            session_id = obj["sessionID"]
+        ev_type = str(obj.get("type") or "").strip().lower()
+        if ev_type == "text" and isinstance(obj.get("part"), dict):
+            txt = obj["part"].get("text")
+            if isinstance(txt, str) and txt:
+                text_parts.append(txt)
+        elif ev_type == "error" and isinstance(obj.get("error"), dict):
+            err_obj = obj["error"]
+            etype = str(err_obj.get("type") or "").strip()
+            emsg = str(err_obj.get("message") or "").strip()
+            combined = f"{etype}: {emsg}".strip(": ")
+            if combined:
+                error_msg = combined
+    return "".join(text_parts).strip(), session_id, error_msg
+
+
+def _resolve_execution_log_dir(sandbox: Path, job_id: str, kwargs: Dict[str, Any]) -> Path:
+    """Resolve evidence/execution log directory outside sandbox so PathPolicy is never polluted."""
+    explicit = kwargs.get("execution_log_dir")
+    if explicit:
+        return Path(str(explicit)).resolve()
+    rt_root = REPO_ROOT / ".runtime"
+    try:
+        sb_res = sandbox.resolve()
+        rt_res = rt_root.resolve()
+        if sb_res == rt_res or sb_res.is_relative_to(rt_res):
+            return rt_res / "evidence" / job_id
+    except Exception:
+        pass
+    return sandbox.parent / f".evidence_{job_id}"
+
+
+def _write_active_pid(log_dir: Path, payload: Dict[str, Any]) -> Optional[Path]:
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        pid_file = log_dir / "active_pid.json"
+        pid_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return pid_file
+    except Exception:
+        return None
+
+
+def _append_execution_log(log_dir: Path, entry: Dict[str, Any]) -> Optional[str]:
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "execution_log.jsonl"
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return str(log_file)
+    except Exception:
+        return None
+
+
 def _resolve_provider_model_id(
     harness_name: str,
     harness_cfg: Optional[Dict[str, Any]],
@@ -567,6 +747,10 @@ def _resolve_provider_model_id(
             return req_canon
     if resolved_model in model_id_map:
         return str(model_id_map[resolved_model])
+    if harness_name == "opencode":
+        return str((harness_cfg or {}).get("default_model") or "opencode/big-pickle")
+    if harness_name == "hermes":
+        return _read_hermes_configured_model()
     if harness_name == "antigravity":
         if resolved_model == "gemini-4-hydrogen":
             return "gemini-4-hydrogen-medium"
@@ -746,12 +930,26 @@ def _detect_agy_soft_denial_and_failures(
 
     stripped_out = stdout_text.strip()
     if stripped_out.startswith("{") or stripped_out.startswith("["):
+        parsed: Any = None
         try:
             parsed = json.loads(stripped_out)
         except Exception:
-            failed = True
-            reasons.append("malformed JSON output from CLI")
-            parsed = None
+            lines = [ln.strip() for ln in stripped_out.splitlines() if ln.strip()]
+            nd_items: List[Any] = []
+            nd_ok = len(lines) > 1
+            if nd_ok:
+                for ln in lines:
+                    try:
+                        nd_items.append(json.loads(ln))
+                    except Exception:
+                        nd_ok = False
+                        break
+            if nd_ok and nd_items:
+                parsed = nd_items
+            else:
+                failed = True
+                reasons.append("malformed JSON output from CLI")
+                parsed = None
         if parsed is not None:
             f_j, mm_j, jcm_j = _inspect_parsed_json(
                 parsed,
@@ -1248,7 +1446,8 @@ class CLIHarnessWorker(WorkerAdapter):
                 profile = "default"
             cmd = [resolved_exe, "-z", goal, "--in", str(sandbox), "--no-restore-cwd", "--safe-mode", "--profile", profile]
         elif harness_name == "opencode":
-            cmd = [resolved_exe, "--prompt", goal, "--standalone", str(sandbox)]
+            opencode_model = model_provider_id or str((harness_cfg or {}).get("default_model") or "opencode/big-pickle")
+            cmd = [resolved_exe, "run", "--standalone", "--format", "json", "--model", opencode_model, goal]
         elif harness_name == "antigravity":
             agy_settings = json.dumps({"permissions": {"allow": agy_allow_rules}})
             print_args_tpl = (harness_cfg or {}).get("print_args") or [
@@ -1319,25 +1518,145 @@ class CLIHarnessWorker(WorkerAdapter):
         ]
         pre_manifest = build_manifest(sandbox, exclude_dirs=(), exclude_suffixes=())
 
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(sandbox),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-                shell=False,
-            )
-            self._active_procs[attempt_id] = proc
-        except Exception as e:
+        log_dir = _resolve_execution_log_dir(sandbox, job_id, kwargs)
+        start_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        raw_startup_to = c_dict.get("startup_timeout_seconds")
+        if raw_startup_to is None:
+            raw_startup_to = kwargs.get("startup_timeout_seconds")
+        startup_timeout_seconds = float(
+            raw_startup_to if raw_startup_to is not None else min(15.0, float(timeout_seconds))
+        )
+        raw_resp_to = c_dict.get("response_timeout_seconds")
+        if raw_resp_to is None:
+            raw_resp_to = kwargs.get("response_timeout_seconds")
+        response_timeout_seconds = int(
+            max(1, min(3600, int(float(raw_resp_to if raw_resp_to is not None else timeout_seconds))))
+        )
+        wait_for_startup_output = bool(
+            c_dict.get("wait_for_startup_output") or kwargs.get("wait_for_startup_output") or False
+        )
+
+        def _record_log(
+            *,
+            status_val: str,
+            exit_val: Optional[int],
+            dur_ms: int,
+            pid_val: Optional[int],
+            timeout_phase_val: Optional[str] = None,
+            cleaned_up_val: Optional[bool] = None,
+            verified_val: bool = False,
+            out_text: str = "",
+            err_text: str = "",
+            resp_text: str = "",
+        ) -> Optional[str]:
+            entry = {
+                "job_id": job_id,
+                "attempt_id": attempt_id,
+                "harness_name": harness_name,
+                "worker_type": f"cli_{harness_name}",
+                "model_requested": model_requested,
+                "model_resolved": resolved_model,
+                "model_provider_id": model_provider_id,
+                "model_selection_verified": bool(verified_val),
+                "command": safe_cmd,
+                "pid": pid_val,
+                "start_time_utc": start_utc,
+                "end_time_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "duration_ms": dur_ms,
+                "exit_code": exit_val,
+                "status": status_val,
+                "timeout_phase": timeout_phase_val,
+                "child_process_cleaned_up": cleaned_up_val,
+                "startup_timeout_seconds": startup_timeout_seconds,
+                "response_timeout_seconds": response_timeout_seconds,
+                "response_text": redact(resp_text)[:2000],
+                "stdout_preview": redact(out_text)[:2000],
+                "stderr_preview": redact(err_text)[:1000],
+            }
+            return _append_execution_log(log_dir, entry)
+
+        if startup_timeout_seconds <= 0:
             duration_ms = int((time.time() - start_time) * 1000)
+            log_path = _record_log(
+                status_val=STATUS_TIMEOUT,
+                exit_val=124,
+                dur_ms=duration_ms,
+                pid_val=None,
+                timeout_phase_val="STARTUP_TIMEOUT",
+                cleaned_up_val=True,
+                err_text="Process startup timeout budget <= 0.",
+            )
             return WorkerResult(
                 job_id=job_id,
                 attempt_id=attempt_id,
                 worker_type=f"cli_{harness_name}",
-                status=STATUS_FAILED,
-                exit_code=1,
+                status=STATUS_TIMEOUT,
+                exit_code=124,
+                duration_ms=duration_ms,
+                stdout="",
+                stderr="CLI process startup timed out (STARTUP_TIMEOUT).",
+                metadata=_make_meta(
+                    model_requested=model_requested,
+                    model_resolved=resolved_model,
+                    model_provider_id=model_provider_id,
+                    model_selection_verified=False,
+                    cli_version=cli_version,
+                    extra={
+                        "command": safe_cmd,
+                        "probe": probe,
+                        "timeout_phase": "STARTUP_TIMEOUT",
+                        "child_process_cleaned_up": True,
+                        "execution_log_path": log_path,
+                    },
+                ),
+            )
+
+        spawn_t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(sandbox),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                shell=False,
+            )
+            self._active_procs[attempt_id] = proc
+            _write_active_pid(
+                log_dir,
+                {
+                    "job_id": job_id,
+                    "attempt_id": attempt_id,
+                    "harness_name": harness_name,
+                    "pid": getattr(proc, "pid", None),
+                    "started_at": start_utc,
+                    "status": "RUNNING",
+                },
+            )
+        except Exception as e:
+            duration_ms = int((time.time() - start_time) * 1000)
+            phase = "STARTUP_TIMEOUT" if "timeout" in str(e).lower() else None
+            status_err = STATUS_TIMEOUT if phase == "STARTUP_TIMEOUT" else STATUS_FAILED
+            log_path = _record_log(
+                status_val=status_err,
+                exit_val=124 if status_err == STATUS_TIMEOUT else 1,
+                dur_ms=duration_ms,
+                pid_val=None,
+                timeout_phase_val=phase,
+                cleaned_up_val=True,
+                err_text=f"Failed to start CLI process: {e}",
+            )
+            return WorkerResult(
+                job_id=job_id,
+                attempt_id=attempt_id,
+                worker_type=f"cli_{harness_name}",
+                status=status_err,
+                exit_code=124 if status_err == STATUS_TIMEOUT else 1,
                 duration_ms=duration_ms,
                 stdout="",
                 stderr=f"Failed to start CLI process: {e}",
@@ -1347,20 +1666,129 @@ class CLIHarnessWorker(WorkerAdapter):
                     model_provider_id=model_provider_id,
                     model_selection_verified=False,
                     cli_version=cli_version,
-                    extra={"command": safe_cmd, "probe": probe},
+                    extra={
+                        "command": safe_cmd,
+                        "probe": probe,
+                        **({"timeout_phase": phase} if phase else {}),
+                        "child_process_cleaned_up": True,
+                        "execution_log_path": log_path,
+                    },
                 ),
             )
 
+        timeout_phase: Optional[str] = None
+        stdout = ""
+        stderr = ""
+        exit_code = 1
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
-            exit_code = proc.returncode
+            if isinstance(proc, _REAL_POPEN) and wait_for_startup_output:
+                out_chunks: List[str] = []
+                err_chunks: List[str] = []
+                first_activity = threading.Event()
+
+                def _drain(pipe: Any, sink: List[str]) -> None:
+                    try:
+                        if pipe is None:
+                            return
+                        raw_buf = getattr(pipe, "buffer", None)
+                        if raw_buf is not None and hasattr(raw_buf, "read1"):
+                            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                            while True:
+                                raw_chunk = raw_buf.read1(4096)
+                                if not raw_chunk:
+                                    tail = decoder.decode(b"", final=True)
+                                    if tail:
+                                        sink.append(tail)
+                                        first_activity.set()
+                                    break
+                                decoded = decoder.decode(raw_chunk, final=False)
+                                if decoded:
+                                    sink.append(decoded)
+                                    first_activity.set()
+                        else:
+                            for line in iter(pipe.readline, ""):
+                                sink.append(line)
+                                if line:
+                                    first_activity.set()
+                    except Exception:
+                        pass
+
+                t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+                t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+                t_out.start()
+                t_err.start()
+
+                deadline_total = spawn_t0 + float(response_timeout_seconds)
+                startup_deadline = min(deadline_total, spawn_t0 + max(0.05, startup_timeout_seconds))
+                while time.monotonic() < startup_deadline:
+                    if first_activity.is_set() or proc.poll() is not None:
+                        break
+                    first_activity.wait(timeout=min(0.1, max(0.0, startup_deadline - time.monotonic())))
+
+                if not first_activity.is_set() and proc.poll() is None:
+                    timeout_phase = "STARTUP_TIMEOUT"
+                    raise subprocess.TimeoutExpired(cmd, startup_timeout_seconds)
+
+                remaining = max(0.1, deadline_total - time.monotonic())
+                try:
+                    exit_code = proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timeout_phase = "RESPONSE_TIMEOUT"
+                    raise
+                t_out.join(timeout=2)
+                t_err.join(timeout=2)
+                stdout = "".join(out_chunks)
+                stderr = "".join(err_chunks)
+            else:
+                if (time.monotonic() - spawn_t0) > startup_timeout_seconds:
+                    timeout_phase = "STARTUP_TIMEOUT"
+                    raise subprocess.TimeoutExpired(cmd, startup_timeout_seconds)
+                timeout_phase = "RESPONSE_TIMEOUT"
+                stdout, stderr = proc.communicate(timeout=response_timeout_seconds)
+                exit_code = proc.returncode
+                timeout_phase = None
         except subprocess.TimeoutExpired:
-            kill_process_tree(proc.pid)
-            try:
-                stdout, stderr = proc.communicate(timeout=3)
-            except Exception:
-                stdout, stderr = "", "Process killed after timeout."
+            effective_phase = timeout_phase or "RESPONSE_TIMEOUT"
+            cleaned_up = kill_process_tree(getattr(proc, "pid", 0))
+            if isinstance(proc, _REAL_POPEN):
+                try:
+                    tail_out, tail_err = proc.communicate(timeout=2)
+                    if tail_out and not stdout:
+                        stdout = tail_out
+                    if tail_err and not stderr:
+                        stderr = tail_err
+                except Exception:
+                    pass
+            else:
+                try:
+                    stdout, stderr = proc.communicate(timeout=3)
+                except Exception:
+                    stdout, stderr = "", "Process killed after timeout."
             duration_ms = int((time.time() - start_time) * 1000)
+            _write_active_pid(
+                log_dir,
+                {
+                    "job_id": job_id,
+                    "attempt_id": attempt_id,
+                    "harness_name": harness_name,
+                    "pid": getattr(proc, "pid", None),
+                    "started_at": start_utc,
+                    "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "status": STATUS_TIMEOUT,
+                    "timeout_phase": effective_phase,
+                    "child_process_cleaned_up": cleaned_up,
+                },
+            )
+            log_path = _record_log(
+                status_val=STATUS_TIMEOUT,
+                exit_val=124,
+                dur_ms=duration_ms,
+                pid_val=getattr(proc, "pid", None),
+                timeout_phase_val=effective_phase,
+                cleaned_up_val=cleaned_up,
+                out_text=stdout or "",
+                err_text=stderr or f"CLI harness timed out ({effective_phase}).",
+            )
             return WorkerResult(
                 job_id=job_id,
                 attempt_id=attempt_id,
@@ -1369,14 +1797,20 @@ class CLIHarnessWorker(WorkerAdapter):
                 exit_code=124,
                 duration_ms=duration_ms,
                 stdout=stdout or "",
-                stderr=stderr or "CLI harness timed out.",
+                stderr=stderr or f"CLI harness timed out ({effective_phase}).",
                 metadata=_make_meta(
                     model_requested=model_requested,
                     model_resolved=resolved_model,
                     model_provider_id=model_provider_id,
                     model_selection_verified=False,
                     cli_version=cli_version,
-                    extra={"command": safe_cmd, "probe": probe},
+                    extra={
+                        "command": safe_cmd,
+                        "probe": probe,
+                        "timeout_phase": effective_phase,
+                        "child_process_cleaned_up": cleaned_up,
+                        "execution_log_path": log_path,
+                    },
                 ),
             )
         finally:
@@ -1385,6 +1819,28 @@ class CLIHarnessWorker(WorkerAdapter):
         duration_ms = int((time.time() - start_time) * 1000)
 
         if attempt_id in self._cancelled_attempts:
+            _write_active_pid(
+                log_dir,
+                {
+                    "job_id": job_id,
+                    "attempt_id": attempt_id,
+                    "harness_name": harness_name,
+                    "pid": getattr(proc, "pid", None),
+                    "started_at": start_utc,
+                    "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "status": STATUS_CANCELLED,
+                    "child_process_cleaned_up": True,
+                },
+            )
+            log_path = _record_log(
+                status_val=STATUS_CANCELLED,
+                exit_val=130,
+                dur_ms=duration_ms,
+                pid_val=getattr(proc, "pid", None),
+                cleaned_up_val=True,
+                out_text=stdout or "",
+                err_text=stderr or "Cancelled by operator.",
+            )
             return WorkerResult(
                 job_id=job_id,
                 attempt_id=attempt_id,
@@ -1400,7 +1856,12 @@ class CLIHarnessWorker(WorkerAdapter):
                     model_provider_id=model_provider_id,
                     model_selection_verified=False,
                     cli_version=cli_version,
-                    extra={"command": safe_cmd, "probe": probe},
+                    extra={
+                        "command": safe_cmd,
+                        "probe": probe,
+                        "child_process_cleaned_up": True,
+                        "execution_log_path": log_path,
+                    },
                 ),
             )
 
@@ -1483,6 +1944,34 @@ class CLIHarnessWorker(WorkerAdapter):
                 soft_failed = False
                 failure_reason = None
 
+        response_text = stdout_text.strip()
+        opencode_session_id: Optional[str] = None
+        if harness_name == "opencode":
+            nd_text, nd_sid, nd_err = _parse_opencode_ndjson(stdout_text)
+            opencode_session_id = nd_sid
+            if nd_err:
+                soft_failed = True
+                failure_reason = failure_reason or nd_err
+            elif nd_text:
+                response_text = nd_text
+                if exit_code == 0 and not soft_failed and not model_mismatch:
+                    json_confirmed_model = True
+        elif harness_name == "hermes":
+            if exit_code == 0 and not soft_failed and not model_mismatch and response_text:
+                json_confirmed_model = True
+        elif harness_name == "antigravity" and response_text.startswith("{"):
+            try:
+                agy_obj = json.loads(response_text)
+                if isinstance(agy_obj, dict) and isinstance(agy_obj.get("response"), str):
+                    response_text = agy_obj["response"].strip()
+            except Exception:
+                pass
+
+        # Never report PASS from executable presence or exit_code == 0 alone if no output or workspace changes exist
+        if exit_code == 0 and not stdout_text.strip() and not changed:
+            soft_failed = True
+            failure_reason = failure_reason or f"{harness_name} produced empty stdout with no workspace changes"
+
         status = STATUS_COMPLETED if (exit_code == 0 and not soft_failed) else STATUS_FAILED
         model_selection_verified = bool(
             status == STATUS_COMPLETED
@@ -1492,6 +1981,33 @@ class CLIHarnessWorker(WorkerAdapter):
         final_stderr = stderr_text
         if soft_failed and failure_reason and not stderr_text.strip():
             final_stderr = failure_reason
+
+        cleaned_up_now = not _is_pid_alive(getattr(proc, "pid", 0)) if isinstance(proc, _REAL_POPEN) else True
+        _write_active_pid(
+            log_dir,
+            {
+                "job_id": job_id,
+                "attempt_id": attempt_id,
+                "harness_name": harness_name,
+                "pid": getattr(proc, "pid", None),
+                "started_at": start_utc,
+                "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "status": status,
+                "child_process_cleaned_up": cleaned_up_now,
+            },
+        )
+        log_path = _record_log(
+            status_val=status,
+            exit_val=exit_code,
+            dur_ms=duration_ms,
+            pid_val=getattr(proc, "pid", None),
+            timeout_phase_val=None,
+            cleaned_up_val=cleaned_up_now,
+            verified_val=model_selection_verified,
+            out_text=stdout_text,
+            err_text=final_stderr,
+            resp_text=response_text,
+        )
 
         return WorkerResult(
             job_id=job_id,
@@ -1513,6 +2029,10 @@ class CLIHarnessWorker(WorkerAdapter):
                 extra={
                     "command": safe_cmd,
                     "probe": probe,
+                    "response_text": response_text,
+                    "child_process_cleaned_up": cleaned_up_now,
+                    "execution_log_path": log_path,
+                    **({"session_id": opencode_session_id} if opencode_session_id else {}),
                     **({"failure_reason": failure_reason} if failure_reason else {}),
                 },
             ),
