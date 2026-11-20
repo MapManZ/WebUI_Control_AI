@@ -112,6 +112,9 @@ def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
     return token
 
 
+_UNSET = object()
+
+
 class SupervisorQueryService:
     """Read-only query service for Orchestra SQLite database and evidence artifacts."""
 
@@ -128,7 +131,15 @@ class SupervisorQueryService:
         conn.row_factory = sqlite3.Row
         return conn
 
-    def _enrich_job(self, c_row: sqlite3.Row, conn: sqlite3.Connection) -> Dict[str, Any]:
+    def _enrich_job(
+        self,
+        c_row: sqlite3.Row,
+        conn: sqlite3.Connection,
+        *,
+        preloaded_att: Any = _UNSET,
+        preloaded_qa_verdict: Any = _UNSET,
+        preloaded_audit_created_at: Any = _UNSET,
+    ) -> Dict[str, Any]:
         c_dict = dict(c_row)
         job_id = str(c_dict.get("job_id", ""))
         contract_raw = c_dict.get("contract_json", "{}")
@@ -176,16 +187,19 @@ class SupervisorQueryService:
         handoff_verified = (current_state == "HANDOFF_VERIFIED")
 
         # Query latest attempt
-        att_row = conn.execute(
-            "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_num DESC LIMIT 1",
-            (job_id,),
-        ).fetchone()
+        if preloaded_att is _UNSET:
+            att_row = conn.execute(
+                "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_num DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        else:
+            att_row = preloaded_att
 
         worker_type = None
         harness_name = None
-        model_requested = contract.get("model")
-        model_resolved = contract.get("model")
-        model_provider_id = contract.get("model")
+        model_requested = contract.get("webui_model") or contract.get("model")
+        model_resolved = contract.get("webui_model") or contract.get("model")
+        model_provider_id = contract.get("webui_model") or contract.get("model")
         model_selection_verified = False
         gate_verdict = None
 
@@ -223,25 +237,34 @@ class SupervisorQueryService:
 
         # Check qa_verifications for gate_verdict if still None
         if gate_verdict is None:
-            qa_row = conn.execute(
-                "SELECT gate_verdict FROM qa_verifications WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
-                (job_id,),
-            ).fetchone()
-            if qa_row is not None:
-                gate_verdict = qa_row["gate_verdict"]
+            if preloaded_qa_verdict is not _UNSET:
+                gate_verdict = preloaded_qa_verdict
+            else:
+                qa_row = conn.execute(
+                    "SELECT gate_verdict FROM qa_verifications WHERE job_id=? ORDER BY rowid DESC LIMIT 1",
+                    (job_id,),
+                ).fetchone()
+                if qa_row is not None:
+                    gate_verdict = qa_row["gate_verdict"]
 
         # Timestamp logic
         updated_at = str(c_dict.get("updated_at") or c_dict.get("approved_at") or "")
         created_at = contract.get("created_at") or c_dict.get("created_at")
         if not created_at:
-            audit_first = conn.execute(
-                "SELECT created_at FROM audit_events WHERE job_id=? ORDER BY event_seq ASC LIMIT 1",
-                (job_id,),
-            ).fetchone()
-            if audit_first is not None:
-                created_at = audit_first["created_at"]
+            if preloaded_audit_created_at is not _UNSET:
+                if preloaded_audit_created_at is not None:
+                    created_at = preloaded_audit_created_at
+                else:
+                    created_at = c_dict.get("approved_at") or updated_at
             else:
-                created_at = c_dict.get("approved_at") or updated_at
+                audit_first = conn.execute(
+                    "SELECT created_at FROM audit_events WHERE job_id=? ORDER BY event_seq ASC LIMIT 1",
+                    (job_id,),
+                ).fetchone()
+                if audit_first is not None:
+                    created_at = audit_first["created_at"]
+                else:
+                    created_at = c_dict.get("approved_at") or updated_at
 
         return {
             "job_id": job_id,
@@ -291,7 +314,57 @@ class SupervisorQueryService:
                     (limit,),
                 ).fetchall()
 
-            return [self._enrich_job(r, conn) for r in rows]
+            if not rows:
+                return []
+
+            job_ids = [str(r["job_id"]) for r in rows]
+            att_by_job: Dict[str, Dict[str, Any]] = {}
+            qa_by_job: Dict[str, Any] = {}
+            audit_by_job: Dict[str, Any] = {}
+
+            for i in range(0, len(job_ids), 500):
+                chunk = job_ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+
+                for ar in conn.execute(
+                    f"SELECT * FROM ("
+                    f"SELECT *, ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY attempt_num DESC) AS _rn "
+                    f"FROM job_attempts WHERE job_id IN ({placeholders})"
+                    f") WHERE _rn = 1",
+                    chunk,
+                ).fetchall():
+                    ad = dict(ar)
+                    ad.pop("_rn", None)
+                    att_by_job[str(ad["job_id"])] = ad
+
+                for qr in conn.execute(
+                    f"SELECT job_id, gate_verdict FROM ("
+                    f"SELECT job_id, gate_verdict, ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY rowid DESC) AS _rn "
+                    f"FROM qa_verifications WHERE job_id IN ({placeholders})"
+                    f") WHERE _rn = 1",
+                    chunk,
+                ).fetchall():
+                    qa_by_job[str(qr["job_id"])] = qr["gate_verdict"]
+
+                for er in conn.execute(
+                    f"SELECT job_id, created_at FROM ("
+                    f"SELECT job_id, created_at, ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY event_seq ASC) AS _rn "
+                    f"FROM audit_events WHERE job_id IN ({placeholders})"
+                    f") WHERE _rn = 1",
+                    chunk,
+                ).fetchall():
+                    audit_by_job[str(er["job_id"])] = er["created_at"]
+
+            return [
+                self._enrich_job(
+                    r,
+                    conn,
+                    preloaded_att=att_by_job.get(str(r["job_id"])),
+                    preloaded_qa_verdict=qa_by_job.get(str(r["job_id"])),
+                    preloaded_audit_created_at=audit_by_job.get(str(r["job_id"])),
+                )
+                for r in rows
+            ]
         finally:
             conn.close()
 
@@ -810,114 +883,122 @@ class HubStore:
             self._write_state(bundle["job_id"], state)
             return self.view_job(bundle["job_id"])
 
-    def view_job(self, job_id: str) -> Dict[str, Any]:
-        with self._lock:
-            state = self._read_state(job_id)
-            bundle = state["bundle"]
-            packets = bundle.get("packets", {})
-            replies = state.get("replies", {})
-            now = utc_now()
-            response_mode = bundle.get("response_mode", state.get("response_mode", "strict_json"))
+    def _build_job_view(self, state: Dict[str, Any], *, include_prompts: bool = True) -> Dict[str, Any]:
+        bundle = state["bundle"]
+        packets = bundle.get("packets", {})
+        replies = state.get("replies", {})
+        now = utc_now()
+        response_mode = bundle.get("response_mode", state.get("response_mode", "strict_json"))
 
-            slots = {}
-            accepted: Dict[str, Any] = {}
-            issues: List[str] = []
+        slots = {}
+        accepted: Dict[str, Any] = {}
+        issues: List[str] = []
 
-            for role, packet in packets.items():
-                pkt_model = packet.get("model") or state.get("model", "gemini-3.8-flash")
-                pkt_task = packet.get("task", "")
-                record = replies.get(role)
-                if record:
-                    rec_time = parse_iso_utc(record["received_utc"])
-                    validation = verify_and_import_response(packet, record["response"], received_at=rec_time)
-                    if validation.get("valid"):
-                        accepted[role] = validation["data"]
-                        slots[role] = {
-                            "role": packet.get("role", role),
-                            "provider": packet.get("provider", "chatgpt"),
-                            "model": pkt_model,
-                            "task": pkt_task,
-                            "status": validation["data"].get("status", "completed"),
-                            "result": validation["data"],
-                            "received_utc": record["received_utc"],
-                        }
-                    else:
-                        issues.extend(validation.get("issues", []))
-                        slots[role] = {
-                            "role": packet.get("role", role),
-                            "provider": packet.get("provider", "chatgpt"),
-                            "model": pkt_model,
-                            "task": pkt_task,
-                            "status": "invalid",
-                            "error": validation.get("issues"),
-                        }
-                else:
-                    deadline = parse_iso_utc(packet["deadline_at_utc"])
-                    expired = now > deadline
+        for role, packet in packets.items():
+            pkt_model = packet.get("model") or state.get("model", "gemini-3.8-flash")
+            pkt_task = packet.get("task", "")
+            record = replies.get(role)
+            if record:
+                rec_time = parse_iso_utc(record["received_utc"])
+                validation = verify_and_import_response(packet, record["response"], received_at=rec_time)
+                if validation.get("valid"):
+                    accepted[role] = validation["data"]
                     slots[role] = {
                         "role": packet.get("role", role),
                         "provider": packet.get("provider", "chatgpt"),
                         "model": pkt_model,
                         "task": pkt_task,
-                        "status": "expired" if expired else "pending",
-                        "result": None,
-                        "received_utc": None,
+                        "status": validation["data"].get("status", "completed"),
+                        "result": validation["data"],
+                        "received_utc": record["received_utc"],
                     }
-
-            # Overall status calculation
-            any_expired = any(s["status"] == "expired" for s in slots.values())
-            all_completed = len(packets) > 0 and len(accepted) == len(packets) and all(
-                r.get("status") == "completed" for r in accepted.values()
-            )
-            any_blocked = any(r.get("status") == "blocked" for r in accepted.values())
-
-            if issues:
-                overall_status = "INVALID_FAIL_CLOSED"
-            elif all_completed:
-                overall_status = "READY_FOR_A_REVIEW"
-            elif any_blocked:
-                overall_status = "BLOCKED_FAIL_CLOSED"
-            elif any_expired:
-                overall_status = "EXPIRED_FAIL_CLOSED"
+                else:
+                    issues.extend(validation.get("issues", []))
+                    slots[role] = {
+                        "role": packet.get("role", role),
+                        "provider": packet.get("provider", "chatgpt"),
+                        "model": pkt_model,
+                        "task": pkt_task,
+                        "status": "invalid",
+                        "error": validation.get("issues"),
+                    }
             else:
-                overall_status = "AWAITING_WEBUI_PACKET"
+                deadline = parse_iso_utc(packet["deadline_at_utc"])
+                expired = now > deadline
+                slots[role] = {
+                    "role": packet.get("role", role),
+                    "provider": packet.get("provider", "chatgpt"),
+                    "model": pkt_model,
+                    "task": pkt_task,
+                    "status": "expired" if expired else "pending",
+                    "result": None,
+                    "received_utc": None,
+                }
 
-            missing = [r for r, s in slots.items() if s["status"] in ("pending", "expired")]
+        # Overall status calculation
+        any_expired = any(s["status"] == "expired" for s in slots.values())
+        all_completed = len(packets) > 0 and len(accepted) == len(packets) and all(
+            r.get("status") == "completed" for r in accepted.values()
+        )
+        any_blocked = any(r.get("status") == "blocked" for r in accepted.values())
 
+        if issues:
+            overall_status = "INVALID_FAIL_CLOSED"
+        elif all_completed:
+            overall_status = "READY_FOR_A_REVIEW"
+        elif any_blocked:
+            overall_status = "BLOCKED_FAIL_CLOSED"
+        elif any_expired:
+            overall_status = "EXPIRED_FAIL_CLOSED"
+        else:
+            overall_status = "AWAITING_WEBUI_PACKET"
+
+        missing = [r for r, s in slots.items() if s["status"] in ("pending", "expired")]
+
+        first_pkt = next(iter(packets.values()), {})
+        scenario_text = bundle.get("scenario") or first_pkt.get("scenario", "")
+        round_num = int(bundle.get("round", state.get("round", 1)))
+        parent_job_id = bundle.get("parent_job_id", state.get("parent_job_id"))
+        existing_ctx = bundle.get("existing_context") or first_pkt.get("existing_context")
+
+        if include_prompts:
             prompts = {
                 role: prompt_for(packet, response_mode=response_mode)
                 for role, packet in packets.items()
             }
-            first_pkt = next(iter(packets.values()), {})
-            scenario_text = bundle.get("scenario") or first_pkt.get("scenario", "")
-            round_num = int(bundle.get("round", state.get("round", 1)))
-            parent_job_id = bundle.get("parent_job_id", state.get("parent_job_id"))
-            existing_ctx = bundle.get("existing_context") or first_pkt.get("existing_context")
             synthesis_prompt = _build_synthesis_prompt(
                 bundle["case_id"], bundle["job_id"], round_num, scenario_text, slots
             )
+        else:
+            prompts = {}
+            synthesis_prompt = ""
 
-            return {
-                "job_id": bundle["job_id"],
-                "case_id": bundle["case_id"],
-                "round": round_num,
-                "parent_job_id": parent_job_id,
-                "scenario": scenario_text,
-                "existing_context": existing_ctx,
-                "response_mode": response_mode,
-                "participants": bundle.get("participants"),
-                "model": state.get("model", "gemini-3.8-flash"),
-                "created_utc": state["created_utc"],
-                "status": overall_status,
-                "source_type": "webui_relay",
-                "slots": slots,
-                "prompts": prompts,
-                "packets": packets,
-                "issues": issues,
-                "missing": missing,
-                "synthesis_prompt": synthesis_prompt,
-                "decision_authority": "HUMAN_OPERATOR_REVIEW",
-            }
+        return {
+            "job_id": bundle["job_id"],
+            "case_id": bundle["case_id"],
+            "round": round_num,
+            "parent_job_id": parent_job_id,
+            "scenario": scenario_text,
+            "existing_context": existing_ctx,
+            "response_mode": response_mode,
+            "participants": bundle.get("participants"),
+            "model": state.get("model", "gemini-3.8-flash"),
+            "created_utc": state["created_utc"],
+            "status": overall_status,
+            "source_type": "webui_relay",
+            "slots": slots,
+            "prompts": prompts,
+            "packets": packets,
+            "issues": issues,
+            "missing": missing,
+            "synthesis_prompt": synthesis_prompt,
+            "decision_authority": "HUMAN_OPERATOR_REVIEW",
+        }
+
+    def view_job(self, job_id: str) -> Dict[str, Any]:
+        with self._lock:
+            state = self._read_state(job_id)
+            return self._build_job_view(state, include_prompts=True)
 
     def list_jobs(self, limit: int = 30) -> List[Dict[str, Any]]:
         with self._lock:
@@ -928,8 +1009,8 @@ class HubStore:
                     state = json.loads(f.read_text(encoding="utf-8"))
                     bundle = state.get("bundle", {})
                     jid = bundle.get("job_id")
-                    if jid:
-                        v = self.view_job(jid)
+                    if jid and isinstance(jid, str) and JOB_ID_RE.fullmatch(jid):
+                        v = self._build_job_view(state, include_prompts=False)
                         jobs.append({
                             "job_id": v["job_id"],
                             "case_id": v["case_id"],

@@ -14,14 +14,23 @@ DEFAULT_EXCLUDE_SUFFIXES = (".pyc", ".pyo")
 
 
 def sha256_file(path: str | os.PathLike, chunk: int = 1 << 20) -> str:
-    h = hashlib.sha256()
+    file_digest = getattr(hashlib, "file_digest", None)
     with open(path, "rb") as fh:
+        if file_digest is not None:
+            try:
+                return file_digest(fh, "sha256").hexdigest()
+            except (TypeError, ValueError, OSError, AttributeError):
+                try:
+                    fh.seek(0)
+                except (OSError, AttributeError):
+                    pass
+        h = hashlib.sha256()
         while True:
             b = fh.read(chunk)
             if not b:
                 break
             h.update(b)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def build_manifest(

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import codecs
+import copy
 import json
 import os
 import re
@@ -206,55 +207,72 @@ DEFAULT_HARNESSES: Dict[str, Dict[str, Any]] = {
 }
 
 
+_CONFIG_FILE_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_CONFIG_FILE_CACHE_LOCK = threading.Lock()
+
+
+def _load_raw_config_json(target: Path) -> Optional[Dict[str, Any]]:
+    """Load and cache a JSON config dict keyed by path and validated by (mtime_ns, size)."""
+    cache_key = str(target)
+    if not target.is_file():
+        with _CONFIG_FILE_CACHE_LOCK:
+            _CONFIG_FILE_CACHE.pop(cache_key, None)
+        return None
+    try:
+        st = target.stat()
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+        with _CONFIG_FILE_CACHE_LOCK:
+            cached = _CONFIG_FILE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                return copy.deepcopy(cached[2])
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            with _CONFIG_FILE_CACHE_LOCK:
+                _CONFIG_FILE_CACHE[cache_key] = (mtime_ns, size, data)
+            return copy.deepcopy(data)
+    except Exception:
+        return None
+    return None
+
+
 def load_harness_config(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     target = path or CONFIG_PATH
-    configs = dict(DEFAULT_HARNESSES)
-    if target.is_file():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and "harnesses" in data:
-                for k, v in data["harnesses"].items():
-                    if isinstance(v, dict):
-                        configs[k] = {**configs.get(k, {}), **v}
-        except Exception:
-            pass
+    configs = {k: dict(v) for k, v in DEFAULT_HARNESSES.items()}
+    data = _load_raw_config_json(target)
+    if isinstance(data, dict) and "harnesses" in data:
+        for k, v in data["harnesses"].items():
+            if isinstance(v, dict):
+                configs[k] = {**configs.get(k, {}), **v}
     return configs
 
 
 def load_supported_models(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     target = path or CONFIG_PATH
     models = {k: dict(v) for k, v in DEFAULT_SUPPORTED_MODELS.items()}
-    if target.is_file():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("supported_models"), dict):
-                for k, v in data["supported_models"].items():
-                    if isinstance(v, dict):
-                        models[k] = {**models.get(k, {}), **v}
-        except Exception:
-            pass
+    data = _load_raw_config_json(target)
+    if isinstance(data, dict) and isinstance(data.get("supported_models"), dict):
+        for k, v in data["supported_models"].items():
+            if isinstance(v, dict):
+                models[k] = {**models.get(k, {}), **v}
     return models
 
 
 def load_model_policy(path: Optional[Path] = None) -> Dict[str, Any]:
     target = path or CONFIG_PATH
     policy = json.loads(json.dumps(DEFAULT_MODEL_POLICY))
-    if target.is_file():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("model_policy"), dict):
-                raw_policy = data["model_policy"]
-                for key in ("default_worker_model", "allowed_worker_models", "reviewer_merge_only_models"):
-                    if key in raw_policy:
-                        policy[key] = raw_policy[key]
-                if isinstance(raw_policy.get("rules"), dict):
-                    merged_rules = dict(policy.get("rules", {}))
-                    for k, v in raw_policy["rules"].items():
-                        if isinstance(v, dict):
-                            merged_rules[k] = {**merged_rules.get(k, {}), **v}
-                    policy["rules"] = merged_rules
-        except Exception:
-            pass
+    data = _load_raw_config_json(target)
+    if isinstance(data, dict) and isinstance(data.get("model_policy"), dict):
+        raw_policy = data["model_policy"]
+        for key in ("default_worker_model", "allowed_worker_models", "reviewer_merge_only_models"):
+            if key in raw_policy:
+                policy[key] = raw_policy[key]
+        if isinstance(raw_policy.get("rules"), dict):
+            merged_rules = dict(policy.get("rules", {}))
+            for k, v in raw_policy["rules"].items():
+                if isinstance(v, dict):
+                    merged_rules[k] = {**merged_rules.get(k, {}), **v}
+            policy["rules"] = merged_rules
     return policy
 
 
@@ -398,8 +416,8 @@ def _is_cmd_wrapper(path: str | os.PathLike) -> bool:
 
 def _resolve_direct_executable(harness_name: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Locate the direct binary (.exe) for a harness without going through a .cmd/.bat wrapper."""
-    all_configs = load_harness_config()
-    cfg = cfg or all_configs.get(harness_name) or {}
+    if cfg is None:
+        cfg = load_harness_config().get(harness_name) or {}
     candidates: List[str] = []
 
     raw_exe = os.path.expandvars(str(cfg.get("executable", "")).strip())

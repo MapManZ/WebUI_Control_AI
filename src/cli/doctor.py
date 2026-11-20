@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -229,6 +230,10 @@ def resolve_python314_executable() -> Optional[str]:
     env_override = (os.environ.get("ORCHESTRA_PYTHON") or "").strip()
     if env_override:
         candidates.append(env_override)
+    elif sys.version_info >= MIN_PYTHON_VERSION and sys.executable:
+        exe_path = Path(sys.executable)
+        if exe_path.is_file():
+            return str(exe_path.resolve())
     if sys.version_info >= MIN_PYTHON_VERSION and sys.executable:
         candidates.append(sys.executable)
     candidates.extend([
@@ -326,28 +331,10 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
     py314_resolved = ensure_python314_on_process_path()
     temp_directory = ensure_healthy_tempdir(root_path, apply_env=True)
 
-    # 1. Probing Runtimes
-    runtimes = {
-        "python": check_runtime("python"),
-        "node": check_runtime("node"),
-        "bun": check_runtime("bun"),
-        "git": check_runtime("git"),
-        "moli": check_runtime("moli"),
-        "uv": check_runtime("uv"),
-    }
+    # 1. Probing Runtimes & CLI Harnesses concurrently
+    runtime_names = ["python", "node", "bun", "git", "moli", "uv"]
 
-    # Verify active Python process is at least 3.14 (detect mismatch if launched via 3.13)
-    py_ver = sys.version_info
-    runtimes["python"]["active_process_version"] = f"{py_ver.major}.{py_ver.minor}.{py_ver.micro}"
-    runtimes["python"]["resolved_python314"] = py314_resolved
-    if py_ver < MIN_PYTHON_VERSION:
-        runtimes["python"]["ok"] = False
-        hint = f" (expected {py314_resolved})" if py314_resolved else ""
-        runtimes["python"]["error"] = (
-            f"Python >= 3.14 required; active process is {py_ver.major}.{py_ver.minor}.{py_ver.micro}{hint}"
-        )
-
-    # 2. Probing CLI Harnesses
+    # 2. Probing CLI Harnesses config
     harnesses_config_path = root_path / "config" / "harnesses.json"
     cli_harnesses: Dict[str, Any] = {}
     harness_configs = {}
@@ -415,7 +402,7 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
             if "optional" in spec:
                 harness_specs[key]["optional"] = spec["optional"]
 
-    for name, spec in harness_specs.items():
+    def _probe_cli_harness(name: str, spec: Dict[str, Any]) -> Dict[str, Any]:
         expanded_exe = os.path.expandvars(str(spec["exe"]))
         exe_path = Path(expanded_exe)
         wrapper_path = Path(spec["wrapper"])
@@ -449,7 +436,7 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
             if not optional:
                 error_msg = f"Neither executable nor wrapper found for {name}"
 
-        cli_harnesses[name] = {
+        return {
             "ok": probe_ok if not optional else (probe_ok or not exe_exists),
             "available": probe_ok,
             "executable": str(exe_path),
@@ -460,6 +447,26 @@ def run_doctor(repo_root: Optional[Path | str] = None) -> Dict[str, Any]:
             "optional": optional,
             "error": error_msg if not optional else None,
         }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+        runtime_futures = {name: executor.submit(check_runtime, name) for name in runtime_names}
+        harness_futures = {
+            name: executor.submit(_probe_cli_harness, name, spec)
+            for name, spec in harness_specs.items()
+        }
+        runtimes = {name: runtime_futures[name].result() for name in runtime_names}
+        cli_harnesses = {name: harness_futures[name].result() for name in harness_specs}
+
+    # Verify active Python process is at least 3.14 (detect mismatch if launched via 3.13)
+    py_ver = sys.version_info
+    runtimes["python"]["active_process_version"] = f"{py_ver.major}.{py_ver.minor}.{py_ver.micro}"
+    runtimes["python"]["resolved_python314"] = py314_resolved
+    if py_ver < MIN_PYTHON_VERSION:
+        runtimes["python"]["ok"] = False
+        hint = f" (expected {py314_resolved})" if py314_resolved else ""
+        runtimes["python"]["error"] = (
+            f"Python >= 3.14 required; active process is {py_ver.major}.{py_ver.minor}.{py_ver.micro}{hint}"
+        )
 
     # 3. Checking WebUI targets config
     browser_cfg_path = root_path / "config" / "browser_targets.example.json"

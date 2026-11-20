@@ -23,7 +23,8 @@ from src.qa.gate import AcceptanceGate, evidence_sha256
 from src.qa.role_d_adapter import RoleDAdapter, build_review_request
 from src.qa.runner import QARunner, contains_secret, redact
 from src.sandbox.manifest_hasher import (
-    build_manifest, changed_paths, diff_manifests, fingerprint_roots, manifest_digest, verify_protected_untouched,
+    DEFAULT_EXCLUDE_SUFFIXES, build_manifest, changed_paths, diff_manifests, fingerprint_roots, manifest_digest,
+    verify_protected_untouched,
 )
 from src.sandbox.path_guard import PathPolicy, PathViolation, scan_links, validate_relative_path
 from src.sandbox.workdir_guard import get_protected_roots
@@ -359,8 +360,12 @@ class Supervisor:
             links = scan_links(sandbox.path)
             if links:
                 problems.append(f"links present in sandbox: {[x['path'] for x in links][:5]}")
-            pre_manifest = build_manifest(sandbox.path, exclude_dirs=())
             pre_scope_manifest = build_manifest(sandbox.path, exclude_dirs=(), exclude_suffixes=())
+            pre_manifest = {
+                k: v
+                for k, v in pre_scope_manifest.items()
+                if not k.endswith(DEFAULT_EXCLUDE_SUFFIXES)
+            }
         except (SandboxError, PathViolation, OSError) as exc:
             problems.append(f"{type(exc).__name__}: {exc}")
         if problems or sandbox is None:
@@ -454,8 +459,12 @@ class Supervisor:
         self._hook("after_worker", state=st)
 
         # ---------------- independent scope check on the REAL on-disk diff (worker claims ignored)
-        mid_manifest = build_manifest(sandbox.path, exclude_dirs=())
         mid_scope_manifest = build_manifest(sandbox.path, exclude_dirs=(), exclude_suffixes=())
+        mid_manifest = {
+            k: v
+            for k, v in mid_scope_manifest.items()
+            if not k.endswith(DEFAULT_EXCLUDE_SUFFIXES)
+        }
         mid_changed = changed_paths(diff_manifests(pre_scope_manifest, mid_scope_manifest))
         claimed_files = list(getattr(wr, "changed_files", []) or [])
         all_to_check = sorted(set(mid_changed) | set(claimed_files))

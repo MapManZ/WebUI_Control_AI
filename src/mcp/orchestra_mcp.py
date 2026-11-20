@@ -6,6 +6,7 @@ to act as Orchestrator or Worker over standard JSON-RPC 2.0 stdio MCP.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import json
 import os
 import re
@@ -578,7 +579,7 @@ def _query_supervisor_job_fallback(sup_runtime: Path, job_id: str) -> Dict[str, 
         "project_id": crow["project_id"],
         "worker_type": contract.get("worker_type"),
         "harness_name": contract.get("harness_name"),
-        "model_requested": wr_meta.get("model_requested") or contract.get("model"),
+        "model_requested": wr_meta.get("model_requested") or contract.get("webui_model") or contract.get("model"),
         "model_resolved": wr_meta.get("model_resolved"),
         "model_provider_id": wr_meta.get("model_provider_id"),
         "model_selection_verified": bool(wr_meta.get("model_selection_verified", False)),
@@ -699,7 +700,10 @@ class OrchestraMCPServer:
 
     def _call_tool(self, name: str, args: Dict[str, Any]) -> Any:
         if name == "orchestra_doctor":
-            cli_probes = {h: probe_harness(h) for h in ("antigravity", "opencode", "hermes", "dsh", "codex")}
+            harnesses = ("antigravity", "opencode", "hermes", "dsh", "codex")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+                futures = {h: executor.submit(probe_harness, h) for h in harnesses}
+                cli_probes = {h: futures[h].result() for h in harnesses}
             manifest_path = REPO_ROOT / "config" / "browser_targets.example.json"
             webui_probe = probe_webui_targets(manifest_path, cdp_port=9222)
             return {
