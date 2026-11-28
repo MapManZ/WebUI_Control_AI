@@ -1,0 +1,56 @@
+"""Opt-in local configuration for the existing Orchestra ExternalMCPRegistry.
+
+Prints JSON for one trusted local actor; does not edit the registry or start a
+server. Use only in a trusted operator environment. OAuth callers must use the
+separate HTTP resource server, never this local identity mechanism.
+"""
+from __future__ import annotations
+import argparse
+import json
+from pathlib import Path
+import sys
+from task_store import _scope
+
+ROOT = Path(__file__).resolve().parent
+
+def make_config(actor: str, targets: list[str], *, db_path: Path | str | None = None,
+                python: Path | str | None = None, name: str = "cross_context") -> dict:
+    actor = _scope(actor)
+    allowed = sorted({_scope(target) for target in targets})
+    db = Path(db_path or ROOT / ".runtime" / "cross_context_tasks.sqlite3").resolve()
+    return {
+        "name": name,
+        "command": str(Path(python or sys.executable).resolve()),
+        "args": [str(ROOT / "cross_context_mcp.py")],
+        "env": {
+            "CROSS_CONTEXT_ACTOR_SCOPE": actor,
+            "CROSS_CONTEXT_LOCAL_TARGETS": json.dumps(allowed),
+            "CROSS_CONTEXT_DB_PATH": str(db),
+        },
+        "working_directory": str(ROOT),
+        "enabled": True,
+        "description": "Trusted local task exchange. No shell, browser or workspace write tools.",
+    }
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--actor", required=True)
+    parser.add_argument("--target", action="append", default=[])
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--name", default="cross_context")
+    parser.add_argument("--register", action="store_true",
+                        help="Explicitly add a NEW entry to the local Orchestra registry")
+    args = parser.parse_args()
+    cfg = make_config(args.actor, args.target, db_path=args.db, name=args.name)
+    if args.register:
+        repo = ROOT.parents[1]
+        sys.path.insert(0, str(repo))
+        from src.mcp.proxy_mcp import ExternalMCPRegistry
+        registry = ExternalMCPRegistry(workspace_root=repo)
+        if registry.get_server(cfg["name"]) is not None:
+            parser.error("Registry entry already exists; review or remove it explicitly first")
+        cfg = registry.register_server(cfg)
+    print(json.dumps(cfg, indent=2))
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,124 @@
+# Cross Context Gateway (optional extension)
+
+**Integration source:** Cross Context v0.4.0-local, original local commit e0efc4e.
+**Status:** Local integration pilot. No external account or consumer WebUI chat has been connected.
+
+This is an opt-in task/message exchange gateway for the existing WebUI Control AI
+Orchestra. The existing Supervisor, JobFSM, QA, dashboard and CLI workers remain
+the authority for **execution jobs**. The extension ledger stores only
+**conversation exchange tasks**, not a second copy of Supervisor job state.
+A completed exchange is not approval, QA acceptance, or a verified handoff.
+No result automatically runs a shell command or writes workspace files.
+
+## Architecture
+
+    Trusted local Orchestra MCP client
+       -> ExternalMCPProxy -> cross_context_mcp.py (stdio, on demand)
+                             -> shared SQLite exchange ledger
+                             <- cross_context_http.py (optional OAuth HTTP)
+       <- read_task                       <- authorized external WebUI
+
+The local operator binds an actor scope in process configuration. HTTP validates
+JWTs via configured JWKS and maps an OAuth client+subject to an allowed logical
+scope. Both transports use the same ledger path. No second Supervisor, browser
+service, worker loop, polling daemon, UI, Redis or WebSocket is introduced.
+
+## Install and verify
+
+From the **WebUI_Control_AI repository root**, with Python 3.14 for the core,
+Python 3.13 and uv available for the optional HTTP environment:
+
+    python extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child
+
+That command only prints a config; stdio uses the Python standard library.
+The optional HTTP SDK is installed in an isolated extension-local venv:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File extensions/cross_context/Setup-CrossContextMCP.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File extensions/cross_context/Verify-CrossContextMCP.ps1
+
+Tests include the actual Orchestra ExternalMCPRegistry and ExternalMCPProxy,
+real loopback MCP sockets, signed JWT verification, and a cross-transport exchange.
+The HTTP fixture uses fake test tokens on loopback; it is not a deployment.
+
+## Local registration (optional, explicitly performed by the operator)
+
+Stop the local dashboard before modifying the registry to avoid concurrent config
+writes. Check the generated config first. Register a **new** local trusted actor
+entry (does not replace existing entries):
+
+    python extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child --register
+
+Use the existing Orchestra External MCP Proxy with external tool discovery
+enabled (tools/list params: discover_external=true). The tool names are
+cross_context__submit_task, cross_context__list_pending, cross_context__claim_task,
+cross_context__publish_result, cross_context__read_task, cross_context__fail_task,
+and cross_context__cancel_task. The same registry is available via the dashboard.
+Restart the dashboard if needed. For a purely local two-client pilot, a second
+trusted client can launch cross_context_mcp.py directly with its own actor
+environment, the same database path and an explicit recipient allowlist.
+
+Only trusted operators should have access to this local proxy and its registry.
+Do not expose the generic proxy, registry management, or its process environment
+to remote or untrusted agents. Local identity is an operator-set capability,
+not OAuth or proof of the individual chat. A local client with filesystem/process
+access is outside the remote security boundary.
+
+## Optional HTTP connection to real WebUI
+
+The optional server binds to 127.0.0.1:9122 by default, refuses public binds and
+ports 8765, 9121 and 19322. Keep the existing dashboard, Serena and Moli untouched.
+Provide a separately approved HTTPS tunnel and a real OAuth/OIDC issuer with
+JWT access tokens, JWKS, PKCE and registration compatible with the target client.
+The gateway does not mint tokens, does not create a tunnel and cannot guarantee
+write-capable Custom MCP entitlement.
+
+In PowerShell set these **example values only** to real operator-approved values:
+
+    $env:CROSS_CONTEXT_OIDC_ISSUER = "https://identity.example.invalid"
+    $env:CROSS_CONTEXT_RESOURCE_URL = "https://mcp.example.invalid/mcp"
+    $env:CROSS_CONTEXT_JWKS_URI = "https://identity.example.invalid/jwks"
+    $env:CROSS_CONTEXT_BINDINGS = '{"client-A|subject-A":"chat.parent","client-B|subject-B":"chat.child"}'
+    $env:CROSS_CONTEXT_ALLOWED_TARGETS = '{"chat.parent":["chat.child"],"chat.child":["chat.parent"]}'
+    $env:CROSS_CONTEXT_HOST = "127.0.0.1"
+    $env:CROSS_CONTEXT_PORT = "9122"
+    powershell -NoProfile -ExecutionPolicy Bypass -File extensions/cross_context/Start-CrossContextMCP.ps1
+
+The default database is extensions/cross_context/.runtime/cross_context_tasks.sqlite3
+for both transports. If overriding it, use the same protected absolute path in
+the registry and HTTP environment. Do not publish the database or runtime files.
+Access tokens need exact issuer, audience, expiry, subject, client_id or azp,
+and cross_context.read / cross_context.write scopes. Route targets must be
+registered. Protect the DB with OS permissions; task text is plaintext.
+The public HTTPS endpoint must forward /mcp and the protected-resource metadata
+route /.well-known/oauth-protected-resource/mcp with authorization intact.
+
+Check metadata and unauthorized rejection before configuring a real connector:
+
+    Invoke-RestMethod http://127.0.0.1:9122/.well-known/oauth-protected-resource/mcp
+
+Register the dedicated public URL in each supported WebUI under its own account
+permissions. Never label writes as reads. OAuth identifies an account/client,
+not a particular conversation. Distinct logical scopes do not establish
+cryptographic chat identity by themselves.
+
+## Acceptance and stop rules
+
+1. Submit a non-sensitive task from local Orchestra or WebUI A.
+2. Manually trigger existing WebUI B to list and claim it. B should use a
+   harmless marker from its earlier conversation that was absent from the task.
+3. Publish result, then read it from A. Repeat after a restart.
+4. Review result as untrusted text. Use existing Supervisor/QA process for
+   any actual execution job; do not automatically convert replies to commands.
+5. Stop if connector permissions, JWT/route mapping or context reuse fail.
+
+The gateway cannot wake arbitrary idle consumer WebUI conversations.
+Actual ChatGPT/Claude/Gemini connector compatibility and original context reuse
+remain unverified until the above real-account test succeeds. Local loopback
+tests do not establish production readiness.
+
+## Rollback
+
+Stop only the optional HTTP foreground process with Ctrl+C, remove only the
+newly registered Cross Context entry in the existing registry, unregister only
+its remote connector/tunnel and retain the database per local retention policy.
+No change is needed to Supervisor or its SQLite schema. Never change port 9121.

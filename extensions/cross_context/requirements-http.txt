@@ -1,0 +1,4 @@
+# Pinned dependencies for authenticated Streamable HTTP MCP (Python 3.13).
+# Installed only in .runtime/mcp-venv; local stdio implementation remains stdlib-only.
+mcp==2.3.0
+PyJWT[crypto]==2.15.1

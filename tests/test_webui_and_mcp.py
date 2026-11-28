@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -358,7 +359,16 @@ class TestOrchestraMCPServer(unittest.TestCase):
         self.assertIn("packet_sha256", data)
 
     def test_mcp_tool_call_run_mock_job(self) -> None:
-        with tempfile.TemporaryDirectory() as sandbox:
+        # Use a real, isolated protected-root fixture. Never fingerprint unrelated
+        # active operator workspaces in a mock test; concurrent external edits
+        # can otherwise cause a genuine G2 rejection unrelated to this test.
+        with (tempfile.TemporaryDirectory() as sandbox,
+              tempfile.TemporaryDirectory() as protected,
+              patch("src.mcp.orchestra_mcp.get_protected_roots", return_value=[]) as mcp_roots,
+              patch("src.orchestra.supervisor.get_protected_roots", return_value=[]) as supervisor_roots):
+            mcp_roots.return_value = supervisor_roots.return_value = [protected]
+            sentinel = Path(protected) / "protected.txt"
+            sentinel.write_text("unchanged", encoding="utf-8")
             req = {
                 "jsonrpc": "2.0",
                 "id": 5,
@@ -379,6 +389,7 @@ class TestOrchestraMCPServer(unittest.TestCase):
             res_dict = json.loads(resp["result"]["content"][0]["text"])
             self.assertEqual(res_dict["status"], STATUS_COMPLETED)
             self.assertEqual(res_dict["exit_code"], 0)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "unchanged")
 
 
 if __name__ == "__main__":

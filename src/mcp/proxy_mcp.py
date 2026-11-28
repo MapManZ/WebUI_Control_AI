@@ -551,7 +551,9 @@ class ExternalMCPProxy:
         tools = list(BUILTIN_PROXY_TOOLS)
         if not discover_external:
             return tools
-        for srv in self.registry.list_servers():
+        # Discovery launches the configured process; use internal unredacted values.
+        # User-facing registry listings still redact environment values.
+        for srv in self.registry.list_servers(redact_secrets=False):
             if not srv.get("enabled", True):
                 continue
             probe = probe_external_mcp(srv, live_handshake=True, timeout=timeout, cwd=self.default_cwd)

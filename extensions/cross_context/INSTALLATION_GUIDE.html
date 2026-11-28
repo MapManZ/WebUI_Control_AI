@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cross Context Gateway — คู่มือติดตั้ง</title>
+<style>
+:root{color-scheme:light;--ink:#183046;--muted:#53677a;--line:#d7e2e9;--accent:#235d86}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f4f7fa;font:16px/1.75 "Segoe UI",Tahoma,sans-serif}
+main{max-width:900px;margin:auto;padding:28px 18px 60px}header,section{background:white;border:1px solid var(--line);border-radius:12px;padding:24px;margin:16px 0}
+h1{font-size:30px;line-height:1.35;margin:10px 0}h2{font-size:21px;margin:0 0 12px}p{margin:10px 0}a{color:var(--accent)}.small{font-size:13px;color:var(--muted)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#182b40;color:#e5eff8;padding:16px;border-radius:8px;font:13px/1.65 Consolas,monospace}
+button{font:inherit;font-size:13px;border:1px solid var(--line);background:#edf4fa;color:var(--accent);padding:5px 10px;border-radius:6px;cursor:pointer}
+.note{border-left:4px solid #b58a45;padding:10px 14px;background:#fff8e8}.check{display:block;margin-top:16px;color:var(--muted)}code{font-family:Consolas,monospace;font-size:.9em}
+@media print{body{background:white}main{max-width:none;padding:0}section{break-inside:avoid}button{display:none}pre{background:#eee;color:black}}
+</style>
+</head><body><main>
+<header><p class="small">WEBUI CONTROL AI / OPTIONAL EXTENSION</p><h1>คู่มือติดตั้ง Cross Context Gateway</h1><p>ใช้ระบบ Orchestra เดิมเป็นแกนหลัก เพิ่มช่องทางแลกเปลี่ยนงานผ่าน MCP โดยไม่เปิด Browser Worker ใหม่</p><div class="note">สถานะ: Local integration pilot — ต้องทดสอบ OAuth และบัญชี WebUI จริงแยกต่างหาก</div><p><a href="README.md">คู่มือ Configuration ฉบับเต็ม</a> · <a href="../../README.md">WebUI Control AI</a></p></header>
+<section><h2>01 — ตรวจสภาพระบบ</h2><p>เปิด PowerShell จากโฟลเดอร์หลักของ WebUI_Control_AI ตรวจ Python 3.14 ของระบบหลัก และ Python 3.13 / uv สำหรับ HTTP Gateway ที่เป็นทางเลือก</p><pre><code>python --version
+Get-Command uv
+uv python list --only-installed
+Test-Path extensions/cross_context/cross_context_mcp.py
+Get-NetTCPConnection -LocalPort 9122 -State Listen -ErrorAction SilentlyContinue</code></pre><p>ไฟล์ต้องมีอยู่จริง และ port 9122 ต้องว่างหากจะเปิด HTTP ห้ามเปลี่ยน port 8765, 9121 หรือ 19322</p><label class="check"><input type="checkbox"> ตรวจ Preflight แล้ว</label></section>
+<section><h2>02 — ทดลอง Local MCP โดยไม่เพิ่ม Dependency</h2><p>สร้าง Configuration สำหรับ Context ที่ได้รับอนุญาต คำสั่งนี้แสดง JSON เท่านั้น ยังไม่แก้ Registry</p><pre><code>python extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child</code></pre><p>เมื่อตรวจสอบแล้ว ให้หยุด Dashboard ชั่วคราวก่อนบันทึก Registry เพื่อเลี่ยงการแก้พร้อมกัน ใช้คำสั่งถัดไปเฉพาะเครื่องที่ผู้ดำเนินการเชื่อถือได้</p><pre><code>python extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child --register</code></pre><p>ใช้ External MCP Proxy เดิม โดยเปิด external tool discovery เครื่องมือจะมี prefix <code>cross_context__</code> ห้ามเปิด Generic Proxy หรือ Registry ให้ผู้ใช้ Remote ที่ไม่ไว้ใจ</p><label class="check"><input type="checkbox"> ตรวจ Config และสิทธิ์ Local Actor แล้ว</label></section>
+<section><h2>03 — ติดตั้งและทดสอบ HTTP (Optional)</h2><pre><code>powershell -NoProfile -ExecutionPolicy Bypass -File extensions/cross_context/Setup-CrossContextMCP.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File extensions/cross_context/Verify-CrossContextMCP.ps1</code></pre><p>ติดตั้ง SDK ใน Virtual Environment ของ Extension เท่านั้น ชุดทดสอบใช้ Loopback HTTP และ Token จำลอง ไม่ใช่การล็อกอินบัญชี AI</p><label class="check"><input type="checkbox"> ผลทดสอบไม่มี Failure/Error</label></section>
+<section><h2>04 — ตั้งค่า OAuth และ HTTPS Tunnel จริง</h2><p>ทำเฉพาะเมื่อต้องเชื่อม Cloud WebUI และได้รับสิทธิ์จากบัญชีแล้ว ต้องมี OAuth/OIDC Issuer ที่ออก JWT Access Token, JWKS, PKCE และรองรับการลงทะเบียน Client ของ WebUI</p><p>เตรียม HTTPS Endpoint แยกจาก Serena โดยส่งต่อ <code>/mcp</code> และ <code>/.well-known/oauth-protected-resource/mcp</code> ไปยัง <code>127.0.0.1:9122</code> พร้อม Authorization Header</p><p>ตั้งค่า Environment ตาม <a href="README.md">README ของ Extension</a> โดยแทนที่ค่าตัวอย่างด้วยค่าจริง ห้ามใช้ Fake Token จาก Fixture</p><pre><code>powershell -NoProfile -ExecutionPolicy Bypass -File extensions/cross_context/Start-CrossContextMCP.ps1</code></pre><label class="check"><input type="checkbox"> มี OAuth/Tunnel ที่ได้รับอนุญาตและกำหนด Scope จริงแล้ว</label></section>
+<section><h2>05 — ตรวจ Metadata และทดลอง Conversation เดิม</h2><pre><code>Invoke-RestMethod http://127.0.0.1:9122/.well-known/oauth-protected-resource/mcp</code></pre><p>ตรวจ Resource URL / Issuer และยืนยันคำขอที่ไม่มี Token ถูกปฏิเสธ จากนั้นเพิ่ม Custom MCP ที่ Public HTTPS URL ใน WebUI ที่ได้รับสิทธิ์ Read/Write</p><ol><li>ส่ง Task จาก Orchestra หรือ Chat A โดยไม่ใส่ Marker ของ Chat B ลงในข้อความ</li><li>พิมพ์สั่ง Chat B เดิมให้ list_pending และ claim_task</li><li>ให้ Chat B ใช้ Marker ที่อยู่ในประวัติเดิม แล้ว publish_result</li><li>อ่านผลจาก A และตรวจซ้ำหลัง Restart</li></ol><p class="note">OAuth ยืนยัน Account/Client ไม่ใช่ Chat Tab และ Gateway ไม่ปลุก Chat B อัตโนมัติ ข้อความผลลัพธ์เป็นข้อมูลที่ยังไม่เชื่อถือ ไม่ใช่คำสั่งให้ Supervisor หรือ Serena ทำงาน</p><label class="check"><input type="checkbox"> ทดสอบบัญชีจริงและ Context เดิมผ่าน</label></section>
+<section><h2>06 — หยุดและ Rollback</h2><p>กด Ctrl+C ในหน้าต่าง HTTP Gateway ลบเฉพาะ Cross Context Entry และ Connector/Tunnel ใหม่ สำรอง SQLite ตามนโยบายข้อมูล อย่าเปลี่ยน Dashboard, Serena หรือ Moli เดิม</p><p><a href="README.md">รายละเอียดและข้อจำกัดทั้งหมด</a></p></section>
+</main><script>
+document.querySelectorAll("pre").forEach(function(pre){var b=document.createElement("button");b.type="button";b.textContent="คัดลอกคำสั่ง";pre.before(b);b.onclick=function(){var text=pre.textContent;var t=document.createElement("textarea");t.value=text;document.body.appendChild(t);t.select();var ok=false;try{ok=document.execCommand("copy");}catch(e){}t.remove();b.textContent=ok?"คัดลอกแล้ว":"เลือกและคัดลอกข้อความเอง";};});
+</script></body></html>

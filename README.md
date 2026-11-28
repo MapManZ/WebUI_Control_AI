@@ -137,3 +137,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - [Thai User Manual (คู่มือการใช้งานฉบับสมบูรณ์ภาษาไทย)](docs/USER_MANUAL_TH.md)
 - [Architecture Decision Record (ADR-001)](docs/architecture/ADR-001-open-multi-orchestra.md)
 - [Discovery Tool Inventory](docs/architecture/DISCOVERY_INVENTORY_2026-11-13.json)
+
+## Optional Cross Context MCP Gateway
+
+For task exchange with existing WebUI conversations, the optional [Cross Context Gateway](extensions/cross_context/README.md) adds a scoped stdio MCP bridge and an OAuth-protected Streamable HTTP resource server. It uses the existing External MCP Proxy and does not replace the Supervisor, JobFSM, QA gate or dashboard. The core retains its zero-pip-dependency design; HTTP dependencies are isolated and opt-in. See the [Thai installation guide](extensions/cross_context/INSTALLATION_GUIDE.html). Real remote account and original-conversation reuse tests are still required.
