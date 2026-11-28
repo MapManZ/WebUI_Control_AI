@@ -42,6 +42,10 @@ class OrchestraProxyBridgeTests(unittest.IsolatedAsyncioTestCase):
         names = {item["name"] for item in tools}
         self.assertIn("cross_context__submit_task", names)
         self.assertIn("cross_context__read_task", names)
+        by_name = {item["name"]: item for item in tools}
+        self.assertFalse(by_name["cross_context__submit_task"].get("annotations", {}).get("readOnlyHint", True))
+        self.assertTrue(by_name["cross_context__read_task"].get("annotations", {}).get("readOnlyHint", False))
+        self.assertTrue(by_name["cross_context__cancel_task"].get("annotations", {}).get("destructiveHint", False))
 
         def invoke(name, args):
             return proxy.handle_message({

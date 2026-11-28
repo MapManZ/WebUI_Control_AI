@@ -44,7 +44,7 @@ def main():
     config = ServerConfig(
         issuer="https://issuer.fixture.invalid",
         audience=os.environ["CROSS_CONTEXT_TEST_AUDIENCE"],
-        jwks_uri="https://issuer.fixture.invalid/jwks",
+        jwks_uri=os.environ.get("CROSS_CONTEXT_TEST_JWKS_URI", "https://issuer.fixture.invalid/jwks"),
         bindings={
             "parent-client|alice": "chat.parent",
             "child-client|bob": "chat.child",
@@ -56,7 +56,9 @@ def main():
         db_path=Path(os.environ["CROSS_CONTEXT_TEST_DB"]),
         port=port,
     )
-    server = create_server(config, verifier=FixtureVerifier())
+    # Explicit fixture-only switch: use real JWT verification against a local JWKS.
+    verifier = None if os.environ.get("CROSS_CONTEXT_TEST_JWKS_URI") else FixtureVerifier()
+    server = create_server(config, verifier=verifier)
     server.run(
         transport="streamable-http",
         host="127.0.0.1",

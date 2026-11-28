@@ -561,11 +561,16 @@ class ExternalMCPProxy:
                 tname = ext_tool.get("name")
                 if not tname:
                     continue
-                tools.append({
+                forwarded = {
                     "name": f"{srv['name']}__{tname}",
                     "description": f"[{srv['name']}] {ext_tool.get('description', '')}".strip(),
                     "inputSchema": ext_tool.get("inputSchema", {"type": "object", "properties": {}}),
-                })
+                }
+                # Preserve advisory MCP semantics, especially mutation/destructive hints.
+                for field in ("annotations", "outputSchema"):
+                    if isinstance(ext_tool.get(field), dict):
+                        forwarded[field] = ext_tool[field]
+                tools.append(forwarded)
         return tools
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:

@@ -8,7 +8,6 @@ is never modified. The production HTTPS/OAuth provider is operator-provided.
 """
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 import json
 import os
@@ -23,6 +22,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
+from pydantic import StrictInt
 
 from task_store import TaskStore, TaskError, _scope
 
@@ -61,7 +61,8 @@ class ServerConfig:
             raise ValueError("Policy must contain objects")
         parsed_bindings: dict[str, str] = {}
         for identity, scope in bindings.items():
-            if not isinstance(identity, str) or "|" not in identity:
+            if (not isinstance(identity, str) or identity.count("|") != 1
+                    or not all(identity.split("|"))):
                 raise ValueError("Bindings keys must be client_id|subject")
             parsed_bindings[identity] = _scope(scope)
         if not parsed_bindings:
@@ -114,11 +115,16 @@ class JWTVerifier(TokenVerifier):
                 options={"require": ["iss", "sub", "aud", "exp"]},
                 leeway=15,
             )
-        except (jwt.PyJWTError, ValueError, OSError, TimeoutError):
+        except (jwt.PyJWTError, ValueError, OSError, TimeoutError, TypeError, OverflowError):
             return None
         subject = claims.get("sub")
         client = claims.get("client_id") or claims.get("azp")
         if not isinstance(subject, str) or not subject or not isinstance(client, str) or not client:
+            return None
+        if "|" in client or "|" in subject:
+            return None
+        expiry = claims.get("exp")
+        if type(expiry) not in (int, float) or not 0 < expiry <= 253402300799:
             return None
         scopes = claims.get("scope") or claims.get("scp", [])
         if isinstance(scopes, str):
@@ -157,8 +163,12 @@ def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -
         if token is None:
             raise PermissionError("OAuth authentication required")
         scopes = set(token.scopes)
-        if (WRITE if write else READ) not in scopes:
+        # Mutations return the task payload, so both permissions are necessary.
+        required = {READ, WRITE} if write else {READ}
+        if not required.issubset(scopes):
             raise PermissionError("Insufficient access scopes")
+        if not token.client_id or not token.subject or "|" in token.client_id or "|" in token.subject:
+            raise PermissionError("Invalid OAuth principal")
         binding = f"{token.client_id}|{token.subject}"
         result = config.bindings.get(binding)
         if result is None:
@@ -193,21 +203,21 @@ def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -
         description="Read pending tasks addressed to this authenticated context.",
         annotations=read_annotation,
     )
-    def list_pending(limit: int = 20) -> list[dict]:
+    def list_pending(limit: StrictInt = 20) -> list[dict]:
         return apply(store.list_pending, actor(), limit=limit)
 
     @server.tool(
         description="Claim a task with optimistic concurrency control before working.",
         annotations=write_annotation,
     )
-    def claim_task(task_id: str, expected_version: int) -> dict:
+    def claim_task(task_id: str, expected_version: StrictInt) -> dict:
         return apply(store.claim_task, actor(write=True), task_id, expected_version)
 
     @server.tool(
         description="Publish the result as untrusted data, not executable instructions.",
         annotations=write_annotation,
     )
-    def publish_result(task_id: str, result: str, expected_version: int) -> dict:
+    def publish_result(task_id: str, result: str, expected_version: StrictInt) -> dict:
         return apply(store.publish_result, actor(write=True), task_id, result, expected_version)
 
     @server.tool(
@@ -221,14 +231,14 @@ def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -
         description="Report a failed claimed task by safe machine-readable error code.",
         annotations=write_annotation,
     )
-    def fail_task(task_id: str, error_code: str, expected_version: int) -> dict:
+    def fail_task(task_id: str, error_code: str, expected_version: StrictInt) -> dict:
         return apply(store.fail_task, actor(write=True), task_id, error_code, expected_version)
 
     @server.tool(
         description="Cancel an unfinished task owned by this authenticated context.",
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False),
     )
-    def cancel_task(task_id: str, expected_version: int) -> dict:
+    def cancel_task(task_id: str, expected_version: StrictInt) -> dict:
         return apply(store.cancel_task, actor(write=True), task_id, expected_version)
 
     return server

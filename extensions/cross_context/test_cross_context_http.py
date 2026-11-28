@@ -144,6 +144,23 @@ class HTTPIntegrationTests(unittest.IsolatedAsyncioTestCase):
         failed = await self.call("test-writeonly", "list_pending", {})
         self.assertTrue(failed.is_error)
 
+    async def test_writeonly_token_cannot_retrieve_payload_via_mutation(self):
+        result = await self.call("test-parent", "submit_task", {
+            "target_scope": "chat.child", "message": "private",
+            "idempotency_key": "write-only-probe",
+        })
+        self.assertFalse(result.is_error)
+        task = payload(result)
+        result = await self.call("test-writeonly", "cancel_task", {
+            "task_id": task["task_id"], "expected_version": task["version"],
+        })
+        self.assertTrue(result.is_error)
+        state = await self.call("test-parent", "read_task", {"task_id": task["task_id"]})
+        self.assertEqual(payload(state)["status"], "queued")
+        await self.call("test-parent", "cancel_task", {
+            "task_id": task["task_id"], "expected_version": task["version"],
+        })
+
     async def test_non_allowlisted_destination(self):
         failed = await self.call("test-parent", "submit_task", {
             "target_scope": "chat.notallowed", "message": "disallowed",

@@ -38,7 +38,8 @@ The optional HTTP SDK is installed in an isolated extension-local venv:
 
 Tests include the actual Orchestra ExternalMCPRegistry and ExternalMCPProxy,
 real loopback MCP sockets, signed JWT verification, and a cross-transport exchange.
-The HTTP fixture uses fake test tokens on loopback; it is not a deployment.
+The HTTP tests include fake-token fixtures and a separate real RSA-signed JWT
+round trip with a loopback JWKS server. Neither is a real OAuth login or deployment.
 
 ## Local registration (optional, explicitly performed by the operator)
 
@@ -86,9 +87,11 @@ In PowerShell set these **example values only** to real operator-approved values
 The default database is extensions/cross_context/.runtime/cross_context_tasks.sqlite3
 for both transports. If overriding it, use the same protected absolute path in
 the registry and HTTP environment. Do not publish the database or runtime files.
-Access tokens need exact issuer, audience, expiry, subject, client_id or azp,
-and cross_context.read / cross_context.write scopes. Route targets must be
-registered. Protect the DB with OS permissions; task text is plaintext.
+Access tokens need exact issuer, audience, expiry, subject, client_id or azp.
+A read tool requires cross_context.read. Mutations require **both**
+cross_context.read and cross_context.write, because successful responses include
+the task payload. Binding keys contain exactly one separator (client_id|subject);
+identity components containing a pipe are rejected. Route targets must be registered. Protect the DB with OS permissions; task text is plaintext.
 The public HTTPS endpoint must forward /mcp and the protected-resource metadata
 route /.well-known/oauth-protected-resource/mcp with authorization intact.
 

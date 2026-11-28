@@ -18,6 +18,7 @@ TEST_MODULES = (
     "test_cross_context_http",
     "test_production_startup",
     "test_orchestra_proxy_bridge",
+    "test_signed_http",
 )
 
 SOURCE_FILES = (

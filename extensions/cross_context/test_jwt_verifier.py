@@ -89,6 +89,16 @@ class JWTVerifierTests(unittest.TestCase):
             self.token(exp=None)
         )))
 
+    def test_ambiguous_binding_components_rejected(self):
+        for overrides in ({"client_id": "a|b"}, {"sub": "a|b"}):
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(asyncio.run(self.verifier().verify_token(self.token(**overrides))))
+
+    def test_malformed_numeric_claims_fail_closed(self):
+        for expiry in (float("inf"), float("nan"), "not-a-number", True, 10**400):
+            with self.subTest(expiry=expiry):
+                self.assertIsNone(asyncio.run(self.verifier().verify_token(self.token(exp=expiry))))
+
     def test_malformed_token_rejected(self):
         self.assertIsNone(asyncio.run(self.verifier().verify_token("not.jwt")))
 
