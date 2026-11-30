@@ -90,3 +90,66 @@ its outcome is unconfirmed and excluded from these counts. The complete core sui
 and real external WebUI/OAuth authorization flow remain unverified.
 
 No production service, port mapping, protected-root guard, or main branch was changed.
+
+
+## Handoff continuation (2026-12-01)
+
+Starting integration HEAD: d4e07e4ed5942b145cfb9b620f94ad9092788a2c.
+
+Two defects reproduced before repair:
+
+- Terminal and expired task records were not included in admission limits.
+  Enforce a default 1,000 retained tasks per owner scope inside the write
+  transaction, in addition to the 200 pending-task limit. Idempotent retries
+  retain their existing behavior. Explicit operator pruning releases capacity.
+  This is an admission policy, not a physical SQLite/WAL size guarantee.
+- The HTTP MCP SDK accepted undeclared arguments silently. Share strict
+  argument validation with stdio before SDK coercion and advertise closed
+  argument schemas. Regression tests cover unknown arguments, rejected writes,
+  integer types, and concurrent quota admission.
+
+The shared core E2E fixture now uses an isolated protected directory and checks
+its sentinel; the production fingerprint and workspace guards are unchanged.
+
+Fresh bounded test runs (no historical test counts added):
+
+| Suite | Passed |
+|---|---:|
+| Extension TaskStore | 21/21 |
+| Extension HTTP MCP | 14/14 |
+| Extension stdio, JWT, startup | 19/19 |
+| Extension proxy and signed HTTP | 5/5 |
+| QA Runner, Role-D and Acceptance Gates | 33/33 |
+| Fault injection | 15/15 |
+| Worktree and JobObject | 13/13 |
+| State FSM and Supervisor handoff | 43/43 |
+| Contracts, PathGuard, Manifest and MockWorker | 36/36 |
+| Dashboard UX, brainstorming/continuation, SecurityWebUI | 29/29 |
+| Selected WebUI and MCP | 12/12 |
+| Model tier/Argon policy and dashboard model support | 7/7 |
+| Total | 247/247 |
+
+All listed batches completed with exit code zero. Core tests use Python 3.14;
+the extension uses its Python 3.13 venv. The existing QA command tests initially
+resolved bare python through the inherited PATH; later core batches explicitly
+prepend the Python 3.14 directory in the test process only.
+
+The fault-injection suite includes simulated worker failures. Separate JobObject
+tests exercise actual child processes. Explicit ADS path rejection is covered,
+but prevention of arbitrary native writes outside the guarded path interface
+is not established. The full core discovery suite, live CLI/installer
+environment tests and real protected-workspace pilot are not certified here.
+
+A new loopback HTTP benchmark completed 20/20 task round trips (four calls
+each): median 433.59 ms, p95 529.06 ms, maximum 877.64 ms. Summed server
+process-tree RSS was 86,208,512 bytes (~82.21 MiB); cumulative CPU time
+was 1.078 seconds. The sample differs from the earlier 50-round benchmark;
+no comparative performance claim is made. This uses a local test verifier,
+not real consumer-account OAuth or provider/model latency.
+
+Real WebUI acceptance remains blocked: the five required OAuth issuer,
+resource URL, JWKS, principal binding and allowed-target environment settings
+are absent in the inspected process. A separate approved HTTPS endpoint,
+account-specific connector write permissions and a real OAuth round trip
+must be established before the existing-conversation marker experiment.
+Never expose credentials or use fixture tokens on a public endpoint.

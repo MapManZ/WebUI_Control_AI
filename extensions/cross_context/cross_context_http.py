@@ -21,9 +21,10 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import StrictInt
 
+from cross_context_mcp import BY_NAME, _args
 from task_store import TaskStore, TaskError, _scope
 
 
@@ -141,12 +142,38 @@ class JWTVerifier(TokenVerifier):
         )
 
 
+async def strict_tool_arguments(ctx, call_next):
+    """Reject unexpected arguments before SDK coercion; share stdio validation."""
+    if ctx.method == "tools/call" and ctx.params is not None:
+        name = ctx.params.get("name")
+        if isinstance(name, str) and name in BY_NAME:
+            try:
+                _args(name, ctx.params.get("arguments", {}))
+            except TaskError as exc:
+                return CallToolResult(
+                    content=[TextContent(type="text", text=f"{exc.code}: {exc}")],
+                    is_error=True,
+                )
+    return await call_next(ctx)
+
+
+class StrictMCPServer(MCPServer):
+    async def list_tools(self):
+        tools = await super().list_tools()
+        # Advertise the same closed object contract enforced by middleware.
+        for tool in tools:
+            if tool.name in BY_NAME:
+                tool.input_schema = {**tool.input_schema, "additionalProperties": False}
+        return tools
+
+
 def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -> MCPServer:
     """Build OAuth-protected MCP tools; subject identity is not a model argument."""
     store = TaskStore(config.db_path)
-    server = MCPServer(
+    server = StrictMCPServer(
         "Cross Context Task Exchange",
         version="0.4.0",
+        middleware=[strict_tool_arguments],
         token_verifier=verifier or JWTVerifier(
             config.issuer, config.audience, config.jwks_uri
         ),

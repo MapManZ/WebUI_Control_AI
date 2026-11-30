@@ -19,6 +19,7 @@ ACTIVE = frozenset({"queued", "running"})
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
 MAX_MESSAGE_BYTES = 65536
 MAX_RESULT_BYTES = 65536
+DEFAULT_MAX_RETAINED_PER_OWNER = 1000
 
 
 class TaskError(ValueError):
@@ -59,14 +60,17 @@ class TaskStore:
         task_ttl_seconds: int = 7 * 24 * 3600,
         lease_seconds: int = 3600,
         max_pending_per_owner: int = 200,
+        max_retained_per_owner: int = DEFAULT_MAX_RETAINED_PER_OWNER,
         clock=None,
     ):
-        if task_ttl_seconds <= 0 or lease_seconds <= 0 or max_pending_per_owner < 1:
+        if (task_ttl_seconds <= 0 or lease_seconds <= 0 or max_pending_per_owner < 1
+                or type(max_retained_per_owner) is not int or max_retained_per_owner < 1):
             raise ValueError("Invalid task store limits")
         self.db_path = str(db_path)
         self.task_ttl_seconds = task_ttl_seconds
         self.lease_seconds = lease_seconds
         self.max_pending_per_owner = max_pending_per_owner
+        self.max_retained_per_owner = max_retained_per_owner
         self.clock = clock or time.time
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._read() as db:
@@ -188,6 +192,11 @@ class TaskStore:
             ).fetchone()[0]
             if active >= self.max_pending_per_owner:
                 raise TaskError("quota_exceeded", "Too many unfinished tasks")
+            retained = db.execute(
+                "SELECT COUNT(*) FROM tasks WHERE owner_scope=?", (actor,),
+            ).fetchone()[0]
+            if retained >= self.max_retained_per_owner:
+                raise TaskError("retention_quota_exceeded", "Retained task quota reached; operator pruning required")
             task_id = str(uuid.uuid4())
             db.execute(
                 "INSERT INTO tasks(task_id,owner_scope,target_scope,message,"

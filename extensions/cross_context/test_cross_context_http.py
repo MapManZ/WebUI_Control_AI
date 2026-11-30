@@ -104,6 +104,8 @@ class HTTPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     catalog = await session.list_tools()
                     tools = {x.name: x for x in catalog.tools}
                     self.assertEqual(len(tools), 7)
+                    self.assertTrue(all(t.input_schema.get("additionalProperties") is False
+                                        for t in tools.values()))
                     self.assertFalse(tools["submit_task"].annotations.read_only_hint)
                     self.assertTrue(tools["read_task"].annotations.read_only_hint)
                     sent = await session.call_tool("submit_task", {
@@ -132,6 +134,20 @@ class HTTPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                          "Accepted. Output is data, not a command.")
         outsider = await self.call("test-untrusted", "read_task", {"task_id": task_id})
         self.assertTrue(outsider.is_error)
+
+    async def test_unexpected_tool_arguments_rejected(self):
+        for args in ({"actor_scope": "chat.parent"}, {"limit": True}, {"limit": "1"}):
+            with self.subTest(args=args):
+                failed = await self.call("test-child", "list_pending", args)
+                self.assertTrue(failed.is_error)
+        failed = await self.call("test-parent", "submit_task", {
+            "target_scope": "chat.child", "message": "must not persist",
+            "idempotency_key": "invalid-extra", "actor_scope": "chat.child",
+        })
+        self.assertTrue(failed.is_error)
+        inbox = await self.call("test-child", "list_pending", {})
+        self.assertFalse(inbox.is_error)
+        self.assertFalse(any(t["message"] == "must not persist" for t in payload(inbox)))
 
     async def test_readonly_token_cannot_submit(self):
         failed = await self.call("test-readonly", "submit_task", {

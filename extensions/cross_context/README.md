@@ -38,6 +38,7 @@ The optional HTTP SDK is installed in an isolated extension-local venv:
 
 Tests include the actual Orchestra ExternalMCPRegistry and ExternalMCPProxy,
 real loopback MCP sockets, signed JWT verification, and a cross-transport exchange.
+Both transports reject unknown argument fields and non-integer JSON versions or limits.
 The HTTP tests include fake-token fixtures and a separate real RSA-signed JWT
 round trip with a loopback JWKS server. Neither is a real OAuth login or deployment.
 
@@ -100,9 +101,44 @@ Check metadata and unauthorized rejection before configuring a real connector:
     Invoke-RestMethod http://127.0.0.1:9122/.well-known/oauth-protected-resource/mcp
 
 Register the dedicated public URL in each supported WebUI under its own account
-permissions. Never label writes as reads. OAuth identifies an account/client,
+permissions. The provider must grant the required read/write scopes; configure
+those scopes for the registered client explicitly. The SDK transport metadata
+alone does not advertise both tool-level scopes. For refresh-token renewal,
+check the issuer's advertised offline_access (or equivalent) and token policy.
+As of 2026-12-01, OpenAI documents full read/write custom MCP access for
+Business and Enterprise/Edu web workspaces, subject to role and app permissions;
+Pro custom MCP connections are read/fetch only. Claude documents remote MCP
+custom connectors, subject to account and organization policy. See the
+[OpenAI connection guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+and [Claude connection guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp).
+
+Never label writes as reads. OAuth identifies an account/client,
 not a particular conversation. Distinct logical scopes do not establish
 cryptographic chat identity by themselves.
+
+## Storage limits and maintenance
+
+Each request and result is limited to 64 KiB of UTF-8 text. Each owner scope
+may have up to 200 unfinished tasks and 1,000 retained tasks in total, including
+terminal and expired records. Both transports use the same default limits.
+A repeated identical idempotency key still returns the existing task at the
+quota; a new submission fails with `retention_quota_exceeded` until records
+are pruned. These are logical row/payload limits, not a hard SQLite or WAL
+file-size cap. No automatic deletion or background maintenance is performed.
+
+An operator can explicitly prune expired records after backup and retention
+review. Stop the optional gateway and any local clients using this ledger
+first. From the repository root, use the actual shared database path (default
+shown below). The default extra retention period is seven days after task
+expiry; the call removes at most 100 records per execution.
+
+    $db = "extensions/cross_context/.runtime/cross_context_tasks.sqlite3"
+    if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { throw "Ledger not found" }
+    python -c "import sys; sys.path.insert(0, 'extensions/cross_context'); from task_store import TaskStore; print(TaskStore(sys.argv[1]).prune())" $db
+
+Repeat only as required. Pruning deletes the task, its idempotency record and
+audit events. Do not prune to evade audit retention policy. SQLite can reuse
+freed pages but does not necessarily shrink its physical file.
 
 ## Acceptance and stop rules
 

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -72,7 +73,22 @@ class Env:
         kw = dict(sup_kw)
         if now_fn is not None:
             kw["now_fn"] = now_fn
-        self.sup = Supervisor(self.tmp, **kw)
+        # Use a real protected fixture rather than scanning an unrelated live workspace.
+        # Only the root provider in this test process is substituted; QA fingerprints,
+        # explicit protected paths, and production guards remain active.
+        self.protected = Path(self.tmp, "protected")
+        self.protected.mkdir()
+        self.protected_sentinel = self.protected / "sentinel.txt"
+        self.protected_sentinel.write_text("protected fixture\n", encoding="utf-8")
+        self._root_patch = patch("src.orchestra.supervisor.get_protected_roots",
+                                 return_value=[str(self.protected)])
+        self._root_patch.start()
+        try:
+            self.sup = Supervisor(self.tmp, **kw)
+        except BaseException:
+            self._root_patch.stop()
+            rmtree_retry(self.tmp)
+            raise
 
     @property
     def db(self):
@@ -92,7 +108,10 @@ class Env:
     def cleanup(self) -> None:
         try:
             self.sup.close()
+            if self.protected_sentinel.read_text(encoding="utf-8") != "protected fixture\n":
+                raise AssertionError("Protected fixture changed during test")
         finally:
+            self._root_patch.stop()
             rmtree_retry(self.tmp)
 
 
