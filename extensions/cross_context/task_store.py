@@ -243,7 +243,7 @@ class TaskStore:
             if row["version"] != expected_version:
                 raise TaskError("stale_version", "Task was updated by another caller")
             if row["status"] != "queued" and not (
-                row["status"] == "running" and row["lease_until"] <= now
+                row["status"] == "running" and row["lease_until"] is not None and row["lease_until"] <= now
             ):
                 raise TaskError("not_claimable", "Task cannot be claimed")
             db.execute(

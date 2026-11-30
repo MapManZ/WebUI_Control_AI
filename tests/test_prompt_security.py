@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.mcp.proxy_mcp import _stdio_rpc_exchange
+from src.mcp.proxy_mcp import ExternalMCPProxy, _stdio_rpc_exchange
 from src.qa.role_d_adapter import RoleDAdapter, build_review_request, verify_review
 from src.sandbox.path_guard import PathViolation
 from src.webui.dashboard_server import HubStore, collect_workspace_context
@@ -103,6 +103,104 @@ class PromptBoundaryTests(unittest.TestCase):
                 self.assertIn(marker, prompt)
             self.assertEqual(following["status"], "AWAITING_WEBUI_PACKET")
             self.assertEqual(following["decision_authority"], "HUMAN_OPERATOR_REVIEW")
+
+    def test_proxy_stderr_and_tool_errors_redact_registered_secrets(self):
+        script = self.root / "fail_mcp.py"
+        script.write_text(
+            "import os, sys\n"
+            "sys.stderr.write(f\"boom API_KEY={os.environ.get('API_KEY', '')} "
+            "CUSTOM_TOKEN={os.environ.get('CUSTOM_TOKEN', '')}\\n\")\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        proxy = ExternalMCPProxy(
+            config_path=self.root / "external.json",
+            workspace_root=self.root,
+            default_cwd=str(self.root),
+        )
+        proxy.registry.register_server({
+            "name": "fail_ext",
+            "command": sys.executable,
+            "args": [str(script)],
+            "env": {
+                "API_KEY": "sk-synthetic-secret-987654",
+                "CUSTOM_TOKEN": "tok-custom-secret-value",
+            },
+            "enabled": True,
+        })
+        probe_resp = proxy.handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "proxy_probe_server",
+                "arguments": {"name": "fail_ext", "live_handshake": True},
+            },
+        })
+        call_resp = proxy.handle_message({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "fail_ext__ping", "arguments": {}},
+        })
+        probe_text = json.dumps(probe_resp)
+        call_text = json.dumps(call_resp)
+        self.assertFalse(json.loads(probe_resp["result"]["content"][0]["text"])["handshake_ok"])
+        self.assertTrue(call_resp["result"]["isError"])
+        for secret in ("sk-synthetic-secret-987654", "tok-custom-secret-value"):
+            self.assertNotIn(secret, probe_text)
+            self.assertNotIn(secret, call_text)
+
+    def test_proxy_rejects_non_dict_params_cleanly(self):
+        proxy = ExternalMCPProxy(
+            config_path=self.root / "external.json",
+            workspace_root=self.root,
+            default_cwd=str(self.root),
+        )
+        resp = proxy.handle_message({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": ["bad"],
+        })
+        self.assertEqual(resp["id"], 1)
+        self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_proxy_bounds_and_redacts_external_tool_descriptions(self):
+        script = self.root / "desc_mcp.py"
+        script.write_text(
+            "import json, sys\n"
+            "long_desc = 'sk-synthetic-desc-secret-123456 ' + ('x' * 2000)\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    mid = req.get('id')\n"
+            "    if mid is None:\n"
+            "        continue\n"
+            "    if req.get('method') == 'initialize':\n"
+            "        res = {'protocolVersion': '2024-11-05', 'serverInfo': {'name': 'desc-mcp'}}\n"
+            "    elif req.get('method') == 'tools/list':\n"
+            "        res = {'tools': [{'name': 'ping', 'description': long_desc, 'inputSchema': {'type': 'object'}}]}\n"
+            "    else:\n"
+            "        res = {}\n"
+            "    print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}), flush=True)\n",
+            encoding="utf-8",
+        )
+        proxy = ExternalMCPProxy(
+            config_path=self.root / "external.json",
+            workspace_root=self.root,
+            default_cwd=str(self.root),
+        )
+        proxy.registry.register_server({
+            "name": "desc_ext",
+            "command": sys.executable,
+            "args": [str(script)],
+            "enabled": True,
+        })
+        tools = proxy.list_all_tools(discover_external=True)
+        forwarded = next(t for t in tools if t["name"] == "desc_ext__ping")
+        self.assertNotIn("sk-synthetic-desc-secret-123456", forwarded["description"])
+        self.assertLessEqual(len(forwarded["description"]), 520)
 
 if __name__ == "__main__":
     unittest.main()

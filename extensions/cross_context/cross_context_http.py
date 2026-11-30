@@ -137,7 +137,7 @@ class JWTVerifier(TokenVerifier):
             client_id=client,
             subject=subject,
             scopes=scopes,
-            expires_at=claims["exp"],
+            expires_at=int(expiry),
             resource=self.audience,
         )
 

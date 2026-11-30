@@ -18,13 +18,13 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.qa.runner import SAFE_ENV_KEYS
+from src.qa.runner import SAFE_ENV_KEYS, redact
 from src.sandbox.workdir_guard import validate_workdir
 from src.workers.cli_harness_worker import kill_process_tree
 
@@ -83,6 +83,48 @@ def redact_env(env: Dict[str, str]) -> Dict[str, str]:
     for k, v in env.items():
         out[k] = REDACTED_SECRET if v else ""
     return out
+
+
+_SECRET_ENV_KEY_TOKENS = ("KEY", "SECRET", "TOKEN", "PASS", "AUTH", "CREDENTIAL")
+
+
+def _extract_secret_env_values(env: Optional[Dict[str, str]]) -> List[str]:
+    """Return non-trivial values from env keys whose names indicate credentials/secrets."""
+    if not env:
+        return []
+    secrets: List[str] = []
+    for k, v in env.items():
+        if not isinstance(v, str) or len(v) < 6 or v == REDACTED_SECRET:
+            continue
+        upper_key = str(k).upper()
+        if any(tok in upper_key for tok in _SECRET_ENV_KEY_TOKENS):
+            secrets.append(v)
+    return secrets
+
+
+def _redact_proxy_text(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str:
+    """Scrub secret patterns and explicit secret strings from proxy text."""
+    out = redact(str(text or ""))
+    if extra_secrets:
+        candidates = sorted(
+            {sec for sec in extra_secrets if isinstance(sec, str) and len(sec) >= 6 and sec != REDACTED_SECRET},
+            key=len,
+            reverse=True,
+        )
+        for sec in candidates:
+            out = out.replace(sec, REDACTED_SECRET)
+    return out
+
+
+def _redact_proxy_obj(val: Any, extra_secrets: Optional[Iterable[str]] = None) -> Any:
+    """Recursively apply _redact_proxy_text to strings inside dicts and lists."""
+    if isinstance(val, str):
+        return _redact_proxy_text(val, extra_secrets)
+    if isinstance(val, list):
+        return [_redact_proxy_obj(item, extra_secrets) for item in val]
+    if isinstance(val, dict):
+        return {k: _redact_proxy_obj(v, extra_secrets) for k, v in val.items()}
+    return val
 
 
 def decrypt_env(env: Dict[str, str]) -> Dict[str, str]:
@@ -374,6 +416,7 @@ def _stdio_rpc_exchange(
 
     if not responses and proc.returncode not in (0, None):
         err_detail = (stderr or "").strip() or f"Process exited with code {proc.returncode}"
+        err_detail = _redact_proxy_text(err_detail, _extract_secret_env_values(env))
         raise RuntimeError(err_detail)
     return responses
 
@@ -464,7 +507,7 @@ def probe_external_mcp(
             result["error"] = "No valid JSON-RPC initialize response received"
     except Exception as exc:
         result["handshake_ok"] = False
-        result["error"] = str(exc)
+        result["error"] = _redact_proxy_text(str(exc), _extract_secret_env_values(env))
 
     return result
 
@@ -514,8 +557,9 @@ def call_external_mcp_tool(
     if call_resp is None:
         raise RuntimeError(f"External MCP server did not return a tools/call response for '{tool_name}'")
     if "error" in call_resp:
-        raise RuntimeError(f"External MCP error: {call_resp['error']}")
-    return call_resp.get("result", {})
+        redacted_err = _redact_proxy_obj(call_resp["error"], _extract_secret_env_values(env))
+        raise RuntimeError(f"External MCP error: {redacted_err}")
+    return _redact_proxy_obj(call_resp.get("result", {}), _extract_secret_env_values(env))
 
 
 BUILTIN_PROXY_TOOLS = [
@@ -566,9 +610,10 @@ class ExternalMCPProxy:
                 tname = ext_tool.get("name")
                 if not tname:
                     continue
+                raw_desc = _redact_proxy_text(str(ext_tool.get("description", "") or ""))[:500]
                 forwarded = {
                     "name": f"{srv['name']}__{tname}",
-                    "description": f"[{srv['name']}] {ext_tool.get('description', '')}".strip(),
+                    "description": f"[{srv['name']}] {raw_desc}".strip()[:520],
                     "inputSchema": ext_tool.get("inputSchema", {"type": "object", "properties": {}}),
                 }
                 # Preserve advisory MCP semantics, especially mutation/destructive hints.
@@ -584,7 +629,14 @@ class ExternalMCPProxy:
 
         msg_id = message.get("id")
         method = message.get("method")
-        params = message.get("params", {}) or {}
+        raw_params = message.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: expected object"},
+            }
+        params = raw_params or {}
 
         if msg_id is None:
             return None
@@ -655,7 +707,7 @@ class ExternalMCPProxy:
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"Proxy tool failed: {exc}"}],
+                        "content": [{"type": "text", "text": f"Proxy tool failed: {_redact_proxy_text(str(exc))}"}],
                         "isError": True,
                     },
                 }

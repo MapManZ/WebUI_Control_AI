@@ -256,6 +256,16 @@ class TaskStoreTests(unittest.TestCase):
         self.assert_error("invalid_input", self.store.claim_task,
                           "claude.chat.1", task["task_id"], False)
 
+    def test_claim_running_task_with_null_lease_raises_not_claimable(self):
+        task = self.submit()
+        with self.store._write() as db:
+            db.execute(
+                "UPDATE tasks SET status='running', lease_until=NULL WHERE task_id=?",
+                (task["task_id"],),
+            )
+        self.assert_error("not_claimable", self.store.claim_task,
+                          "claude.chat.1", task["task_id"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

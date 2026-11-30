@@ -144,6 +144,50 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(json.loads(p.stdout)["error"]["code"], -32700)
 
+    def test_invalid_request_id_types_rejected(self):
+        p, results = self.transport(
+            "chat.a",
+            [
+                {"jsonrpc": "2.0", "id": True, "method": "ping"},
+                {"jsonrpc": "2.0", "id": [1], "method": "ping"},
+                {"jsonrpc": "2.0", "id": "", "method": "ping"},
+            ],
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(results), 3)
+        for reply in results:
+            self.assertIsNone(reply["id"])
+            self.assertEqual(reply["error"]["code"], -32600)
+
+    def test_oversized_stdin_line_rejected_cleanly(self):
+        from cross_context_mcp import MAX_RPC_LINE_BYTES
+
+        env = os.environ.copy()
+        env.update(CROSS_CONTEXT_DB_PATH=self.db, CROSS_CONTEXT_ACTOR_SCOPE="chat.a")
+        oversized = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping",
+            "pad": "x" * (MAX_RPC_LINE_BYTES + 128),
+        })
+        follow_up = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        p = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            input=oversized + "\n" + follow_up + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        replies = [json.loads(line) for line in p.stdout.splitlines() if line]
+        self.assertEqual(len(replies), 2)
+        self.assertIsNone(replies[0]["id"])
+        self.assertEqual(replies[0]["error"]["code"], -32600)
+        self.assertEqual(replies[0]["error"]["message"], "Request line too large")
+        self.assertEqual(replies[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
+
     def test_replay_submission_is_idempotent_across_processes(self):
         args = {"target_scope": "chat.b", "message": "hi", "idempotency_key": "same"}
         one = self.invoke("chat.a", "submit_task", args)

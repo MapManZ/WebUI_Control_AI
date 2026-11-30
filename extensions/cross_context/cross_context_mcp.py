@@ -18,6 +18,7 @@ from task_store import TaskError, TaskStore, _scope
 ROOT = Path(__file__).resolve().parent
 VERSION = "0.3.0"
 PROTOCOL_VERSION = "2025-03-26"
+MAX_RPC_LINE_BYTES = 262144
 
 
 def _schema(properties, required):
@@ -143,6 +144,10 @@ class MCPBridge:
             return {"jsonrpc": "2.0", "id": None,
                     "error": {"code": -32600, "message": "Invalid request"}}
         method, mid = message.get("method"), message.get("id")
+        if "id" in message and mid is not None:
+            if type(mid) not in (int, str) or (isinstance(mid, str) and not mid):
+                return {"jsonrpc": "2.0", "id": None,
+                        "error": {"code": -32600, "message": "Invalid request"}}
         if mid is None:
             return None  # MCP notification (no response).
         if method == "initialize":
@@ -207,14 +212,25 @@ def main() -> int:
         return 2
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
-    for line in sys.stdin:
-        try:
-            message = json.loads(line)
-        except (json.JSONDecodeError, UnicodeError):
+    while True:
+        line = sys.stdin.readline(MAX_RPC_LINE_BYTES + 1)
+        if not line:
+            break
+        if len(line) > MAX_RPC_LINE_BYTES and not line.endswith("\n"):
+            while True:
+                chunk = sys.stdin.readline(MAX_RPC_LINE_BYTES + 1)
+                if not chunk or chunk.endswith("\n"):
+                    break
             reply = {"jsonrpc": "2.0", "id": None,
-                     "error": {"code": -32700, "message": "Parse error"}}
+                     "error": {"code": -32600, "message": "Request line too large"}}
         else:
-            reply = app.handle(message)
+            try:
+                message = json.loads(line)
+            except (json.JSONDecodeError, UnicodeError):
+                reply = {"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32700, "message": "Parse error"}}
+            else:
+                reply = app.handle(message)
         if reply is not None:
             sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
             sys.stdout.flush()

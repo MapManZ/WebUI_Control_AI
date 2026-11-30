@@ -28,7 +28,7 @@ service, worker loop, polling daemon, UI, Redis or WebSocket is introduced.
 From the **WebUI_Control_AI repository root**, with Python 3.14 for the core,
 Python 3.13 and uv available for the optional HTTP environment:
 
-    python extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child
+    py -3.14 extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child
 
 That command only prints a config; stdio uses the Python standard library.
 The optional HTTP SDK is installed in an isolated extension-local venv:
@@ -48,7 +48,7 @@ Stop the local dashboard before modifying the registry to avoid concurrent confi
 writes. Check the generated config first. Register a **new** local trusted actor
 entry (does not replace existing entries):
 
-    python extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child --register
+    py -3.14 extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child --register
 
 Use the existing Orchestra External MCP Proxy with external tool discovery
 enabled (tools/list params: discover_external=true). The tool names are
@@ -145,7 +145,7 @@ expiry; the call removes at most 100 records per execution.
 
     $db = "extensions/cross_context/.runtime/cross_context_tasks.sqlite3"
     if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { throw "Ledger not found" }
-    python -c "import sys; sys.path.insert(0, 'extensions/cross_context'); from task_store import TaskStore; print(TaskStore(sys.argv[1]).prune())" $db
+    py -3.14 -c "import sys; sys.path.insert(0, 'extensions/cross_context'); from task_store import TaskStore; print(TaskStore(sys.argv[1]).prune())" $db
 
 Repeat only as required. Pruning deletes the task, its idempotency record and
 audit events. Do not prune to evade audit retention policy. SQLite can reuse

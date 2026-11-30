@@ -7,17 +7,39 @@ separate HTTP resource server, never this local identity mechanism.
 from __future__ import annotations
 import argparse
 import json
+import os
 from pathlib import Path
+import re
 import sys
 from task_store import _scope
 
 ROOT = Path(__file__).resolve().parent
+_NAME_RE = re.compile(r"^[0-9a-zA-Z_-]{2,64}$")
+_PROTECTED_DB_MARKERS = ("9121", "rea project", "summoningremake", ".git", ".runtime/keys")
+
+
+def _validated_db_path(db_path: Path | str | None) -> Path:
+    raw_db = db_path or (ROOT / ".runtime" / "cross_context_tasks.sqlite3")
+    raw_text = os.fspath(raw_db)
+    if "\x00" in raw_text:
+        raise ValueError("Invalid db_path")
+    raw_path = Path(raw_text)
+    if raw_path.is_symlink() or os.path.isjunction(raw_path):
+        raise ValueError("db_path cannot be a symlink or junction")
+    resolved = raw_path.resolve()
+    normalized = str(resolved).replace("\\", "/").lower()
+    if any(marker in normalized for marker in _PROTECTED_DB_MARKERS):
+        raise ValueError("db_path targets a protected path")
+    return resolved
+
 
 def make_config(actor: str, targets: list[str], *, db_path: Path | str | None = None,
                 python: Path | str | None = None, name: str = "cross_context") -> dict:
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+        raise ValueError("Invalid server name")
     actor = _scope(actor)
     allowed = sorted({_scope(target) for target in targets})
-    db = Path(db_path or ROOT / ".runtime" / "cross_context_tasks.sqlite3").resolve()
+    db = _validated_db_path(db_path)
     return {
         "name": name,
         "command": str(Path(python or sys.executable).resolve()),
