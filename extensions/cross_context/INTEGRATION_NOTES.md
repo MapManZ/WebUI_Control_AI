@@ -153,3 +153,49 @@ are absent in the inspected process. A separate approved HTTPS endpoint,
 account-specific connector write permissions and a real OAuth round trip
 must be established before the existing-conversation marker experiment.
 Never expose credentials or use fixture tokens on a public endpoint.
+
+
+## Defensive prompt and compromise simulation (2026-12-01)
+
+Baseline: d4bfa9da47a12f34ff07aae4bd913cadd3af3bbd.
+Isolated synthetic fixtures only; no live credentials, external model or protected
+workspace was used as an attack target.
+
+The initial five-scenario local probe returned four failures and one pass:
+sensitive attachment rejection, nested protected directory rejection, ambient
+subprocess environment isolation and reviewer identity binding failed;
+inert gateway results passed. After the fixes the same five scenarios passed.
+The retained regression suite adds six tests covering context filtering, dynamic
+protected roots, a real subprocess, reviewer provenance and continuation.
+
+Changes:
+- Apply one context attachment and listing policy across nested directories,
+  hidden paths, known sensitive key-file suffixes and configured protected roots.
+  Read only the bounded prefix of an allowed text file.
+- External MCP subprocesses inherit only base runtime environment variables
+  and explicitly registered environment values, not arbitrary ambient variables.
+- Bind reviewer identity to the trusted adapter configuration; missing identity
+  fails verification. A name binding is not cryptographic proof of independence.
+- Format prior outputs and synthesis contributions as untrusted JSON reference
+  data, with human-review-only guidance. Packet integrity and correlation do not
+  authenticate the truth or origin of a response.
+
+Fresh, non-overlapping regression batches: 101/101 (six new prompt-boundary
+tests, two Role-D tests, four continuation tests, 19 acceptance gate tests,
+four packet tests, seven dashboard UX tests, and 59 extension tests). All exit
+zero. The initial five-scenario probe overlaps this coverage and is not added
+to the total. HTTP and stdio integration include local signed JWT/JWKS fixtures,
+not live account authentication or LLM-level attack-resistance measurements.
+
+Compatibility: context attachments now exclude all dot-prefixed components and
+common private-key file suffixes. External MCPs that relied on ambient variables
+must explicitly register the necessary environment; live third-party CLI
+compatibility has not been certified.
+
+Residual risk: prompts, MCP descriptions and tool results remain untrusted.
+An LLM may still follow malicious data; labeling/JSON are defense in depth, not
+a permission boundary. Generic proxy subprocesses retain the operator OS
+identity and filesystem/network permissions; do not run untrusted registered
+executables. No OS-level isolation, complete secret/DLP scanner, browser exploit
+test, dependency CVE audit, or live model injection resistance is certified.
+The existing real WebUI OAuth and full core regression gates remain open.

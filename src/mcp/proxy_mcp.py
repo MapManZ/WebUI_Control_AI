@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.qa.runner import SAFE_ENV_KEYS
 from src.sandbox.workdir_guard import validate_workdir
 from src.workers.cli_harness_worker import kill_process_tree
 
@@ -325,7 +326,11 @@ def _stdio_rpc_exchange(
 ) -> List[Dict[str, Any]]:
     """Send JSON-RPC 2.0 requests line-by-line to a stdio MCP server and collect responses."""
     resolved_cmd = _resolve_command(command) or command
-    proc_env = os.environ.copy()
+    # A registered subprocess gets only base runtime variables and its explicit env.
+    # This is credential minimization, not OS-level sandboxing.
+    allowed = {key.casefold() for key in SAFE_ENV_KEYS}
+    proc_env = {key: value for key, value in os.environ.items()
+                if key.casefold() in allowed}
     if env:
         proc_env.update({str(k): str(v) for k, v in env.items()})
     proc_env.setdefault("PYTHONUTF8", "1")

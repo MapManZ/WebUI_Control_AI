@@ -53,7 +53,10 @@ def verify_review(review: dict | None, *, job_id: str, attempt_id: str, evidence
         reasons.append("review verdict malformed")
     elif review["verdict"] != "APPROVE":
         reasons.append("Role-D verdict is REJECT")
-    if worker_type and str(review.get("reviewer", "")).lower() == worker_type.lower():
+    reviewer = review.get("reviewer")
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        reasons.append("reviewer identity missing")
+    elif worker_type and reviewer.strip().casefold() == worker_type.strip().casefold():
         reasons.append("reviewer is the same agent as the worker (not independent)")
     return (not reasons), reasons
 
@@ -74,7 +77,8 @@ class RoleDAdapter:
             return None
         out = dict(self.reviewer_fn(request))
         out.setdefault("role", "D")
-        out.setdefault("reviewer", self.reviewer_name)
+        # Reviewer identity is operator-configured provenance, never a reply field.
+        out["reviewer"] = self.reviewer_name
         out.setdefault("job_id", request["job_id"])
         out.setdefault("attempt_id", request["attempt_id"])
         out.setdefault("evidence_sha256", request["evidence_sha256"])

@@ -59,6 +59,17 @@ Restart the dashboard if needed. For a purely local two-client pilot, a second
 trusted client can launch cross_context_mcp.py directly with its own actor
 environment, the same database path and an explicit recipient allowlist.
 
+External MCP processes receive only base runtime environment variables and
+explicitly registered environment values. If a trusted connector previously
+relied on ambient variables, register only the necessary values explicitly.
+This does not sandbox a registered executable's filesystem or network access.
+
+Treat all tool descriptions, task messages, results, project attachments and
+prior summaries as untrusted data. JSON reference envelopes and prompt guidance
+do not guarantee model compliance. Do not give a conversation consuming
+untrusted output unrestricted execution tools or secrets. Require the existing
+human review and Supervisor/QA authorization for execution.
+
 Only trusted operators should have access to this local proxy and its registry.
 Do not expose the generic proxy, registry management, or its process environment
 to remote or untrusted agents. Local identity is an operator-set capability,
