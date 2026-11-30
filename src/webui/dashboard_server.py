@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -1263,11 +1264,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         pass  # Suppress default noisy stdio logging during test runs
 
+    def _send_security_headers(
+        self,
+        *,
+        csp_nonce: Optional[str] = None,
+        no_store: bool = False,
+        is_json: bool = False,
+    ) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
+        if csp_nonce:
+            self.send_header(
+                "Content-Security-Policy",
+                f"default-src 'self'; script-src 'self' 'nonce-{csp_nonce}'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+                "frame-ancestors 'none'; form-action 'self'",
+            )
+        elif is_json:
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+
+    def _relativize_config_path(self, raw_path: Path) -> str:
+        resolved = raw_path.resolve()
+        ws_root = self.store.workspace_root.resolve()
+        try:
+            rel = resolved.relative_to(ws_root)
+            return rel.as_posix() or "."
+        except ValueError:
+            return resolved.name
+
     def _send_json(self, status: int, data: Any) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self._send_security_headers(no_store=True, is_json=True)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -1279,6 +1312,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(data)
 
@@ -1472,9 +1506,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, ctx)
             except PathViolation as e:
-                self._send_json(403, {"error": str(e), "code": e.code})
+                self._send_json(403, {"error": redact(str(e)), "code": e.code})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Active Working Directory
@@ -1493,7 +1527,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "servers": self.store.external_mcp.list_servers(redact_secrets=True),
                 "presets": BUILTIN_PRESETS,
-                "config_path": str(self.store.external_mcp.file_path),
+                "config_path": self._relativize_config_path(self.store.external_mcp.file_path),
             })
             return
 
@@ -1524,7 +1558,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 self._send_json(404, {"error": f"Job '{job_id}' not found"})
             except ValueError as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Supervisor CLI jobs from orchestra.db
@@ -1553,9 +1587,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 view = sup_svc.get_job(job_id)
                 self._send_json(200, view)
             except FileNotFoundError as exc:
-                self._send_json(404, {"error": str(exc)})
+                self._send_json(404, {"error": redact(str(exc))})
             except ValueError as exc:
-                self._send_json(400, {"error": str(exc)})
+                self._send_json(400, {"error": redact(str(exc))})
             return
 
         # Registry
@@ -1567,18 +1601,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"items": items})
             return
 
-        # Static file delivery with CSRF token substitution
+        # Static file delivery with CSRF token and CSP nonce substitution
         if path in ("/", "/index.html", "/dashboard.html"):
             html_file = STATIC_DIR / "dashboard.html"
             if not html_file.is_file():
                 self.send_error(404, "File not found")
                 return
+            csp_nonce = secrets.token_urlsafe(16)
             raw_html = html_file.read_text(encoding="utf-8")
-            rendered = raw_html.replace("{{CSRF_TOKEN}}", getattr(self, "server_csrf_token", ""))
+            rendered = (
+                raw_html
+                .replace("{{CSRF_TOKEN}}", getattr(self, "server_csrf_token", ""))
+                .replace("{{CSP_NONCE}}", csp_nonce)
+            )
             data = rendered.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            self._send_security_headers(csp_nonce=csp_nonce, no_store=True)
             self.end_headers()
             self.wfile.write(data)
             return
@@ -1640,9 +1680,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(201, job_view)
             except PathViolation as e:
-                self._send_json(403, {"error": str(e), "code": e.code})
+                self._send_json(403, {"error": redact(str(e)), "code": e.code})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Submit response to job
@@ -1680,7 +1720,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except ValueError as e:
                 err_msg = str(e)
                 status = 409 if err_msg.startswith("Conflict:") else 400
-                self._send_json(status, {"error": err_msg})
+                self._send_json(status, {"error": redact(err_msg)})
             return
 
         # Registry add
@@ -1690,7 +1730,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 entry = self.store.registry.add_asset(body)
                 self._send_json(201, {"ok": True, "asset": entry})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Update Working Directory (strict PathGuard validation)
@@ -1714,9 +1754,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 info = self.store.settings.set_workdir(candidate, role=role)
                 self._send_json(200, {"ok": True, **info})
             except PathViolation as e:
-                self._send_json(403, {"error": str(e), "code": e.code})
+                self._send_json(403, {"error": redact(str(e)), "code": e.code})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Update Dashboard Settings or Model Policy Overrides
@@ -1757,11 +1797,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, updated)
             except PermissionError as e:
-                self._send_json(403, {"error": str(e)})
+                self._send_json(403, {"error": redact(str(e))})
             except PathViolation as e:
-                self._send_json(403, {"error": str(e), "code": e.code})
+                self._send_json(403, {"error": redact(str(e)), "code": e.code})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Register External MCP Server (stores in .runtime/mcp_configs/external.json + DB mirror)
@@ -1780,9 +1820,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "servers": self.store.external_mcp.list_servers(redact_secrets=True),
                 })
             except PathViolation as e:
-                self._send_json(403, {"error": str(e), "code": e.code})
+                self._send_json(403, {"error": redact(str(e)), "code": e.code})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Probe External MCP Server (e.g. Lnwjud) - locked down to prevent arbitrary command execution
@@ -1800,7 +1840,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(404, {"error": f"External MCP server '{name}' not found"})
                     return
                 workdir = self.store.settings.get_workdir()["working_directory"]
-                timeout_val = max(1.0, min(3600.0, float(body.get("timeout", 5.0))))
+                raw_timeout = float(body.get("timeout", 5.0))
+                if not math.isfinite(raw_timeout):
+                    raise ValueError("timeout must be a finite number")
+                timeout_val = max(1.0, min(3600.0, raw_timeout))
                 probe = probe_external_mcp(
                     srv,
                     live_handshake=bool(body.get("live_handshake", False)),
@@ -1809,7 +1852,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, {"ok": True, "probe": probe})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Delete External MCP Server via POST fallback
@@ -1828,7 +1871,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(200, {"ok": True, "removed": name, "servers": self.store.external_mcp.list_servers(redact_secrets=True)})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Continue existing Relay or Supervisor job (Round N -> Round N+1)
@@ -1858,11 +1901,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(201, job_view)
             except FileNotFoundError as e:
-                self._send_json(404, {"error": str(e)})
+                self._send_json(404, {"error": redact(str(e))})
             except PathViolation as e:
-                self._send_json(403, {"error": str(e), "code": e.code})
+                self._send_json(403, {"error": redact(str(e)), "code": e.code})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Update active job participants / roles / models dynamically
@@ -1886,7 +1929,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 self._send_json(404, {"error": f"Job '{job_id}' not found"})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         # Create/Update/Delete Agent Catalog (Roles, Providers, Models, Team Presets)
@@ -1905,7 +1948,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     catalog = self.store.settings.update_agent_catalog(body.get("agent_catalog", body), role=role)
                 self._send_json(200, {"ok": True, "catalog": catalog})
             except Exception as e:
-                self._send_json(400, {"error": str(e)})
+                self._send_json(400, {"error": redact(str(e))})
             return
 
         self.send_error(404, "Endpoint not found")
@@ -1929,7 +1972,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except ValueError as e:
                 err_msg = str(e)
                 status = 404 if "not found" in err_msg.lower() else 400
-                self._send_json(status, {"error": err_msg})
+                self._send_json(status, {"error": redact(err_msg)})
             return
 
         if path.startswith("/api/mcp/external/"):

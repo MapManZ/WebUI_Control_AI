@@ -1,6 +1,32 @@
 /* Zero-Restart MV3 Bridge Extension for WebUI Control AI. */
 const RELAY_WS_URL = "ws://127.0.0.1:9222/__extension_bridge";
 const KEEPALIVE_ALARM = "webui_cdp_keepalive";
+const ALLOWED_WEBUI_HOSTS = new Set([
+  "chatgpt.com",
+  "claude.ai",
+  "gemini.google.com",
+  "chat.z.ai",
+  "chatglm.cn",
+  "chat.deepseek.com",
+]);
+const ALLOWED_CDP_METHODS = new Set([
+  "Runtime.evaluate",
+  "Page.bringToFront",
+  "Input.insertText",
+  "Input.dispatchKeyEvent",
+  "Input.dispatchMouseEvent",
+]);
+
+function isAllowedWebUiUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    if (u.protocol !== "https:") return false;
+    const hostname = (u.hostname || "").toLowerCase();
+    return ALLOWED_WEBUI_HOSTS.has(hostname) || hostname.endsWith(".chatglm.cn");
+  } catch (_) {
+    return false;
+  }
+}
 
 let ws = null;
 let reconnectTimer = null;
@@ -51,17 +77,22 @@ async function waitForTabComplete(tabId, timeoutMs = 4000) {
 async function handleAction(action, payload) {
   if (action === "list_tabs") {
     const tabs = await chrome.tabs.query({});
-    return tabs.map((t) => ({
-      id: String(t.id),
-      type: "page",
-      title: t.title || "",
-      url: t.url || "",
-    }));
+    return tabs
+      .filter((t) => isAllowedWebUiUrl(t && t.url))
+      .map((t) => ({
+        id: String(t.id),
+        type: "page",
+        title: t.title || "",
+        url: t.url || "",
+      }));
   }
 
   if (action === "open_tab") {
     const targetUrl = String((payload && payload.url) || "").trim();
     if (!targetUrl) throw new Error("open_tab requires payload.url");
+    if (!isAllowedWebUiUrl(targetUrl)) {
+      throw new Error("Blocked target URL: host not in WebUI allowlist");
+    }
     const created = await chrome.tabs.create({
       url: targetUrl,
       active: Boolean(payload && payload.active),
@@ -84,6 +115,13 @@ async function handleAction(action, payload) {
     }
     if (!method) {
       throw new Error("cdp_command requires method");
+    }
+    if (!ALLOWED_CDP_METHODS.has(method)) {
+      throw new Error("Blocked CDP method: " + method);
+    }
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !isAllowedWebUiUrl(tab.url)) {
+      throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
     }
 
     try {

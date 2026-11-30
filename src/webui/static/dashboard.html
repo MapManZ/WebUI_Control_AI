@@ -6,7 +6,7 @@
   <meta name="csrf-token" content="{{CSRF_TOKEN}}">
   <title>WebUI Control AI · Multi-Agent Orchestra</title>
   <link rel="stylesheet" href="/dashboard.css">
-  <script>
+  <script nonce="{{CSP_NONCE}}">
     (function() {
       window.__orchestra_csrf = "{{CSRF_TOKEN}}";
       const _origFetch = window.fetch;

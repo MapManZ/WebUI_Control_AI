@@ -27,7 +27,8 @@ function escapeHtml(text) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function el(tag, className, textContent) {
@@ -577,11 +578,13 @@ async function loadRecentJobs() {
     jobs.forEach((j) => {
       const item = document.createElement("div");
       item.className = "recent-item";
-      const roundBadge = j.round && j.round > 1 ? ` · R${j.round}` : "";
+      const roundNum = Number(j.round);
+      const roundBadge = Number.isFinite(roundNum) && roundNum > 1 ? ` · R${roundNum}` : "";
+      const partCount = Number.isFinite(Number(j.participant_count)) ? Number(j.participant_count) : 3;
       item.innerHTML = `
-        <div class="recent-item-title">${escapeHtml(j.case_id)}${roundBadge}</div>
+        <div class="recent-item-title">${escapeHtml(j.case_id)}${escapeHtml(roundBadge)}</div>
         <div class="recent-item-meta">
-          <span>${escapeHtml((j.job_id || "").slice(0, 8))}... (${j.participant_count || 3} roles)</span>
+          <span>${escapeHtml((j.job_id || "").slice(0, 8))}... (${partCount} roles)</span>
           <span>${escapeHtml(j.status)}</span>
         </div>
       `;

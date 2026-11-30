@@ -11,20 +11,63 @@ const crypto = require("node:crypto");
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+const EXTENSION_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/[a-z0-9_-]+$/i;
+
+function normalizeLoopbackHost(rawHost) {
+  const host = String(rawHost || "127.0.0.1").trim();
+  if (host !== "127.0.0.1" && host !== "localhost") {
+    throw new Error("Refusing non-loopback --host (must be 127.0.0.1 or localhost): " + host);
+  }
+  return "127.0.0.1";
+}
+
+function isLoopbackHostHeader(hostHeader) {
+  if (typeof hostHeader !== "string" || !hostHeader.trim()) return false;
+  const host = hostHeader.trim();
+  let hostVal;
+  if (host.startsWith("[")) {
+    const bracketIdx = host.indexOf("]");
+    hostVal = bracketIdx !== -1 ? host.slice(1, bracketIdx) : host;
+  } else {
+    hostVal = host.split(":")[0];
+  }
+  const lowered = hostVal.toLowerCase();
+  return lowered === "127.0.0.1" || lowered === "localhost" || lowered === "::1";
+}
+
+function isExtensionOrigin(origin) {
+  return typeof origin === "string" && EXTENSION_ORIGIN_RE.test(origin.trim());
+}
+
+function constantTimeTokenMatch(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string" || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 function parseArgs(argv) {
   let port = 9222;
   let host = "127.0.0.1";
+  let extensionId = process.env.ORCHESTRA_CDP_EXTENSION_ID || "";
+  let bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN || "";
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--port" && i + 1 < argv.length) {
       port = Number(argv[++i]);
     } else if (argv[i] === "--host" && i + 1 < argv.length) {
       host = String(argv[++i]);
+    } else if (argv[i] === "--extension-id" && i + 1 < argv.length) {
+      extensionId = String(argv[++i]).trim();
+    } else if (argv[i] === "--bridge-token" && i + 1 < argv.length) {
+      bridgeToken = String(argv[++i]);
     }
   }
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error("Invalid --port: " + port);
   }
-  return { port, host };
+  return { port, host: normalizeLoopbackHost(host), extensionId, bridgeToken };
 }
 
 function encodeWsFrame(opcode, payloadBuf) {
@@ -53,6 +96,7 @@ function attachWsDecoder(socket, onTextMessage, onClose) {
   let buffer = Buffer.alloc(0);
   let closed = false;
   let fragChunks = [];
+  let fragBytes = 0;
 
   const cleanup = () => {
     if (closed) return;
@@ -71,6 +115,11 @@ function attachWsDecoder(socket, onTextMessage, onClose) {
 
   socket.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, chunk]);
+    if (buffer.length > MAX_WS_MESSAGE_BYTES + 1024) {
+      socket.destroy();
+      cleanup();
+      return;
+    }
     while (buffer.length >= 2) {
       const b0 = buffer[0];
       const b1 = buffer[1];
@@ -122,10 +171,17 @@ function attachWsDecoder(socket, onTextMessage, onClose) {
         continue;
       }
       if (opcode === 0x1 || opcode === 0x0) {
+        fragBytes += payload.length;
+        if (fragBytes > MAX_WS_MESSAGE_BYTES) {
+          socket.destroy();
+          cleanup();
+          return;
+        }
         fragChunks.push(payload);
         if (fin) {
           const fullText = Buffer.concat(fragChunks).toString("utf8");
           fragChunks = [];
+          fragBytes = 0;
           onTextMessage(fullText);
         }
       }
@@ -148,7 +204,15 @@ function attachWsDecoder(socket, onTextMessage, onClose) {
   };
 }
 
-function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
+function createRelayServer({
+  host = "127.0.0.1",
+  port = 9222,
+  extensionId = process.env.ORCHESTRA_CDP_EXTENSION_ID || "",
+  bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN || "",
+} = {}) {
+  host = normalizeLoopbackHost(host);
+  extensionId = String(extensionId || "").trim();
+  bridgeToken = String(bridgeToken || "");
   let extConn = null;
   let extReqSeq = 0;
   const extPending = new Map();
@@ -176,17 +240,35 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
     extPending.clear();
   }
 
-  function writeJson(res, statusCode, obj) {
+  function writeJson(res, statusCode, obj, extraHeaders = {}) {
     const body = Buffer.from(JSON.stringify(obj), "utf8");
     res.writeHead(statusCode, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Length": String(body.length),
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      ...extraHeaders,
     });
     res.end(body);
   }
 
   const server = http.createServer(async (req, res) => {
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      writeJson(res, 403, { error: "Forbidden: Invalid Host header" });
+      return;
+    }
+    const reqOrigin = req.headers.origin;
+    if (typeof reqOrigin === "string" && reqOrigin.trim()) {
+      writeJson(res, 403, { error: "Forbidden: Cross-origin requests rejected" });
+      return;
+    }
+    const fetchSite = req.headers["sec-fetch-site"];
+    if (typeof fetchSite === "string" && fetchSite.trim().toLowerCase() !== "none") {
+      writeJson(res, 403, { error: "Forbidden: Untrusted Sec-Fetch-Site" });
+      return;
+    }
+
     const rawUrl = req.url || "/";
     const qIdx = rawUrl.indexOf("?");
     const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
@@ -226,6 +308,10 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
     }
 
     if (pathname === "/json/new") {
+      if (req.method !== "PUT") {
+        writeJson(res, 405, { error: "Method Not Allowed: /json/new requires PUT" }, { Allow: "PUT" });
+        return;
+      }
       if (!extConn) {
         writeJson(res, 503, { error: "Browser extension bridge is not connected" });
         return;
@@ -267,14 +353,67 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
   });
 
   server.on("upgrade", (req, socket) => {
+    if (!isLoopbackHostHeader(req.headers.host)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const fetchSite = req.headers["sec-fetch-site"];
+    if (typeof fetchSite === "string" && fetchSite.trim().toLowerCase() !== "none") {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const rawReqUrl = req.url || "/";
+    const qIdx = rawReqUrl.indexOf("?");
+    const pathname = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl;
+    const rawQuery = qIdx >= 0 ? rawReqUrl.slice(qIdx + 1) : "";
+    const isBridge = pathname === "/__extension_bridge";
+    const pageMatch = pathname.match(/^\/devtools\/page\/([^/]+)$/);
+    if (!isBridge && !pageMatch) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
     const reqOrigin = req.headers.origin;
-    if (reqOrigin) {
-      const allowedPrefix = `http://${host}:`;
-      const isExtOrigin = reqOrigin.startsWith("chrome-extension://") || reqOrigin.startsWith("extension://");
-      if (!reqOrigin.startsWith(allowedPrefix) && !isExtOrigin && reqOrigin !== "null") {
+    if (pageMatch) {
+      if (typeof reqOrigin === "string" && reqOrigin.trim()) {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;
+      }
+    } else if (isBridge) {
+      if (typeof reqOrigin === "string" && reqOrigin.trim()) {
+        const cleanOrigin = reqOrigin.trim();
+        if (!isExtensionOrigin(cleanOrigin)) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (extensionId && cleanOrigin.toLowerCase() !== `chrome-extension://${extensionId.toLowerCase()}`) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+      }
+      if (bridgeToken) {
+        const headerToken = req.headers["x-orchestra-bridge-token"];
+        let queryToken = "";
+        if (rawQuery) {
+          try {
+            queryToken = new URLSearchParams(rawQuery).get("token") || "";
+          } catch (_) {
+            queryToken = "";
+          }
+        }
+        const candidate = typeof headerToken === "string" ? headerToken : queryToken;
+        if (!constantTimeTokenMatch(candidate, bridgeToken)) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
       }
     }
 
@@ -285,7 +424,6 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
       return;
     }
 
-    const pathname = (req.url || "/").split("?")[0];
     const acceptKey = crypto.createHash("sha1").update(wsKey + WS_MAGIC).digest("base64");
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -294,7 +432,7 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
         `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`
     );
 
-    if (pathname === "/__extension_bridge") {
+    if (isBridge) {
       if (extConn) {
         const prev = extConn;
         extConn = null;
@@ -333,7 +471,6 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
       return;
     }
 
-    const pageMatch = pathname.match(/^\/devtools\/page\/([^/]+)$/);
     if (pageMatch) {
       const tabId = decodeURIComponent(pageMatch[1]);
       let clientConn = null;
@@ -380,8 +517,8 @@ function createRelayServer({ host = "127.0.0.1", port = 9222 } = {}) {
 }
 
 if (require.main === module) {
-  const { host, port } = parseArgs(process.argv.slice(2));
-  const srv = createRelayServer({ host, port });
+  const { host, port, extensionId, bridgeToken } = parseArgs(process.argv.slice(2));
+  const srv = createRelayServer({ host, port, extensionId, bridgeToken });
   srv.listen(port, host, () => {
     const actualPort = srv.address().port;
     process.stdout.write(

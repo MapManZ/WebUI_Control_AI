@@ -32,6 +32,7 @@ DEFAULT_EXTERNAL_MCP_PATH = REPO_ROOT / ".runtime" / "mcp_configs" / "external.j
 SERVER_NAME_RE = re.compile(r"^[0-9a-zA-Z_-]{2,64}$")
 FORBIDDEN_MARKERS = ("9121", "rea project", "summoningremake")
 REDACTED_SECRET = "***REDACTED***"
+MAX_STDIN_LINE_BYTES = 256 * 1024
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -433,6 +434,7 @@ def probe_external_mcp(
     command = str(server_config.get("command", "")).strip()
     args = [str(a) for a in server_config.get("args", [])]
     env = decrypt_env(dict(server_config.get("env", {})))
+    extra_secrets = _extract_secret_env_values(env)
     enabled = bool(server_config.get("enabled", True))
     effective_cwd = str(server_config.get("working_directory") or cwd or REPO_ROOT)
 
@@ -452,7 +454,7 @@ def probe_external_mcp(
             "handshake_ok": None,
             "tools": [],
             "server_info": None,
-            "error": str(exc),
+            "error": _redact_proxy_text(str(exc), extra_secrets),
         }
 
     resolved_exe = _resolve_command(command) if command else None
@@ -719,11 +721,38 @@ class ExternalMCPProxy:
         }
 
     def run_stdio(self) -> None:
+        buf = getattr(sys.stdin, "buffer", None)
         while True:
-            line = sys.stdin.readline()
-            if not line:
-                break
-            line = line.strip()
+            if buf is not None:
+                raw_line = buf.readline(MAX_STDIN_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > MAX_STDIN_LINE_BYTES:
+                    while raw_line and not raw_line.endswith(b"\n"):
+                        raw_line = buf.readline(MAX_STDIN_LINE_BYTES + 1)
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Request exceeds maximum line size"},
+                    }
+                    sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+            else:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                if len(line.encode("utf-8", errors="replace")) > MAX_STDIN_LINE_BYTES:
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Request exceeds maximum line size"},
+                    }
+                    sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                    continue
+                line = line.strip()
             if not line:
                 continue
             try:
@@ -736,7 +765,7 @@ class ExternalMCPProxy:
                 err_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": -32603, "message": f"Internal proxy error: {exc}"},
+                    "error": {"code": -32603, "message": f"Internal proxy error: {_redact_proxy_text(str(exc))}"},
                 }
                 sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()

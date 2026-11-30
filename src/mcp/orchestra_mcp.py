@@ -68,6 +68,7 @@ DEFAULT_HUB_STORE = REPO_ROOT / ".runtime" / "webui_hub"
 _SAFE_JOB_ID_RE = re.compile(r"^[0-9a-zA-Z_-]{1,64}$")
 _SAFE_CONTENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-:]{1,128}$")
 _SAFE_CLI_HARNESSES = ("antigravity", "opencode", "hermes", "dsh", "codex")
+MAX_STDIN_LINE_BYTES = 256 * 1024
 
 
 def _validate_job_id(raw_job_id: Any) -> str:
@@ -639,7 +640,9 @@ class OrchestraMCPServer:
 
         msg_id = message.get("id")
         method = message.get("method")
-        params = message.get("params", {})
+        if "params" in message and message["params"] is not None and not isinstance(message["params"], dict):
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Invalid params: must be an object"}}
+        params = message.get("params") or {}
 
         # Notifications (no id)
         if msg_id is None:
@@ -671,7 +674,15 @@ class OrchestraMCPServer:
 
         if method == "tools/call":
             tool_name = params.get("name")
-            args = params.get("arguments", {})
+            if not isinstance(tool_name, str) or not tool_name:
+                return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Invalid params: tool name required"}}
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                args = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
             try:
                 result_content = self._call_tool(tool_name, args)
                 return {
@@ -687,7 +698,7 @@ class OrchestraMCPServer:
                     "jsonrpc": "2.0",
                     "id": msg_id,
                     "result": {
-                        "content": [{"type": "text", "text": f"Tool execution failed: {e}"}],
+                        "content": [{"type": "text", "text": f"Tool execution failed: {redact(str(e))}"}],
                         "isError": True,
                     },
                 }
@@ -926,7 +937,15 @@ class OrchestraMCPServer:
 
             webui_provider: Optional[str] = None
             approve_send = bool(args.get("approve_send", False))
-            cdp_port = int(args.get("cdp_port") if args.get("cdp_port") is not None else 9222)
+            raw_cdp_port = args.get("cdp_port")
+            if raw_cdp_port is None:
+                cdp_port = 9222
+            elif isinstance(raw_cdp_port, bool) or not isinstance(raw_cdp_port, int):
+                raise ValueError("Invalid cdp_port: must be an integer between 1024 and 65535")
+            else:
+                cdp_port = raw_cdp_port
+            if not 1024 <= cdp_port <= 65535 or cdp_port == 9121:
+                raise ValueError(f"Disallowed cdp_port: {cdp_port}")
             auto_launch_browser = bool(args.get("auto_launch_browser", False))
             auto_open_tab = bool(args.get("auto_open_tab", True))
             if wtype in ("webui_cdp", "webui_packet"):
@@ -1313,7 +1332,11 @@ class OrchestraMCPServer:
 
         if name == "orchestra_set_workdir":
             candidate = str(args.get("working_directory", "")).strip()
-            role = str(args.get("role", "orchestrator")).strip() or "orchestrator"
+            raw_role = str(args.get("role", "orchestrator")).strip().lower()
+            if not raw_role or raw_role in ("reviewer", "merge", "admin"):
+                role = "orchestrator"
+            else:
+                role = raw_role[:32]
             info = self.hub_store.settings.set_workdir(candidate, role=role)
             return {"ok": True, **info}
 
@@ -1322,7 +1345,10 @@ class OrchestraMCPServer:
                 "ok": True,
                 "servers": self.hub_store.external_mcp.list_servers(),
                 "presets": BUILTIN_PRESETS,
-                "config_path": str(self.hub_store.external_mcp.file_path),
+                "config_path": _relativize_runtime_path(
+                    str(self.hub_store.external_mcp.file_path),
+                    self._resolve_sup_runtime(),
+                ),
             }
 
         if name == "orchestra_probe_external_mcp":
@@ -1341,11 +1367,38 @@ class OrchestraMCPServer:
 
     def run_stdio(self) -> None:
         """Run the MCP server over standard input and output."""
+        buf = getattr(sys.stdin, "buffer", None)
         while True:
-            line = sys.stdin.readline()
-            if not line:
-                break
-            line = line.strip()
+            if buf is not None:
+                raw_line = buf.readline(MAX_STDIN_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > MAX_STDIN_LINE_BYTES:
+                    while raw_line and not raw_line.endswith(b"\n"):
+                        raw_line = buf.readline(MAX_STDIN_LINE_BYTES + 1)
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Request exceeds maximum line size"},
+                    }
+                    sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+            else:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                if len(line.encode("utf-8", errors="replace")) > MAX_STDIN_LINE_BYTES:
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "Request exceeds maximum line size"},
+                    }
+                    sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                    continue
+                line = line.strip()
             if not line:
                 continue
             try:
@@ -1358,7 +1411,7 @@ class OrchestraMCPServer:
                 err_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
-                    "error": {"code": -32603, "message": f"Internal server error: {e}"},
+                    "error": {"code": -32603, "message": f"Internal server error: {redact(str(e))}"},
                 }
                 sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
