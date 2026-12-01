@@ -69,13 +69,32 @@ from MCP callers. Such requests can be submitted as DRAFT with
 `require_human_approval: true` for the existing operator workflow. A caller's
 boolean flags or tool result cannot grant execution authority.
 
-For an intentionally trusted local automation process only, the operator may
-set `ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION=1` before starting the Orchestra MCP
-server. The policy is read at server construction. Do not set this flag on a
-server exposed to untrusted models or clients. The flag is a process-wide
-capability, not independent human approval of each action. The existing
-programmatic provenance remains distinct from human approval. Mock/manual
-packet workflows remain available without this opt-in.
+Active dispatch requires both operator launch opt-in and a single-use signed
+grant for the exact argument object. Set ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION=1
+and ORCHESTRA_ACTION_SIGNING_KEY (independently generated URL-safe random secret,
+at least 32 bytes of entropy) in the trusted control-plane environment only.
+Never provide the signing key to agents or workers.
+
+Review the complete request JSON, including an explicit job_id, then issue a
+grant from a trusted local operator terminal:
+
+    py -3.14 -m src.orchestra.authorize_action --runtime .runtime issue --arguments REVIEWED_REQUEST.json
+
+The resulting short-lived token is the action_grant field of that exact MCP
+request. Do not change any other argument or reuse the grant. Tokens expire
+after 120 seconds by default (maximum 300). The runtime path must match the
+server's Supervisor runtime. The grant binds the action, runtime, argument
+digest, epoch and nonce; the SQLite ledger records one-time consumption.
+
+    py -3.14 -m src.orchestra.authorize_action --runtime .runtime stop
+    py -3.14 -m src.orchestra.authorize_action --runtime .runtime resume
+
+Stop prevents future active MCP dispatch and invalidates outstanding grants.
+Resume requires newly issued grants. These commands do not kill an already
+dispatched operation. Protect the ledger and signing key by OS access control;
+same-user compromise is not contained by HMAC. Mock/manual packet workflows
+remain available. External MCP calls and other local entry points still have
+their own existing controls; they are not universally per-action grant-gated.
 
 Security-related flags must be actual JSON booleans. A CDP job can narrow a
 worker's configured send/open/launch permissions but cannot grant them or
@@ -85,13 +104,63 @@ are rejected before dispatch. Existing jobs created before the new binding
 may require a new reviewed contract for a retry. This does not implement
 automatic requeue from REWORK_REQUIRED.
 
+## Dashboard operator authentication
+
+The dashboard now requires HTTP Basic authentication for UI, health and API
+requests. Username: operator. Password: the independent operator credential.
+By default it is generated in the runtime keys/operator.key beside the hub
+storage. Alternatively provision ORCHESTRA_DASHBOARD_OPERATOR_TOKEN with a
+random URL-safe secret (at least 32 bytes entropy). Restrict the credential
+file to the operator OS identity. Do not copy it into agent prompts, Git or
+URLs. Dashboard Bridge requires the explicitly provisioned operator credential
+in its trusted local environment. Reviewer authentication remains additional;
+mutating requests still require CSRF protection. Basic authentication is
+intended only for loopback HTTP; do not expose or tunnel the service.
+
+## Restricted extension relay actions
+
+Reload extension version 1.2.0 and update worker and relay together. The
+authenticated relay exposes only Orchestra.action with fixed typed commands
+for composer, reply, supported model selection and tab activation. The
+extension owns the JavaScript templates and provider selectors. It does not
+accept caller-supplied JavaScript or selector strings. Existing drafts are
+not cleared by the restricted composer; submission checks expected text and
+the selected URL. Changes in provider DOM require a reviewed adapter update.
+Native CDP remains a separate trusted-local surface and is NOT a restricted
+action API. Actual provider DOM compatibility has not yet been accepted.
+
+## OS isolation acceptance fixture (not a production sandbox)
+
+Windows Sandbox is a candidate for the offline pilot. The current host has
+WindowsSandbox.exe but feature availability could not be verified from the
+non-elevated tool session. No feature or OS account was modified.
+
+    py -3.14 -m src.sandbox.windows_isolation_probe
+
+This generates a .wsb and two fresh synthetic folders under the runtime. No
+VM is launched automatically. Inspect the config, then a trusted operator
+can launch the fixture in Windows Sandbox and close it after the probe.
+Only the synthetic input (read-only) and output folders are mapped. Networking,
+clipboard and device redirection are disabled. Check the resulting fixture:
+
+    py -3.14 -m src.sandbox.windows_isolation_probe --check PATH_TO_PROBE.wsb
+
+Fixture results do not attest the VM identity or prove production isolation.
+Do not map the repository, protected workspace, keys or browser profile.
+A production broker, restricted identity, egress policy and actual kernel
+boundary testing remain required before autonomous use. The fixture does not
+run the production worker or replace existing PathGuard/Job Object checks.
+
+Microsoft configuration reference:
+https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file
+
 ## Residual risks
 
-Native Chromium CDP remains a separate trusted-local debugging surface. The
-authenticated extension relay still permits Runtime.evaluate for trusted
-workers; it is not a general restricted browser action API. URL rechecks reduce
-but do not eliminate navigation races. The proxy does not restrict OS-level
-filesystem or network permissions of an approved executable. The dashboard's
-CSRF and loopback safeguards are not operator authentication. Prompt injection
-may still influence a model within the capabilities that have been granted.
-Do not expose generic MCP, the dashboard, or CDP to untrusted networks/agents.
+Action grants cover active MCP dispatch, not every sensitive operation or
+browser sub-action. Operator and reviewer credentials still need OS identity
+separation. Native CDP is trusted-local only. URL rechecks reduce navigation
+races but do not make an atomic browser transaction. An approved external
+executable still runs with its host OS permissions. Live provider/account
+acceptance, independent OS isolation, DLP and LLM injection testing remain
+release gates. Never expose these control-plane services to untrusted networks
+or agents.

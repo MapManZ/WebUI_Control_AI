@@ -101,7 +101,7 @@ async function selectGlmModelSteps(cdpClient, steps, dropdownSelector) {
   const history = [];
   let lastResult = null;
   for (const step of steps) {
-    const res = await cdpClient.eval(
+    const res = await cdpClient.evalAction("glm_select", { modelId: step.id },
       "(() => {" +
         "const GLM_SELECT_STEP = true;" +
         "const targetId = " + JSON.stringify(step.id) + ";" +
@@ -169,7 +169,7 @@ async function selectGlmModelSteps(cdpClient, steps, dropdownSelector) {
       "})()"
     );
     await sleep(220);
-    const verify = await cdpClient.eval(
+    const verify = await cdpClient.evalAction("glm_verify", { modelId: step.id },
       "(() => {" +
         "const GLM_VERIFY_STEP = true;" +
         "const targetId = " + JSON.stringify(step.id) + ";" +
@@ -229,7 +229,7 @@ async function selectGlmModelSteps(cdpClient, steps, dropdownSelector) {
 }
 
 async function ensureDeepSeekDeepThink(cdpClient, wantDeepThink, toggleSelector) {
-  const res = await cdpClient.eval(
+  const res = await cdpClient.evalAction("deepseek_inspect", { want: wantDeepThink },
     "(() => {" +
       "const DEEPSEEK_DEEPTHINK_INSPECT = true;" +
       "const want = " + JSON.stringify(wantDeepThink) + ";" +
@@ -278,7 +278,7 @@ async function ensureDeepSeekDeepThink(cdpClient, wantDeepThink, toggleSelector)
   let enabled = Boolean(res.immediateAfter);
   if (res.clicked) {
     await sleep(220);
-    const verify = await cdpClient.eval(
+    const verify = await cdpClient.evalAction("deepseek_verify", {},
       "(() => {" +
         "const DEEPSEEK_DEEPTHINK_VERIFY = true;" +
         "const sel = " + JSON.stringify(toggleSelector || "div.ds-toggle-button") + ";" +
@@ -426,6 +426,15 @@ class CDP {
       if (this.workerToken) message.expectedUrl = this.targetUrl;
       this.ws.send(JSON.stringify(message));
     });
+  }
+
+  async evalAction(name, args, expression) {
+    if (this.workerToken) {
+      const res = await this.send("Orchestra.action", { name, args });
+      if (res.exceptionDetails) fail("Restricted browser action failed", "SELECTOR_FAILED");
+      return res.result?.value;
+    }
+    return this.eval(expression);
   }
 
   async eval(expression) {
@@ -618,13 +627,13 @@ async function run(rawArgs) {
 
   try {
     await cdpClient.open();
-    await cdpClient.send("Page.bringToFront").catch(() => {});
+    await (cdpClient.workerToken ? cdpClient.send("Orchestra.action", { name: "bring_to_front", args: {} }) : cdpClient.send("Page.bringToFront")).catch(() => {});
     await sleep(150);
     let baseline = null;
 
     // Wait for composer readiness or detect login/auth wall safely without reading credentials
     for (let i = 0; i < 40; i++) {
-      baseline = await cdpClient.eval(
+      baseline = await cdpClient.evalAction("snapshot", {},
         "(() => {" +
           "const url = String(location.href || '');" +
           "const ready = Boolean(document.querySelector(" + JSON.stringify(sel.input) + "));" +
@@ -678,7 +687,7 @@ async function run(rawArgs) {
     }
 
     // Focus composer and clear any pre-existing draft text
-    const focused = await cdpClient.eval(
+    const focused = await cdpClient.evalAction("prepare_composer", {},
       "(() => {" +
         "const inp = document.querySelector(" + JSON.stringify(sel.input) + ");" +
         "if (!inp) return false;" +
@@ -699,10 +708,10 @@ async function run(rawArgs) {
     if (!focused) fail("Could not focus WebUI composer input", "SELECTOR_FAILED");
 
     // Insert text and synchronize controlled React/Svelte state
-    await cdpClient.send("Input.insertText", { text: prompt });
+    if (!cdpClient.workerToken) await cdpClient.send("Input.insertText", { text: prompt });
 
     const expectedSnippet = allowPlainText ? prompt.trim().slice(0, 16) : jobId;
-    const verified = await cdpClient.eval(
+    const verified = await cdpClient.evalAction("write_prompt", { prompt },
       "(() => {" +
         "const inp = document.querySelector(" + JSON.stringify(sel.input) + ");" +
         "const promptVal = " + JSON.stringify(prompt) + ";" +
@@ -723,7 +732,7 @@ async function run(rawArgs) {
     // Wait briefly for framework state to enable Send button, then click
     let clicked = false;
     for (let cTry = 0; cTry < 15; cTry++) {
-      clicked = await cdpClient.eval(
+      clicked = await cdpClient.evalAction("submit_prompt", { prompt },
         "(() => {" +
           "const btn = document.querySelector(" + JSON.stringify(sel.send) + ");" +
           "if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;" +
@@ -746,10 +755,10 @@ async function run(rawArgs) {
     let stableCount = 0;
     while (Date.now() - startTime < deadline * 1000) {
       await sleep(500);
-      const text = await cdpClient.eval(
+      const text = await cdpClient.evalAction("poll_reply", { count: baseline.count, userCount: Number(baseline.userCount || 0), lastMsgId: baseline.lastMsgId || "", lastUserText: baseline.lastUserText || "", sentLongEnough: Date.now() - sendDoneAt >= 2000 },
         "(() => {" +
           "const msgs = Array.from(document.querySelectorAll(" + JSON.stringify(sel.assistant) + ")).filter((el) => !el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));" +
-          "if (msgs.length > " + baseline.count + ") {" +
+          "if (msgs.length > " + Number(baseline.count || 0) + ") {" +
             "return msgs[msgs.length - 1].textContent;" +
           "}" +
           "if (msgs.length > 0) {" +
@@ -816,7 +825,7 @@ async function run(rawArgs) {
 
     let thinkingText = null;
     if (provider === "deepseek" && modelMeta.deepthink_enabled === true) {
-      const capturedThink = await cdpClient.eval(
+      const capturedThink = await cdpClient.evalAction("read_thinking", {},
         "(() => {" +
           "const DEEPSEEK_THINK_CAPTURE = true;" +
           "const ths = Array.from(document.querySelectorAll('.ds-think-content'));" +

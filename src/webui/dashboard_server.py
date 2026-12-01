@@ -7,6 +7,7 @@ and 4 Local CLIs (Antigravity, OpenCode, Hermes, DeepSeek Harness).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import json
@@ -37,6 +38,7 @@ from src.mcp.proxy_mcp import (
     encrypt_env,
 )
 from src.qa.runner import redact
+from src.orchestra.action_policy import check_secret, valid_secret
 from src.sandbox.path_guard import PathViolation, is_reparse_point, is_within, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import PROTECTED_REL_SUBPATHS, get_protected_roots, validate_workdir
 from src.webui.settings_store import DashboardSettingsStore
@@ -1454,11 +1456,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         return base_ctx or None
 
+    def _require_operator(self) -> bool:
+        value = self.headers.get("Authorization", "")
+        try:
+            scheme, encoded = value.split(" ", 1)
+            if scheme.lower() != "basic" or len(encoded) > 512:
+                raise ValueError()
+            user, token = base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
+            if user == "operator" and check_secret(self.operator_token, token):
+                return True
+        except (ValueError, UnicodeError):
+            pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Orchestra local operator", charset="UTF-8"')
+        self.send_header("Content-Length", "0")
+        self._send_security_headers(no_store=True, is_json=True)
+        self.end_headers()
+        return False
+
     def do_GET(self) -> None:
         if not self._validate_host():
             self._send_json(403, {"error": "Forbidden: Invalid Host header"})
             return
 
+        if not self._require_operator():
+            return
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -1632,6 +1654,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_POST(self) -> None:
+        if not self._validate_host():
+            self._send_json(403, {"error": "Forbidden: Invalid Host header"})
+            return
+        if not self._require_operator():
+            return
         sec_err = self._validate_csrf_and_security(is_post=True)
         if sec_err:
             self._send_json(sec_err[0], sec_err[1])
@@ -1956,6 +1983,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_DELETE(self) -> None:
+        if not self._validate_host():
+            self._send_json(403, {"error": "Forbidden: Invalid Host header"})
+            return
+        if not self._require_operator():
+            return
         sec_err = self._validate_csrf_and_security(is_post=False)
         if sec_err:
             self._send_json(sec_err[0], sec_err[1])
@@ -2038,6 +2070,22 @@ class DashboardServer:
         key_file = (self.storage_dir.parent / "keys" / "reviewer.key") if self.storage_dir else None
         self.reviewer_token = load_or_create_reviewer_token(key_file)
 
+        # Independent credential: never expose through health, HTML or tool output.
+        operator_path = self.storage_dir.parent / "keys" / "operator.key"
+        operator_path.parent.mkdir(parents=True, exist_ok=True)
+        operator_token = os.environ.get("ORCHESTRA_DASHBOARD_OPERATOR_TOKEN")
+        if operator_token is None:
+            try:
+                with operator_path.open("x", encoding="ascii") as key:
+                    key.write(secrets.token_urlsafe(32))
+            except FileExistsError:
+                pass
+            operator_token = operator_path.read_text(encoding="ascii").strip()
+        if not valid_secret(operator_token) or operator_token == self.reviewer_token:
+            self.store.close()
+            raise ValueError("Dashboard requires an independent valid operator credential")
+        self.operator_token = operator_token
+        op_tok = self.operator_token
         csrf_tok = self.csrf_token
         rev_tok = self.reviewer_token
         sup_query = self.supervisor_query
@@ -2046,6 +2094,7 @@ class DashboardServer:
             store = self.store
             server_csrf_token = csrf_tok
             reviewer_token = rev_tok
+            operator_token = op_tok
             supervisor_query = sup_query
 
         self.httpd = ThreadingHTTPServer((self.host, self.requested_port), CustomHandler)

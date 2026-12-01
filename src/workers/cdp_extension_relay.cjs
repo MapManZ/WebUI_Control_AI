@@ -507,6 +507,10 @@ function createRelayServer({
             if (!["http:", "https:"].includes(target.protocol) || target.username || target.password || target.hash) {
               throw new Error("Invalid browser target binding");
             }
+            if (msg.method !== "Orchestra.action") throw new Error("Raw CDP methods are not exposed by this relay");
+            if (!msg.params || typeof msg.params !== "object" || Array.isArray(msg.params) ||
+                Object.keys(msg.params).length !== 2 || typeof msg.params.name !== "string" ||
+                !Object.hasOwn(msg.params, "args")) throw new Error("Invalid restricted browser action");
             boundTarget = msg.expectedUrl;
             const out = await sendToExtension("cdp_command", {
               tabId,

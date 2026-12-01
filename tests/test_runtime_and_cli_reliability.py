@@ -414,6 +414,10 @@ class TestP0PythonRuntimeSelection(unittest.TestCase):
         self.assertEqual(agy_srv["env"]["ORCHESTRA_PYTHON"], expected_py)
 
 
+def _signed_fixture_args(server, arguments):
+    return dict(arguments, action_grant=server._action_policy().issue("orchestra_run_job", arguments))
+
+
 class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
     def _spawn_sleep_command(self, code: str) -> list[str]:
         return [sys.executable, "-c", code]
@@ -550,7 +554,7 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
     def test_read_only_mcp_job_passes_qa_gate_without_writing_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
                 server = OrchestraMCPServer(hub_store_dir=root / "hub")
             sb_dir = REPO_ROOT / ".runtime" / "sandboxes" / f"test_ro_{int(time.time() * 1000)}"
             probe_ok = {"available": True, "executable": sys.executable, "version": "test-1.0", "is_cmd_wrapper": False}
@@ -562,7 +566,7 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
                      patch.object(chw.subprocess, "Popen", return_value=mock_proc):
                     out = server._call_tool(
                         "orchestra_run_job",
-                        {
+_signed_fixture_args(server,                         {
                             "worker_type": "hermes",
                             "job_id": "ro-hermes-ready-test",
                             "goal": "Reply with the single word READY",
@@ -570,7 +574,7 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
                             "expected_content_token": "READY",
                             "sandbox_dir": str(sb_dir),
                             "timeout_seconds": 30,
-                        },
+                        }),
                     )
             finally:
                 shutil.rmtree(sb_dir, ignore_errors=True)
@@ -800,7 +804,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     execution_log_dir=str(root / "ev_flash"),
                 )
                 sb_mcp = REPO_ROOT / ".runtime" / "sandboxes" / f"test_glm_mcp_{int(time.time() * 1000)}"
-                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
                     server_glm = OrchestraMCPServer(hub_store_dir=root / "hub_glm")
                 from src.mcp import orchestra_mcp as mcp_mod
 
@@ -818,7 +822,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     with patch.object(mcp_mod, "WebUICDPWorker", _FixtureGlmWorker):
                         out_mcp = server_glm._call_tool(
                             "orchestra_run_job",
-                            {
+_signed_fixture_args(server_glm,                             {
                                 "worker_type": "webui_cdp",
                                 "provider": "glm",
                                 "job_id": "glm-mcp-chain-1",
@@ -830,7 +834,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                                 "model": "5.3->5.2",
                                 "sandbox_dir": str(sb_mcp),
                                 "timeout_seconds": 15,
-                            },
+                            }),
                         )
                 finally:
                     shutil.rmtree(sb_mcp, ignore_errors=True)
@@ -864,7 +868,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
                     server = OrchestraMCPServer(hub_store_dir=root / "hub")
                 manifest_file = root / "manifest_ds.json"
                 manifest_file.write_text(
@@ -904,7 +908,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     with patch.object(mcp_mod, "WebUICDPWorker", _FixtureWebUIWorker):
                         out_on = server._call_tool(
                             "orchestra_run_job",
-                            {
+_signed_fixture_args(server,                             {
                                 "worker_type": "webui_cdp",
                                 "provider": "deepseek",
                                 "job_id": "ds-deepthink-on-test",
@@ -916,11 +920,11 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                                 "deepthink": True,
                                 "sandbox_dir": str(sb_on),
                                 "timeout_seconds": 15,
-                            },
+                            }),
                         )
                         out_off = server._call_tool(
                             "orchestra_run_job",
-                            {
+_signed_fixture_args(server,                             {
                                 "worker_type": "webui_cdp",
                                 "provider": "deepseek",
                                 "job_id": "ds-deepthink-off-test",
@@ -932,7 +936,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                                 "deepthink": False,
                                 "sandbox_dir": str(sb_off),
                                 "timeout_seconds": 15,
-                            },
+                            }),
                         )
                 finally:
                     shutil.rmtree(sb_on, ignore_errors=True)
@@ -1111,27 +1115,24 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                         elif action == "cdp_command":
                             method = pl.get("method", "")
                             params = pl.get("params") or {}
-                            if method == "Runtime.evaluate":
-                                expr = str(params.get("expression", ""))
-                                if "authWall" in expr:
-                                    res_obj: Dict[str, Any] = {
-                                        "result": {"value": {"url": target_url, "count": 0, "ready": True, "authWall": False}}
-                                    }
-                                elif "inp.focus()" in expr:
-                                    res_obj = {"result": {"value": True}}
-                                elif "txt.includes" in expr:
-                                    res_obj = {"result": {"value": bool(inserted)}}
-                                elif "btn.click()" in expr:
-                                    res_obj = {"result": {"value": True}}
-                                elif "msgs[msgs.length - 1].textContent" in expr:
-                                    res_obj = {"result": {"value": "READY"}}
-                                else:
-                                    res_obj = {"result": {"value": None}}
-                            elif method == "Input.insertText":
-                                inserted.append(str(params.get("text", "")))
+                            if method != "Orchestra.action":
+                                raise RuntimeError("Raw CDP not accepted")
+                            name, args = params.get("name"), params.get("args", {})
+                            if name == "snapshot":
+                                res_obj = {"result": {"value": {"url": target_url, "count": 0, "ready": True, "authWall": False}}}
+                            elif name == "prepare_composer":
+                                res_obj = {"result": {"value": True}}
+                            elif name == "write_prompt":
+                                inserted.append(args["prompt"])
+                                res_obj = {"result": {"value": True}}
+                            elif name == "submit_prompt":
+                                res_obj = {"result": {"value": bool(inserted) and inserted[-1] == args["prompt"]}}
+                            elif name == "poll_reply":
+                                res_obj = {"result": {"value": "READY"}}
+                            elif name == "bring_to_front":
                                 res_obj = {}
                             else:
-                                res_obj = {}
+                                raise RuntimeError("Unknown synthetic browser action")
                             data = {"result": res_obj}
                         else:
                             raise RuntimeError(f"Unsupported action {action}")

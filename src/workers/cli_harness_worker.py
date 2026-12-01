@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from src.cli.doctor import ensure_healthy_tempdir
 from src.qa.runner import redact
+from src.orchestra.action_policy import control_plane_free_env
 from src.sandbox.manifest_hasher import build_manifest, changed_paths, diff_manifests
 from src.sandbox.path_guard import PathPolicy, PathViolation, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import validate_sandbox_dir
@@ -549,10 +550,10 @@ def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None) ->
                 "const binPath=path.join(path.dirname(process.execPath),'resources','app.asar','dsh','node_modules','@deepseek-ai','dsh','lib','bin.js');"
                 "import(url.pathToFileURL(binPath).href).then(m => m.runCli())",
             ]
-            env = dict(os.environ, ELECTRON_RUN_AS_NODE="1")
+            env = dict(control_plane_free_env(), ELECTRON_RUN_AS_NODE="1")
         else:
             cmd = [resolved_exe, "--profile", "headless", "--help"]
-            env = os.environ.copy()
+            env = control_plane_free_env()
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=10, shell=False)
             if res.returncode == 0:
@@ -591,6 +592,7 @@ def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None) ->
     try:
         res = subprocess.run(
             [resolved_exe, *version_args],
+            env=control_plane_free_env(),
             capture_output=True,
             text=True,
             timeout=10,
@@ -1434,7 +1436,7 @@ class CLIHarnessWorker(WorkerAdapter):
                 )
 
         # Safe env with healthy temp dir fallback to .runtime/tmp (AC-17)
-        env = os.environ.copy()
+        env = control_plane_free_env()
         if temp_info.get("effective_temp"):
             eff_temp = str(temp_info["effective_temp"])
             env["TMPDIR"] = eff_temp

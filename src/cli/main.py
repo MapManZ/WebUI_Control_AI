@@ -318,8 +318,13 @@ def cmd_dashboard(args) -> int:
     if args.smoke:
         server.start_background()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{server.port}/api/health", timeout=5) as r:
-                _emit({"ok": r.status == 200, "port": server.port, "body": json.loads(r.read())})
+            from src.orchestra.action_policy import operator_auth_header
+            req = urllib.request.Request(f"http://127.0.0.1:{server.port}/api/health",
+                headers={"Authorization": operator_auth_header(server.operator_token)})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = json.loads(r.read())
+                body.pop("csrf_token", None)
+                _emit({"ok": r.status == 200, "port": server.port, "body": body})
         finally:
             server.shutdown()
         return 0

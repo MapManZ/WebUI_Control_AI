@@ -10,13 +10,8 @@ const ALLOWED_WEBUI_HOSTS = new Set([
   "chatglm.cn",
   "chat.deepseek.com",
 ]);
-const ALLOWED_CDP_METHODS = new Set([
-  "Runtime.evaluate",
-  "Page.bringToFront",
-  "Input.insertText",
-  "Input.dispatchKeyEvent",
-  "Input.dispatchMouseEvent",
-]);
+if (typeof importScripts === "function") importScripts("browser_actions.js");
+const ALLOWED_CDP_METHODS = new Set(["Orchestra.action"]);
 
 function isAllowedWebUiUrl(rawUrl) {
   try {
@@ -132,46 +127,17 @@ async function handleAction(action, payload) {
       throw new Error("Browser target binding missing or changed");
     }
 
-    try {
-      await ensureAttached(tabId);
-      const current = await chrome.tabs.get(tabId);
-      if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url)) {
-        throw new Error("Browser target changed before CDP operation");
-      }
-      const result = await chrome.debugger.sendCommand({ tabId }, method, params);
-      return { result: result || {} };
-    } catch (dbgErr) {
-      if (method === "Input.insertText" && typeof params.text === "string") {
-        const current = await chrome.tabs.get(tabId);
-        if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url)) throw dbgErr;
-        const execRes = await chrome.scripting.executeScript({
-          target: { tabId },
-          world: "MAIN",
-          args: [params.text],
-          func: (txt) => {
-            const el = document.activeElement;
-            if (!el) return false;
-            if ("value" in el) {
-              el.value = (el.value || "") + txt;
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-              return true;
-            }
-            if (el.isContentEditable) {
-              el.focus();
-              document.execCommand("insertText", false, txt);
-              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: txt }));
-              return true;
-            }
-            return false;
-          },
-        });
-        if (execRes && execRes[0] && execRes[0].result) {
-          return { result: {} };
-        }
-      }
-      throw dbgErr;
+    if (!params || typeof params !== "object" || Array.isArray(params) ||
+        Object.keys(params).length !== 2 || typeof params.name !== "string" ||
+        !Object.hasOwn(params, "args")) throw new Error("Invalid restricted browser action");
+    const command = globalThis.OrchestraBrowserActions.build(params.name, params.args, tab.url);
+    await ensureAttached(tabId);
+    const current = await chrome.tabs.get(tabId);
+    if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url)) {
+      throw new Error("Browser target changed before CDP operation");
     }
+    const result = await chrome.debugger.sendCommand({ tabId }, command.method, command.params);
+    return { result: result || {} };
   }
 
   throw new Error("Unknown bridge action: " + action);

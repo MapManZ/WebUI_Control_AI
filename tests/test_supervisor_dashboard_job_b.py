@@ -20,6 +20,7 @@ from src.workers.base import STATUS_COMPLETED, STATUS_FAILED
 from src.mcp.orchestra_mcp import OrchestraMCPServer, _query_supervisor_job_fallback
 from src.webui import dashboard_bridge
 from src.webui.dashboard_server import DashboardServer
+from src.orchestra.action_policy import operator_auth_header
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _REAL_POPEN = subprocess.Popen
@@ -76,6 +77,8 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
     """Verify orchestra_mcp.py Supervisor DB listing, detail inspection, QA, Argon ban, provenance, and G7."""
 
     def _call_tool(self, server: OrchestraMCPServer, name: str, arguments: dict) -> tuple[bool, dict | str]:
+        if name == "orchestra_run_job" and arguments.get("worker_type") == "cli_harness" and not arguments.get("require_human_approval"):
+            arguments = dict(arguments, action_grant=server._action_policy().issue(name, arguments))
         resp = server.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -174,7 +177,7 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
     def test_run_job_blocks_argon_and_seals_model(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
-            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
                 srv = OrchestraMCPServer(hub_store_dir=rt / "webui_hub")
             sb = REPO_ROOT / ".runtime" / "sandboxes" / "test_mcp_argon_sb"
             sb.mkdir(parents=True, exist_ok=True)
@@ -204,7 +207,7 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
     def test_run_job_cli_harness_nontrivial_qa_provenance_and_human_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
-            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
                 srv = OrchestraMCPServer(hub_store_dir=rt / "webui_hub")
             sb_base = REPO_ROOT / ".runtime" / "sandboxes" / "test_mcp_cli_qa"
             sb_base.mkdir(parents=True, exist_ok=True)
@@ -457,6 +460,9 @@ class TestSupervisorDashboardAndBridgeJobB(unittest.TestCase):
     """Verify Dashboard Supervisor API/UI, restart persistence, and DashboardBridge CSRF & CLI."""
 
     def _start_server(self, storage_dir: Path, runtime_root: Path, port: int = 0):
+        env = patch.dict(os.environ, {"ORCHESTRA_DASHBOARD_OPERATOR_TOKEN": "d"*43})
+        env.start()
+        self.addCleanup(env.stop)
         srv = DashboardServer(
             host="127.0.0.1",
             port=port,
@@ -469,7 +475,7 @@ class TestSupervisorDashboardAndBridgeJobB(unittest.TestCase):
 
     def _http_get_json(self, port: int, path: str) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Authorization": operator_auth_header(os.environ["ORCHESTRA_DASHBOARD_OPERATOR_TOKEN"])}), timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))

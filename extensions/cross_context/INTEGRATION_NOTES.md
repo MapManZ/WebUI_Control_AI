@@ -356,3 +356,39 @@ Supervisor MCP policy tests, and 20 cross-transport extension tests).
 The legacy trusted execution fixtures explicitly opt in at server construction;
 negative tests use the default deny policy. This is not a rerun of the full
 272-test selection recorded above or a live provider acceptance test.
+
+## Priority 1–5 security development
+
+Baseline `9f41392` on PR #2. Active MCP dispatch requires an operator-issued,
+HMAC-bound one-time grant in addition to explicit process opt-in. The grant
+binds the runtime, exact argument object, expiry, nonce and policy epoch;
+SQLite serializes consumption. Local stop/resume invalidates earlier grants
+but does not cancel existing processes. Operator-only CLI provisions grants.
+Dashboard Basic operator authentication covers UI and HTTP APIs, independent
+of reviewer credentials and CSRF; Dashboard Bridge supports authenticated
+requests without following redirects. CLI harness environment strips named
+control-plane credentials. These are application controls, not OS isolation.
+
+Extension relay now accepts only typed Orchestra.action messages. The
+extension owns templates and provider selectors; raw CDP requests and
+caller-supplied selectors/code are rejected. Composer operations refuse
+existing unrelated drafts, check submitted text and recheck URL. Native CDP
+remains trusted-local only. Actual browser compatibility is pending.
+
+Windows Sandbox offline acceptance fixture generation is implemented and
+configuration tested. Host executable exists, feature state not verified
+because the session is non-elevated. No guest execution or kernel-boundary
+acceptance took place. Production isolation backend remains pending.
+
+Fresh selected verification: 118 distinct tests passed (43 action policy,
+adversarial, dashboard UX, boundary and external policy; 46 prompt,
+continuation, dashboard and WebUI security; two restricted browser and
+offline fixture tests; five signed-dispatch compatibility cases; two
+dashboard bridge/relay workflows; 20 Cross Context HTTP/stdio tests).
+Windows SQLite cleanup issue in the initial run was fixed by closing
+connections explicitly. Existing signed-dispatch fixtures now mint real
+test grants, not a bypass. The DOM test executes generated expressions in a
+synthetic Node VM, not an installed browser. No production services or
+protected workspace were used. Full per-action coverage, active cancellation,
+OS isolation, native CDP restriction and live account/LLM acceptance remain
+release gates. See SECURITY_SETUP.md for breaking migration details.

@@ -32,6 +32,7 @@ from pathlib import Path
 from src.mcp.orchestra_mcp import MAX_STDIN_LINE_BYTES as ORCH_MAX_LINE, OrchestraMCPServer
 from src.mcp.proxy_mcp import MAX_STDIN_LINE_BYTES as PROXY_MAX_LINE, ExternalMCPProxy, probe_external_mcp
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import auth, authenticated_request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELAY_SCRIPT = REPO_ROOT / "src" / "workers" / "cdp_extension_relay.cjs"
@@ -293,6 +294,7 @@ const sandbox = {{
   }}
 }};
 
+vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS.with_name("browser_actions.js")))}, "utf8"), sandbox);
 vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS))}, "utf8"), sandbox);
 
 (async () => {{
@@ -304,30 +306,22 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS))}, "utf8"), sandbo
   const opened = await sandbox.handleAction("open_tab", {{ url: "https://chatgpt.com/" }});
   assert.equal(opened.id, "99");
 
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 20, method: "Runtime.evaluate", params: {{ expression: "1+1" }} }}),
-    /Blocked tab origin/
-  );
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 30, method: "Runtime.evaluate", params: {{ expression: "1+1" }} }}),
-    /Blocked tab origin/
-  );
+  for (const tabId of [20, 30]) {{
+    await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId, method: "Orchestra.action", params: {{name: "snapshot", args: {{}}}} }}), /Blocked tab origin/);
+  }}
   assert.deepEqual(attached, []);
-
+  for (const method of ["Runtime.evaluate","Network.getAllCookies","Page.navigate","Input.insertText"]) {{
+    await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method, params: {{}} }}), /Blocked CDP method/);
+  }}
   await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 10, method: "Network.getAllCookies", params: {{}} }}),
-    /Blocked CDP method/
-  );
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 10, method: "Page.navigate", params: {{ url: "https://evil.example" }} }}),
-    /Blocked CDP method/
-  );
-
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/different", method: "Runtime.evaluate", params: {{ expression: "1+1" }} }}),
+    () => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/different", method: "Orchestra.action", params: {{name: "snapshot",args: {{}}}} }}),
     /target binding/
   );
-  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Runtime.evaluate", params: {{ expression: "1+1" }} }});
+  for (const params of [{{name: "snapshot",args: {{selector: "input"}}}}, {{name: "unknown", args: {{}}}}]) {{
+    await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Orchestra.action", params }}), /restricted/);
+  }}
+  assert.deepEqual(attached, []);
+  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Orchestra.action", params: {{name:"snapshot",args:{{}}}} }});
   assert.equal(okRes.result.okMethod, "Runtime.evaluate");
   console.log("EXTENSION_SANDBOX_OK");
 }})().catch((err) => {{
@@ -357,7 +351,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
             srv.start_background()
             try:
                 base = f"http://127.0.0.1:{srv.port}"
-                with urllib.request.urlopen(f"{base}/", timeout=3.0) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/", srv), timeout=3.0) as r:
                     html = r.read().decode("utf-8")
                     hdrs = {k.lower(): v for k, v in r.headers.items()}
                 self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
@@ -374,13 +368,13 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                 self.assertNotIn("{{CSP_NONCE}}", html)
                 self.assertNotIn("{{CSRF_TOKEN}}", html)
 
-                with urllib.request.urlopen(f"{base}/api/health", timeout=3.0) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/health", srv), timeout=3.0) as r:
                     h_hdrs = {k.lower(): v for k, v in r.headers.items()}
                 self.assertEqual(h_hdrs.get("cache-control"), "no-store")
                 self.assertEqual(h_hdrs.get("x-content-type-options"), "nosniff")
                 self.assertEqual(h_hdrs.get("x-frame-options"), "DENY")
 
-                with urllib.request.urlopen(f"{base}/api/mcp/external", timeout=3.0) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/mcp/external", srv), timeout=3.0) as r:
                     ext_data = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(ext_data["config_path"], "external.json")
 
@@ -390,6 +384,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                         data=json.dumps({"name": "lnwjud", "timeout": bad_timeout}).encode("utf-8"),
                         headers={
                             "Content-Type": "application/json",
+                            **auth(srv),
                             "X-Orchestra-CSRF": srv.csrf_token,
                         },
                         method="POST",

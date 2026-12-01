@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from src.cli.installer import run_semi_auto_setup
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import authenticated_request
 from src.workers.base import STATUS_BLOCKED_TOOL_UNAVAILABLE, STATUS_COMPLETED
 from src.workers.cli_harness_worker import (
     ARGON_BLOCK_MESSAGE,
@@ -141,7 +142,7 @@ class TestDashboardModelSupport(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_api_health_includes_hydrogen_and_argon_review_only(self) -> None:
-        with urllib.request.urlopen(f"{self.base_url}/api/health", timeout=5) as resp:
+        with urllib.request.urlopen(authenticated_request(f"{self.base_url}/api/health", self.server), timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         self.assertTrue(data.get("ok"))
         self.assertIn("models", data)
@@ -151,7 +152,7 @@ class TestDashboardModelSupport(unittest.TestCase):
         self.assertIn("gemini-4-argon (review-only)", data["models"])
 
     def test_dashboard_html_has_model_selector_and_badges(self) -> None:
-        with urllib.request.urlopen(f"{self.base_url}/dashboard.html", timeout=5) as resp:
+        with urllib.request.urlopen(authenticated_request(f"{self.base_url}/dashboard.html", self.server), timeout=5) as resp:
             html = resp.read().decode("utf-8")
         self.assertIn('id="model-tier"', html)
         self.assertIn("Gemini 3.8 Flash [Default Worker]", html)

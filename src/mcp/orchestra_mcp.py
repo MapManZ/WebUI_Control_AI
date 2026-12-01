@@ -26,6 +26,7 @@ import uuid
 
 from src.handoff.verifier import parse_handoff
 from src.orchestra.supervisor import Supervisor
+from src.orchestra.action_policy import ActionPolicy
 from src.qa.runner import redact
 from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
 from src.sandbox.workdir_guard import get_protected_roots, validate_sandbox_dir
@@ -221,6 +222,7 @@ MCP_TOOLS = [
                     "items": {"type": "string"},
                     "description": "Predecessor job IDs that must reach HANDOFF_VERIFIED",
                 },
+                "action_grant": {"type": "string", "description": "Single-use operator-signed grant for the exact active dispatch arguments"},
                 "require_human_approval": {
                     "type": "boolean",
                     "description": "When true, submit as DRAFT and wait for operator approval instead of programmatic approval",
@@ -619,6 +621,7 @@ class OrchestraMCPServer:
     ):
         # This is an operator launch policy, never a caller-provided tool argument.
         self._allow_active_execution = os.environ.get("ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION") == "1"
+        self._action_key = os.environ.get("ORCHESTRA_ACTION_SIGNING_KEY", "")
         self._hub_store_dir_arg = hub_store_dir
         self.hub_store = HubStore(
             hub_store_dir or DEFAULT_HUB_STORE,
@@ -636,6 +639,9 @@ class OrchestraMCPServer:
         if hub_dir.name == "webui_hub":
             return hub_dir.parent
         return hub_dir / "mcp_supervisor"
+
+    def _action_policy(self) -> ActionPolicy:
+        return ActionPolicy.for_runtime(self._resolve_sup_runtime(), self._action_key)
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict):
@@ -879,8 +885,12 @@ class OrchestraMCPServer:
             wtype = args["worker_type"].strip().lower()
             goal = args["goal"]
             active = wtype in (*_SAFE_CLI_HARNESSES, "cli_harness", "webui_cdp")
-            if active and not self._allow_active_execution and args.get("require_human_approval") is not True:
-                raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
+            args = dict(args)
+            grant = args.pop("action_grant", None)
+            if active and args.get("require_human_approval") is not True:
+                if not self._allow_active_execution:
+                    raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
+                self._action_policy().consume("orchestra_run_job", args, grant)
             raw_job_id = args.get("job_id")
             if raw_job_id is None:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"

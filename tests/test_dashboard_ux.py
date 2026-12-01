@@ -13,6 +13,7 @@ from pathlib import Path
 from src.mcp.orchestra_mcp import OrchestraMCPServer
 from src.mcp.proxy_mcp import ExternalMCPProxy, ExternalMCPRegistry
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import auth, authenticated_request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -31,7 +32,7 @@ class TestDashboardTooltipsAndLayout(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_thai_tooltips_and_sections_injected_in_html(self) -> None:
-        with urllib.request.urlopen(f"{self.base_url}/dashboard.html", timeout=5) as resp:
+        with urllib.request.urlopen(authenticated_request(f"{self.base_url}/dashboard.html", self.server), timeout=5) as resp:
             html = resp.read().decode("utf-8")
 
         # Active Working Directory in sidebar & title bar
@@ -92,7 +93,7 @@ class TestWorkdirAndSettingsDB(unittest.TestCase):
         headers: dict | None = None,
     ) -> tuple[int, dict]:
         url = self.base_url + path
-        req_headers = dict(headers or {})
+        req_headers = {**auth(self.server), **(headers or {})}
         if method.upper() in ("POST", "DELETE", "PUT", "PATCH") and "X-Orchestra-CSRF" not in req_headers:
             req_headers["X-Orchestra-CSRF"] = getattr(self.server, "csrf_token", "")
         if data is not None and "Content-Type" not in req_headers:
@@ -258,7 +259,7 @@ class TestLnwjudAndExternalMCPIntegration(unittest.TestCase):
         headers: dict | None = None,
     ) -> tuple[int, dict]:
         url = self.base_url + path
-        req_headers = dict(headers or {})
+        req_headers = {**auth(self.server), **(headers or {})}
         if method.upper() in ("POST", "DELETE", "PUT", "PATCH") and "X-Orchestra-CSRF" not in req_headers:
             req_headers["X-Orchestra-CSRF"] = getattr(self.server, "csrf_token", "")
         if data is not None and "Content-Type" not in req_headers:
@@ -347,7 +348,7 @@ class TestLnwjudAndExternalMCPIntegration(unittest.TestCase):
         url = self.base_url + "/api/mcp/external/probe"
         req = urllib.request.Request(
             url,
-            headers={"Content-Type": "text/plain", "X-Orchestra-CSRF": getattr(self.server, "csrf_token", "")},
+            headers={**auth(self.server), "Content-Type": "text/plain", "X-Orchestra-CSRF": getattr(self.server, "csrf_token", "")},
             data=b'{"name": "lnwjud"}',
             method="POST",
         )
