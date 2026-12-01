@@ -135,6 +135,7 @@ class _MockCDPServer:
 
     def __init__(self, target_url: str, mode: str = "success", *, require_json_new: bool = False) -> None:
         self.target_url = target_url
+        self.debugger_url_override: Optional[str] = None
         self.mode = mode
         self.require_json_new = require_json_new
         self.tabs_open = not require_json_new
@@ -201,7 +202,7 @@ class _MockCDPServer:
                             "type": "page",
                             "title": "Mock Provider",
                             "url": self.target_url,
-                            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.port}/devtools/page/1",
+                            "webSocketDebuggerUrl": self.debugger_url_override or f"ws://127.0.0.1:{self.port}/devtools/page/1",
                         }
                     ]
                     if self.tabs_open
@@ -222,7 +223,7 @@ class _MockCDPServer:
                     "type": "page",
                     "title": "Mock Provider",
                     "url": self.target_url,
-                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.port}/devtools/page/1",
+                    "webSocketDebuggerUrl": self.debugger_url_override or f"ws://127.0.0.1:{self.port}/devtools/page/1",
                 }).encode("utf-8")
                 resp = (
                     f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"

@@ -327,6 +327,35 @@ function urlCheck(raw, fixture) {
   return u.href;
 }
 
+// The discovery endpoint is a data source, not authority to contact another CDP.
+function checkedDebuggerUrl(raw, port) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "ws:" || !["127.0.0.1", "localhost"].includes(u.hostname) ||
+        Number(u.port) !== port || u.username || u.password || u.search || u.hash ||
+        !/^\/devtools\/page\/[A-Za-z0-9_-]+$/.test(u.pathname)) {
+      throw new Error("Invalid debugger endpoint");
+    }
+    u.hostname = "127.0.0.1";
+    return u.href;
+  } catch (_) {
+    fail("Debugger endpoint does not match the approved loopback CDP port", "BROWSER_UNAVAILABLE");
+  }
+}
+
+function matchesTargetUrl(raw, expected) {
+  try {
+    const a = new URL(raw);
+    const b = new URL(expected);
+    if (a.origin !== b.origin || a.username || a.password || a.hash) return false;
+    const normalized = (path) => path.replace(/\/+$/, "") || "/";
+    return (normalized(b.pathname) === "/" || normalized(a.pathname) === normalized(b.pathname)) &&
+      (!b.search || a.search === b.search);
+  } catch (_) {
+    return false;
+  }
+}
+
 class CDP {
   constructor(url) {
     this.url = url;
@@ -456,10 +485,14 @@ async function run(rawArgs) {
 
   const expectedUrl = urlCheck(target.url, fixture);
   const candidateUrls = [expectedUrl];
-  for (const alt of target.fallback_urls || pcfg?.fallback_urls || []) {
-    try {
-      candidateUrls.push(urlCheck(alt, fixture));
-    } catch (_) {}
+  const explicitTarget = new URL(expectedUrl);
+  // An explicit conversation cannot delegate authority to provider-wide fallback URLs.
+  if (explicitTarget.pathname === "/" && !explicitTarget.search) {
+    for (const alt of target.fallback_urls || pcfg?.fallback_urls || []) {
+      try {
+        candidateUrls.push(urlCheck(alt, fixture));
+      } catch (_) {}
+    }
   }
   const sel = target.selectors || {};
   for (const k of ["input", "send", "assistant"]) {
@@ -493,7 +526,7 @@ async function run(rawArgs) {
   const fetchTimer = setTimeout(() => ctrl.abort(), 4000);
   let tabs;
   try {
-    const resp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: ctrl.signal });
+    const resp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: ctrl.signal, redirect: "error" });
     if (!resp.ok) fail("CDP discovery HTTP " + resp.status, "BROWSER_UNAVAILABLE");
     tabs = await resp.json();
   } catch (err) {
@@ -505,12 +538,8 @@ async function run(rawArgs) {
   const matchExactTabs = (tabList) =>
     (Array.isArray(tabList) ? tabList : []).filter(
       (t) =>
-        t.type === "page" &&
-        t.webSocketDebuggerUrl &&
-        candidateUrls.some((u) => {
-          const base = u.split("?")[0].replace(/\/+$/, "");
-          return t.url === u || t.url.startsWith(base);
-        })
+        t && t.type === "page" && typeof t.webSocketDebuggerUrl === "string" &&
+        candidateUrls.some((u) => matchesTargetUrl(t.url, u))
     );
 
   let exactTabs = matchExactTabs(tabs);
@@ -521,7 +550,7 @@ async function run(rawArgs) {
       try {
         const openCtrl = new AbortController();
         const openTimer = setTimeout(() => openCtrl.abort(), 5000);
-        const openResp = await fetch(openEndpoint, { method, signal: openCtrl.signal });
+        const openResp = await fetch(openEndpoint, { method, signal: openCtrl.signal, redirect: "error" });
         clearTimeout(openTimer);
         if (openResp.ok) break;
       } catch (_) {}
@@ -531,7 +560,7 @@ async function run(rawArgs) {
       try {
         const reCtrl = new AbortController();
         const reTimer = setTimeout(() => reCtrl.abort(), 3000);
-        const reResp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: reCtrl.signal });
+        const reResp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: reCtrl.signal, redirect: "error" });
         clearTimeout(reTimer);
         if (reResp.ok) {
           const updatedTabs = await reResp.json();
@@ -545,7 +574,10 @@ async function run(rawArgs) {
     fail("No open browser tab matching " + expectedUrl, "BROWSER_UNAVAILABLE");
   }
 
-  const cdpClient = new CDP(exactTabs[0].webSocketDebuggerUrl);
+  if (exactTabs.length !== 1) {
+    fail("Ambiguous browser target; specify a unique conversation URL", "BROWSER_UNAVAILABLE");
+  }
+  const cdpClient = new CDP(checkedDebuggerUrl(exactTabs[0].webSocketDebuggerUrl, port));
   const startTime = Date.now();
   let modelMeta = {
     selected_model: null,
@@ -593,7 +625,11 @@ async function run(rawArgs) {
     }
 
     if (baseline && baseline.authWall && !baseline.ready) {
-      fail("Target WebUI requires authentication/login at " + (baseline.url || expectedUrl), "AUTHENTICATION_REQUIRED");
+      // Login redirects still fail closed before any composer action.
+      fail("Target WebUI requires authentication/login", "AUTHENTICATION_REQUIRED");
+    }
+    if (baseline && !candidateUrls.some((u) => matchesTargetUrl(baseline.url, u))) {
+      fail("Browser target changed after discovery", "BROWSER_UNAVAILABLE");
     }
     if (!baseline || !baseline.ready) {
       fail("WebUI composer input or send button not ready within timeout (" + sel.input + " / " + sel.send + ")", "SELECTOR_FAILED");

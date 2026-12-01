@@ -12,6 +12,7 @@ const crypto = require("node:crypto");
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_EXTENSION_REQUESTS = 32;
 const EXTENSION_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/[a-z0-9_-]+$/i;
 
 function normalizeLoopbackHost(rawHost) {
@@ -221,6 +222,9 @@ function createRelayServer({
     if (!extConn) {
       return Promise.reject(new Error("Browser extension bridge is not connected to relay"));
     }
+    if (extPending.size >= MAX_PENDING_EXTENSION_REQUESTS) {
+      return Promise.reject(new Error("Extension bridge request budget exceeded"));
+    }
     const reqId = "ext-" + (++extReqSeq);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -377,6 +381,20 @@ function createRelayServer({
       return;
     }
 
+    let tabId = null;
+    if (pageMatch) {
+      try {
+        tabId = decodeURIComponent(pageMatch[1]);
+        if (!/^[1-9][0-9]{0,15}$/.test(tabId) || !Number.isSafeInteger(Number(tabId))) {
+          throw new Error("Invalid tab identifier");
+        }
+      } catch (_) {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+    }
+
     const reqOrigin = req.headers.origin;
     if (pageMatch) {
       if (typeof reqOrigin === "string" && reqOrigin.trim()) {
@@ -449,7 +467,7 @@ function createRelayServer({
           } catch (_) {
             return;
           }
-          if (!msg || !msg.reqId) return;
+          if (extConn !== myConn || !msg || typeof msg.reqId !== "string" || typeof msg.ok !== "boolean") return;
           const waiter = extPending.get(msg.reqId);
           if (!waiter) return;
           extPending.delete(msg.reqId);
@@ -472,7 +490,6 @@ function createRelayServer({
     }
 
     if (pageMatch) {
-      const tabId = decodeURIComponent(pageMatch[1]);
       let clientConn = null;
       clientConn = attachWsDecoder(
         socket,

@@ -10,6 +10,7 @@ import base64
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -25,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.qa.runner import SAFE_ENV_KEYS, redact
+from src.sandbox.win_job_object import JobObject
 from src.sandbox.workdir_guard import validate_workdir
 from src.workers.cli_harness_worker import kill_process_tree
 
@@ -33,6 +36,10 @@ SERVER_NAME_RE = re.compile(r"^[0-9a-zA-Z_-]{2,64}$")
 FORBIDDEN_MARKERS = ("9121", "rea project", "summoningremake")
 REDACTED_SECRET = "***REDACTED***"
 MAX_STDIN_LINE_BYTES = 256 * 1024
+MAX_EXTERNAL_INPUT_BYTES = 2 * 1024 * 1024
+MAX_EXTERNAL_OUTPUT_BYTES = 2 * 1024 * 1024
+MAX_EXTERNAL_CONCURRENT = 8
+_EXTERNAL_SLOTS = threading.BoundedSemaphore(MAX_EXTERNAL_CONCURRENT)
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -124,8 +131,41 @@ def _redact_proxy_obj(val: Any, extra_secrets: Optional[Iterable[str]] = None) -
     if isinstance(val, list):
         return [_redact_proxy_obj(item, extra_secrets) for item in val]
     if isinstance(val, dict):
-        return {k: _redact_proxy_obj(v, extra_secrets) for k, v in val.items()}
+        cleaned = {}
+        for k, v in val.items():
+            safe_key = _redact_proxy_text(k, extra_secrets)
+            if safe_key in cleaned:
+                raise ValueError("External response has conflicting redacted keys")
+            cleaned[safe_key] = _redact_proxy_obj(v, extra_secrets)
+        return cleaned
     return val
+
+
+def _sanitize_external_catalog(tools: Any, extra_secrets: List[str]) -> List[Dict[str, Any]]:
+    """Reject corrupted/secret-bearing tool schemas rather than advertise altered contracts."""
+    if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+        raise ValueError("Invalid external tool catalog")
+    catalog = []
+    seen = set()
+    for tool in tools:
+        name = tool.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name):
+            continue
+        if name in seen:
+            raise ValueError("Duplicate external tool name")
+        seen.add(name)
+        # Do not rewrite the identifier or schema: a changed contract must not be exposed.
+        contract = {k: v for k, v in tool.items() if k != "description"}
+        if _redact_proxy_obj(contract, extra_secrets) != contract:
+            continue
+        if not isinstance(tool.get("inputSchema"), dict):
+            continue
+        if tool["inputSchema"].get("type") != "object":
+            continue
+        entry = dict(tool)
+        entry["description"] = _redact_proxy_text(str(tool.get("description") or ""), extra_secrets)[:500]
+        catalog.append(entry)
+    return catalog
 
 
 def decrypt_env(env: Dict[str, str]) -> Dict[str, str]:
@@ -378,30 +418,92 @@ def _stdio_rpc_exchange(
         proc_env.update({str(k): str(v) for k, v in env.items()})
     proc_env.setdefault("PYTHONUTF8", "1")
 
-    stdin_payload = "".join(json.dumps(req, ensure_ascii=False) + "\n" for req in requests)
-    proc = subprocess.Popen(
-        [resolved_cmd, *args],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=cwd or str(REPO_ROOT),
-        env=proc_env,
-    )
-    try:
-        stdout, stderr = proc.communicate(input=stdin_payload, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
+    stdin_payload = "".join(json.dumps(req, ensure_ascii=False) + "\n" for req in requests).encode("utf-8")
+    if len(stdin_payload) > MAX_EXTERNAL_INPUT_BYTES:
+        raise ValueError("External MCP input budget exceeded")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 3600:
+        raise ValueError("External MCP timeout must be finite and within (0, 3600] seconds")
+    if not _EXTERNAL_SLOTS.acquire(blocking=False):
+        raise RuntimeError("External MCP concurrency budget exceeded")
+    job = JobObject()
+    proc = None
+    threads = []
+    exceeded = threading.Event()
+    io_failed = threading.Event()
+    lock = threading.Lock()
+    chunks = {"stdout": bytearray(), "stderr": bytearray()}
+
+    def read_pipe(pipe, name):
         try:
-            proc.communicate(timeout=2)
-        except Exception:
+            with pipe:
+                while not exceeded.is_set():
+                    block = pipe.read1(8192)
+                    if not block:
+                        return
+                    with lock:
+                        if sum(len(buf) for buf in chunks.values()) + len(block) > MAX_EXTERNAL_OUTPUT_BYTES:
+                            exceeded.set()
+                            return
+                        chunks[name].extend(block)
+        except (OSError, ValueError):
+            io_failed.set()
+
+    def write_pipe(pipe):
+        try:
+            with pipe:
+                pipe.write(stdin_payload)
+                pipe.flush()
+        except BrokenPipeError:
             pass
-        raise TimeoutError(f"External MCP server timed out after {timeout}s")
+        except (OSError, ValueError):
+            io_failed.set()
+
+    assigned = False
+    try:
+        proc = subprocess.Popen(
+            [resolved_cmd, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, cwd=cwd or str(REPO_ROOT), env=proc_env,
+        )
+        assigned = job.assign_pid(proc.pid) if job.available else False
+        threads = [
+            threading.Thread(target=read_pipe, args=(proc.stdout, "stdout"), daemon=True),
+            threading.Thread(target=read_pipe, args=(proc.stderr, "stderr"), daemon=True),
+            threading.Thread(target=write_pipe, args=(proc.stdin,), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None or any(thread.is_alive() for thread in threads):
+            if exceeded.is_set():
+                raise RuntimeError("External MCP output budget exceeded")
+            if io_failed.is_set():
+                raise RuntimeError("External MCP pipe failed")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"External MCP server timed out after {timeout}s")
+            exceeded.wait(0.02)
+        if exceeded.is_set():
+            raise RuntimeError("External MCP output budget exceeded")
+        if io_failed.is_set():
+            raise RuntimeError("External MCP pipe failed")
     finally:
-        if proc.poll() is None:
-            kill_process_tree(proc.pid)
+        try:
+            if proc is not None and proc.poll() is None:
+                if assigned:
+                    job.terminate()
+                else:
+                    kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        finally:
+            job.close()
+            for thread in threads:
+                thread.join(timeout=0.25)
+            _EXTERNAL_SLOTS.release()
+    stdout = chunks["stdout"].decode("utf-8", errors="replace")
+    stderr = chunks["stderr"].decode("utf-8", errors="replace")
 
     responses: List[Dict[str, Any]] = []
     for line in (stdout or "").splitlines():
@@ -445,8 +547,8 @@ def probe_external_mcp(
     except ValueError as exc:
         return {
             "name": name,
-            "command": command,
-            "args": args,
+            "command": _redact_proxy_text(command, extra_secrets),
+            "args": _redact_proxy_obj(args, extra_secrets),
             "enabled": enabled,
             "available": False,
             "executable_path": "",
@@ -473,7 +575,7 @@ def probe_external_mcp(
     }
 
     if not resolved_exe or not live_handshake:
-        return result
+        return _redact_proxy_obj(result, extra_secrets)
 
     requests = [
         {
@@ -501,9 +603,9 @@ def probe_external_mcp(
         init_resp = next((r for r in responses if r.get("id") == 1), None)
         tools_resp = next((r for r in responses if r.get("id") == 2), None)
         if init_resp and "result" in init_resp:
-            result["server_info"] = init_resp["result"].get("serverInfo")
+            result["server_info"] = _redact_proxy_obj(init_resp["result"].get("serverInfo"), extra_secrets)
         if tools_resp and "result" in tools_resp:
-            result["tools"] = tools_resp["result"].get("tools", [])
+            result["tools"] = _sanitize_external_catalog(tools_resp["result"].get("tools", []), extra_secrets)
         result["handshake_ok"] = bool(init_resp and "result" in init_resp)
         if not result["handshake_ok"]:
             result["error"] = "No valid JSON-RPC initialize response received"
@@ -511,7 +613,7 @@ def probe_external_mcp(
         result["handshake_ok"] = False
         result["error"] = _redact_proxy_text(str(exc), _extract_secret_env_values(env))
 
-    return result
+    return _redact_proxy_obj(result, extra_secrets)
 
 
 def call_external_mcp_tool(
@@ -663,8 +765,11 @@ class ExternalMCPProxy:
             }
 
         if method == "tools/call":
-            tool_name = str(params.get("name", ""))
-            args = params.get("arguments", {}) or {}
+            tool_name = params.get("name")
+            raw_args = params.get("arguments")
+            if not isinstance(tool_name, str) or not tool_name or (raw_args is not None and not isinstance(raw_args, dict)):
+                return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Invalid tool name or arguments object"}}
+            args = raw_args or {}
             try:
                 if tool_name == "proxy_list_servers":
                     payload = {"servers": self.registry.list_servers(), "presets": BUILTIN_PRESETS}

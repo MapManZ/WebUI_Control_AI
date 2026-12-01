@@ -199,3 +199,56 @@ identity and filesystem/network permissions; do not run untrusted registered
 executables. No OS-level isolation, complete secret/DLP scanner, browser exploit
 test, dependency CVE audit, or live model injection resistance is certified.
 The existing real WebUI OAuth and full core regression gates remain open.
+
+## Post-merge security boundary follow-up
+
+Baseline: `f596f1dbfe289565a06f9e4d3301c4a9acc0725a` (main).
+
+Testing used a separate Git worktree, fresh temporary directories, synthetic
+credentials, real local subprocesses, loopback HTTP/WebSocket, and simulated
+browser/CDP targets. No production browser/account, tunnel, or protected
+workspace was used as an attack target. Seven negative cases reproduced on the
+baseline and were repaired: unbounded external output, catalog credential
+disclosure, invalid argument types, malformed relay paths, ambiguous
+conversation-prefix matching, explicit conversation fallback to provider root,
+and debugger URLs pointing to another port.
+
+Hardening:
+- External MCP: combined stdout/stderr budget of 2 MiB, input budget of 2 MiB,
+  at most eight concurrent exchanges per process, finite timeout, and Windows
+  Job Object cleanup where available. Budget violations return errors rather
+  than truncated success. These are local engineering defaults, not an OS
+  sandbox or a system-wide quota.
+- MCP catalog: redact known credentials from metadata (including JSON keys);
+  omit tool contracts that would need secret redaction rather than silently
+  changing schemas; reject duplicate tool names and malformed argument objects.
+  This does not make descriptions, schemas or results trusted instructions.
+- CDP relay: validate tab IDs before WebSocket upgrade, cap in-flight extension
+  requests at 32, and ignore stale bridge responses.
+- Browser worker: bind debugger URL to the discovery loopback port, disallow
+  HTTP redirects during discovery, require exact origin and non-root target
+  path, prohibit provider-wide fallback for explicit conversation targets,
+  reject ambiguous tab selection, and check the observed page URL before
+  composer operations. Login redirect still returns authentication-required
+  without sending a prompt.
+
+Compatibility: explicit targets no longer fall back to provider roots, and
+ambiguous provider tabs require a more specific target. Large MCP responses
+must be paginated or handled with a reviewed budget. Some unusual tool names
+or invalid/secret-bearing schemas will no longer appear in discovery.
+
+Verification: 96 distinct selected tests passed (12 new boundary regressions,
+19 existing post-merge/prompt tests, 3 existing simulated CDP/relay workflow
+tests, and 62 Cross Context extension tests). Initial fixture path assertions
+required temporary directories outside the audited worktree. An intermediate
+login-status compatibility regression was corrected; the three browser workflow
+tests then passed. No full core suite, live WebUI OAuth, actual LLM injection
+resistance, independent dependency/CVE audit or production deployment is certified.
+
+Remaining gates: mandatory authenticated CDP bridge and worker provisioning,
+restricted browser action protocol in place of unrestricted evaluation,
+operator-pinned MCP capabilities and schema provenance, OS identity isolation,
+dashboard operator authentication, continuous target binding (navigation races),
+and actual provider/account acceptance. Loopback, CSRF, redaction and model
+instructions alone are not privilege boundaries. Do not expose these local
+services to untrusted clients.
