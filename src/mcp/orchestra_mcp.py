@@ -302,7 +302,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Registered server name or preset (e.g. 'lnwjud')"},
-                "live_handshake": {"type": "boolean", "description": "Attempt live stdio JSON-RPC initialize + tools/list"},
+                "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],
         },
@@ -1385,9 +1385,11 @@ class OrchestraMCPServer:
             if not srv:
                 raise ValueError(f"External MCP server '{sname}' not found")
             workdir = self.hub_store.settings.get_workdir()["working_directory"]
+            if args.get("live_handshake", False) is not False:
+                raise PermissionError("Live external handshake requires a trusted local operator")
             return probe_approved_external(
                 self.hub_store.external_mcp, srv,
-                live_handshake=args.get("live_handshake", False),
+                live_handshake=False,
                 cwd=workdir,
             )
 

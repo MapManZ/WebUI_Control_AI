@@ -392,3 +392,26 @@ synthetic Node VM, not an installed browser. No production services or
 protected workspace were used. Full per-action coverage, active cancellation,
 OS isolation, native CDP restriction and live account/LLM acceptance remain
 release gates. See SECURITY_SETUP.md for breaking migration details.
+
+## 2026-12-01 — P0 external invocation authority follow-up
+
+- Reproduced: a reviewed external capability could execute a real synthetic
+  stdio tool with no invocation-specific grant. New negative baseline failed.
+- ExternalMCPProxy now requires an exact nested arguments/action_grant
+  envelope and consumes a one-time operator grant before child launch.
+  Registry identity, launch binding/revision, reviewed contract and arguments
+  are bound; no grant is forwarded. Recheck catalog, approval, epoch and
+  expiration before deferred call. Agent-facing live external probes denied.
+- Trusted operator CLI can issue these grants; SECURITY_SETUP.md documents
+  the breaking client migration.
+- Fresh selected regression: 60/60 passed (16 external policy, 7 adversarial,
+  7 action policy/dashboard operator, 7 dashboard UX, 9 prompt security,
+  12 boundary follow-up, 1 restricted browser, 1 Windows fixture).
+  Real synthetic subprocesses, local loopback, deterministic injection
+  simulation and test doubles; no real LLM, production provider or VM.
+- DISM feature query returned error 740 in non-elevated session; P0 OS
+  isolation remains blocked. No production service/profile modified.
+- Residual: no OS identity isolation, no cancellation lock between final
+  policy recheck and transmission, approved child startup has host rights,
+  full per-action coverage, native CDP/live browser and principal binding
+  pending. Full suite and CI not verified. No release-readiness claim.

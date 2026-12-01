@@ -20,9 +20,39 @@ capabilities after such writes; earlier approval files also require reapproval. 
 using OS permissions. Approvals are not binary hashes or signatures, and the
 operator must trust the actual registered process.
 
-Discovery is static and does not run external code. Agent-facing live probes
-and calls require approval. The same subprocess must return the reviewed
-contract before receiving the tool call. Server results remain untrusted data.
+Discovery and agent-facing readiness probes are static and do not run external
+code. Live external handshakes are now restricted to trusted local operator
+workflows (including the authenticated dashboard), not agent MCP probes.
+An approved capability alone does not authorize a call. Configure the same
+trusted ORCHESTRA_ACTION_SIGNING_KEY and runtime ledger for the proxy and the
+operator grant issuer. Never put the key in an external server's registered
+environment. The default proxy runtime is its workspace root's .runtime.
+
+For each exact reviewed call, write a local JSON request (example):
+
+    {"tool":"SERVER__TOOL","arguments":{"message":"reviewed value"}}
+
+From the trusted control-plane workspace, issue a short-lived single-use grant:
+
+    py -3.14 -m src.orchestra.authorize_action --runtime .runtime issue --action external_mcp_call --arguments REVIEWED_EXTERNAL_CALL.json
+
+For non-default registry/workspace/cwd, pass --registry, --workspace-root and
+--external-cwd to match the proxy's trusted startup configuration. The
+--runtime must match its action runtime. Call the advertised SERVER__TOOL
+with an envelope, not the old flat arguments:
+
+    {"arguments":{"message":"reviewed value"},"action_grant":"<operator-issued token>"}
+
+Only the inner arguments are forwarded to the external process. The grant
+binds the registry identity, registration revision and launch binding,
+approved tool contract and exact inner arguments. It is consumed before
+subprocess creation. The same subprocess must return the reviewed catalog;
+registration, capability approval, grant expiration and policy epoch are
+rechecked before the deferred tools/call is released. A failed or interrupted
+attempt requires a fresh grant. Stop/resume invalidates outstanding grants,
+but does not cancel an already dispatched action; a race remains between
+the last recheck and transmission. Approved subprocess startup itself still
+has host OS permissions. Server results remain untrusted data.
 
 ## Authenticated CDP extension relay
 
@@ -89,12 +119,13 @@ digest, epoch and nonce; the SQLite ledger records one-time consumption.
     py -3.14 -m src.orchestra.authorize_action --runtime .runtime stop
     py -3.14 -m src.orchestra.authorize_action --runtime .runtime resume
 
-Stop prevents future active MCP dispatch and invalidates outstanding grants.
-Resume requires newly issued grants. These commands do not kill an already
-dispatched operation. Protect the ledger and signing key by OS access control;
-same-user compromise is not contained by HMAC. Mock/manual packet workflows
-remain available. External MCP calls and other local entry points still have
-their own existing controls; they are not universally per-action grant-gated.
+Stop prevents future grant-gated MCP dispatch and invalidates outstanding grants
+in the matching runtime. Resume requires newly issued grants. These commands
+do not kill an already dispatched operation. Protect the ledger and signing
+key by OS access control; same-user compromise is not contained by HMAC.
+Mock/manual packet workflows remain available. Other local entry points
+and browser sub-actions still have their own existing controls and are not
+universally per-action grant-gated.
 
 Security-related flags must be actual JSON booleans. A CDP job can narrow a
 worker's configured send/open/launch permissions but cannot grant them or
@@ -156,8 +187,8 @@ https://learn.microsoft.com/en-us/windows/security/application-security/applicat
 
 ## Residual risks
 
-Action grants cover active MCP dispatch, not every sensitive operation or
-browser sub-action. Operator and reviewer credentials still need OS identity
+Action grants cover active MCP job dispatch and external proxy tool calls,
+not every sensitive operation or browser sub-action. Operator and reviewer credentials still need OS identity
 separation. Native CDP is trusted-local only. URL rechecks reduce navigation
 races but do not make an atomic browser transaction. An approved external
 executable still runs with its host OS permissions. Live provider/account

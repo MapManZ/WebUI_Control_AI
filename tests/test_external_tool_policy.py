@@ -1,8 +1,10 @@
 """Operator approval regressions against a real local synthetic MCP subprocess."""
 from __future__ import annotations
 import json
+import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,7 +12,7 @@ from unittest.mock import patch
 from src.mcp.proxy_mcp import ExternalMCPProxy
 
 TOOL = {"name": "read_sample", "description": "Read a synthetic sample.",
-        "inputSchema": {"type": "object", "properties": {},
+        "inputSchema": {"type": "object", "properties": {"message": {"type": "string"}},
                         "required": [], "additionalProperties": False},
         "annotations": {"readOnlyHint": True}}
 
@@ -35,12 +37,13 @@ class ExternalPolicyTests(unittest.TestCase):
             "  listed = True; res = {'tools': json.loads(catalog.read_text())}\n"
             " else:\n"
             "  assert listed, 'catalog must be checked in this process'\n"
-            "  marker.write_text('synthetic action')\n"
+            "  marker.write_text(json.dumps(r['params']['arguments']))\n"
             "  res = {'content': [{'type': 'text', 'text': 'sample'}]}\n"
             " print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':res}))\n",
             encoding="utf-8")
-        self.proxy = ExternalMCPProxy(config_path=self.root / "external.json",
-                                      workspace_root=self.root)
+        with patch.dict(os.environ, {"ORCHESTRA_ACTION_SIGNING_KEY": "k" * 43}):
+            self.proxy = ExternalMCPProxy(config_path=self.root / "external.json",
+                                          workspace_root=self.root)
         self.cfg = {"name": "fixture", "command": sys.executable,
                     "args": [str(script), str(self.catalog), str(self.marker)],
                     "enabled": True}
@@ -51,6 +54,12 @@ class ExternalPolicyTests(unittest.TestCase):
             "method": "tools/call", "params": {"name": name,
             "arguments": arguments or {}}})["result"]
 
+    def envelope(self, arguments=None, name="fixture__read_sample"):
+        arguments = {} if arguments is None else arguments
+        claims = self.proxy.reviewed_call_claims(name, arguments)
+        return {"arguments": arguments, "action_grant":
+                self.proxy.action_policy.issue("external_mcp_call", claims)}
+
     def test_unapproved_tools_not_exposed_or_spawned(self):
         with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
             self.assertNotIn("fixture__read_sample", {t["name"] for t in self.proxy.list_all_tools(discover_external=True)})
@@ -58,14 +67,70 @@ class ExternalPolicyTests(unittest.TestCase):
             self.assertTrue(self.call("proxy_probe_server", {"name": "fixture", "live_handshake": True})["isError"])
             spawn.assert_not_called()
 
+    def test_reviewed_capability_alone_cannot_dispatch(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
+            result = self.call()
+            self.assertTrue(result.get("isError", False))
+            self.assertTrue(self.call(arguments={"arguments": {}, "action_grant": "invalid"})["isError"])
+            self.assertTrue(self.call("proxy_probe_server", {"name": "fixture", "live_handshake": True})["isError"])
+            spawn.assert_not_called()
+        self.assertFalse(self.marker.exists())
+
     def test_approved_catalog_static_and_call_succeeds(self):
         self.proxy.policy.approve("fixture", [TOOL])
         with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
             listed = self.proxy.list_all_tools(discover_external=True)
             spawn.assert_not_called()
         self.assertIn("fixture__read_sample", {t["name"] for t in listed})
-        self.assertFalse(self.call().get("isError", False))
+        self.assertFalse(self.call(arguments=self.envelope()).get("isError", False))
         self.assertTrue(self.marker.exists())
+
+    def test_exact_arguments_and_replay_denied_before_spawn(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope({"message": "reviewed"})
+        with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
+            changed = dict(envelope, arguments={"message": "changed"})
+            self.assertTrue(self.call(arguments=changed)["isError"])
+            spawn.assert_not_called()
+        self.assertFalse(self.call(arguments=envelope).get("isError", False))
+        self.assertEqual(json.loads(self.marker.read_text()), {"message": "reviewed"})
+        self.marker.unlink()
+        with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
+            self.assertTrue(self.call(arguments=envelope)["isError"])
+            spawn.assert_not_called()
+        self.assertFalse(self.marker.exists())
+
+    def test_operator_cli_issues_usable_grant(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        reviewed = self.root / "reviewed.json"
+        reviewed.write_text(json.dumps({"tool": "fixture__read_sample", "arguments": {"message": "cli"}}))
+        repo = Path(__file__).resolve().parents[1]
+        env = dict(os.environ, ORCHESTRA_ACTION_SIGNING_KEY="k" * 43)
+        issued = subprocess.run(
+            [sys.executable, "-m", "src.orchestra.authorize_action",
+             "--runtime", str(self.root / ".runtime"), "issue", "--action", "external_mcp_call",
+             "--registry", str(self.proxy.registry.file_path), "--workspace-root", str(self.root),
+             "--arguments", str(reviewed)], cwd=repo, env=env, capture_output=True,
+            text=True, timeout=15, check=True)
+        result = self.call(arguments={"arguments": {"message": "cli"}, "action_grant": issued.stdout.strip()})
+        self.assertFalse(result.get("isError", False), result)
+        self.assertEqual(json.loads(self.marker.read_text()), {"message": "cli"})
+
+    def test_stop_and_registration_revision_invalidate_grants(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope()
+        self.proxy.action_policy.set_stopped(True)
+        with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
+            self.assertTrue(self.call(arguments=envelope)["isError"])
+            self.proxy.action_policy.set_stopped(False)
+            self.assertTrue(self.call(arguments=envelope)["isError"])
+            envelope = self.envelope()
+            self.proxy.registry.register_server(self.cfg)
+            self.proxy.policy.approve("fixture", [TOOL])
+            self.assertTrue(self.call(arguments=envelope)["isError"])
+            spawn.assert_not_called()
+        self.assertFalse(self.marker.exists())
 
     def test_changed_schema_or_description_denies_before_call(self):
         self.proxy.policy.approve("fixture", [TOOL])
@@ -74,30 +139,33 @@ class ExternalPolicyTests(unittest.TestCase):
                        {"inputSchema": {"type": "object"}}):
             with self.subTest(change=change):
                 self.catalog.write_text(json.dumps([dict(TOOL, **change)]), encoding="utf-8")
-                self.assertTrue(self.call()["isError"])
+                self.assertTrue(self.call(arguments=self.envelope())["isError"])
                 self.assertFalse(self.marker.exists())
                 self.assertIn("Read a synthetic sample.", json.dumps(self.proxy.list_all_tools(discover_external=True)))
 
     def test_registry_change_invalidates_approval(self):
         self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope()
         self.proxy.registry.register_server(dict(self.cfg, env={"FIXTURE": "changed"}))
         with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
-            self.assertTrue(self.call()["isError"])
+            self.assertTrue(self.call(arguments=envelope)["isError"])
             self.assertNotIn("fixture__read_sample", {t["name"] for t in self.proxy.list_all_tools(discover_external=True)})
             spawn.assert_not_called()
 
     def test_unapproved_capability_and_extra_argument_denied(self):
         self.proxy.policy.approve("fixture", [TOOL])
         with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
-            self.assertTrue(self.call("fixture__other")["isError"])
-            self.assertTrue(self.call(arguments={"unexpected": "synthetic"})["isError"])
+            envelope = self.envelope()
+            self.assertTrue(self.call("fixture__other", envelope)["isError"])
+            self.assertTrue(self.call(arguments=dict(envelope, arguments={"unexpected": "synthetic"}))["isError"])
             spawn.assert_not_called()
 
     def test_corrupt_approval_fails_closed(self):
         self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope()
         self.proxy.policy.path.write_text("not json", encoding="utf-8")
         with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
-            self.assertTrue(self.call()["isError"])
+            self.assertTrue(self.call(arguments=envelope)["isError"])
             spawn.assert_not_called()
 
     def test_orchestra_agent_probe_cannot_bypass_policy(self):
@@ -105,6 +173,7 @@ class ExternalPolicyTests(unittest.TestCase):
         server = OrchestraMCPServer(hub_store_dir=self.root / "hub",
             workspace_root=self.root, external_mcp_path=self.proxy.registry.file_path,
             settings_db_path=self.root / "settings.db")
+        self.proxy.policy.approve("fixture", [TOOL])
         with patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
             response = server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                 "params": {"name": "orchestra_probe_external_mcp",
@@ -114,24 +183,42 @@ class ExternalPolicyTests(unittest.TestCase):
 
     def test_removed_registration_does_not_revive_approval(self):
         self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope()
         self.assertTrue(self.proxy.registry.remove_server("fixture"))
         self.proxy.registry.register_server(self.cfg)
-        self.assertTrue(self.call().get("isError", False))
+        self.assertTrue(self.call(arguments=envelope).get("isError", False))
         self.assertFalse(self.marker.exists())
 
     def test_restoring_old_configuration_requires_new_approval(self):
         self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope()
         self.proxy.registry.replace_map({"fixture": dict(self.cfg, enabled=False)})
         self.proxy.registry.replace_map({"fixture": self.cfg})
-        self.assertTrue(self.call().get("isError", False))
+        self.assertTrue(self.call(arguments=envelope).get("isError", False))
         self.assertFalse(self.marker.exists())
 
     def test_boolean_and_numeric_contract_values_are_not_equivalent(self):
         self.proxy.policy.approve("fixture", [TOOL])
         self.catalog.write_text(json.dumps([dict(TOOL, annotations={"readOnlyHint": 1})]), encoding="utf-8")
-        self.assertTrue(self.call().get("isError", False))
+        self.assertTrue(self.call(arguments=self.envelope()).get("isError", False))
         self.assertFalse(self.marker.exists())
 
+
+    def test_stop_during_catalog_handshake_blocks_dispatch(self):
+        from src.mcp import proxy_mcp
+        self.proxy.policy.approve("fixture", [TOOL])
+        original = proxy_mcp._sanitize_external_catalog
+
+        def stop_after_live_catalog(tools, secrets):
+            result = original(tools, secrets)
+            if any(frame.function == "verify_contract" for frame in __import__("inspect").stack()):
+                self.proxy.action_policy.set_stopped(True)
+            return result
+
+        with patch.object(proxy_mcp, "_sanitize_external_catalog", side_effect=stop_after_live_catalog):
+            result = self.call(arguments=self.envelope())
+        self.assertTrue(result.get("isError", False))
+        self.assertFalse(self.marker.exists())
 
     def test_revocation_during_catalog_handshake_blocks_dispatch(self):
         from src.mcp import proxy_mcp
@@ -146,6 +233,6 @@ class ExternalPolicyTests(unittest.TestCase):
             return result
 
         with patch.object(proxy_mcp, "_sanitize_external_catalog", side_effect=revoke_after_live_catalog):
-            result = self.call()
+            result = self.call(arguments=self.envelope())
         self.assertTrue(result.get("isError", False))
         self.assertFalse(self.marker.exists())

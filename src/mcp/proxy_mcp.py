@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.orchestra.action_policy import ActionPolicy
 from src.qa.runner import SAFE_ENV_KEYS, redact
 from src.sandbox.win_job_object import JobObject
 from src.sandbox.workdir_guard import validate_workdir
@@ -858,7 +859,7 @@ BUILTIN_PROXY_TOOLS = [
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Registered server name or preset"},
-                "live_handshake": {"type": "boolean", "description": "Perform stdio JSON-RPC initialize + tools/list"},
+                "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],
         },
@@ -874,11 +875,45 @@ class ExternalMCPProxy:
         config_path: Optional[Path] = None,
         workspace_root: Path = REPO_ROOT,
         default_cwd: Optional[str] = None,
+        action_runtime: Optional[Path] = None,
     ):
         self.registry = ExternalMCPRegistry(config_path=config_path, workspace_root=workspace_root)
         self.workspace_root = Path(os.path.realpath(os.path.abspath(str(workspace_root))))
         self.default_cwd = default_cwd or str(self.workspace_root)
         self.policy = ExternalToolPolicy(self.registry, self.default_cwd)
+        self.action_policy = ActionPolicy.for_runtime(
+            action_runtime if action_runtime is not None else self.workspace_root / ".runtime",
+            os.environ.get("ORCHESTRA_ACTION_SIGNING_KEY", ""),
+        )
+
+    def _reviewed_call(self, name: str, arguments: dict):
+        """Resolve the reviewed capability and bind authorization to its current identity."""
+        if not isinstance(name, str) or "__" not in name or not isinstance(arguments, dict):
+            raise ValueError("Invalid external tool request")
+        server_name, remote_tool = name.split("__", 1)
+        srv = self.registry.get_server(server_name)
+        if not srv or not srv.get("enabled", True):
+            raise PermissionError("External server is not enabled and registered")
+        approved = next((t for t in self.policy.approved_tools(srv) if t["name"] == remote_tool), None)
+        if approved is None:
+            raise PermissionError("Tool has no current operator approval")
+        schema = approved["inputSchema"]
+        if schema.get("additionalProperties") is False and set(arguments) - set(schema.get("properties", {})):
+            raise ValueError("Unknown tool arguments")
+        if set(schema.get("required", [])) - set(arguments):
+            raise ValueError("Missing required tool arguments")
+        claims = {
+            "tool": name,
+            "arguments": arguments,
+            "registry": _canonical_digest(os.path.normcase(str(self.registry.file_path.resolve()))),
+            "registration": _server_binding(srv, self.default_cwd),
+            "contract": _canonical_digest(approved),
+        }
+        return srv, approved, claims
+
+    def reviewed_call_claims(self, name: str, arguments: dict) -> dict:
+        """Trusted operator helper; not registered as an MCP tool."""
+        return self._reviewed_call(name, arguments)[2]
 
     def list_all_tools(self, *, discover_external: bool = False, timeout: float = 3.0) -> List[Dict[str, Any]]:
         tools = list(BUILTIN_PROXY_TOOLS)
@@ -896,7 +931,15 @@ class ExternalMCPProxy:
                 forwarded = {
                     "name": f"{srv['name']}__{tname}",
                     "description": f"[{srv['name']}] {raw_desc}".strip()[:520],
-                    "inputSchema": ext_tool.get("inputSchema", {"type": "object", "properties": {}}),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "arguments": ext_tool["inputSchema"],
+                            "action_grant": {"type": "string", "description": "Single-use operator grant for this exact reviewed invocation"},
+                        },
+                        "required": ["arguments", "action_grant"],
+                        "additionalProperties": False,
+                    },
                 }
                 # Preserve advisory MCP semantics, especially mutation/destructive hints.
                 for field in ("annotations", "outputSchema"):
@@ -966,8 +1009,10 @@ class ExternalMCPProxy:
                     srv = self.registry.get_server(sname) or BUILTIN_PRESETS.get(sname)
                     if not srv:
                         raise ValueError(f"External MCP server '{sname}' not found")
+                    if args.get("live_handshake", False) is not False:
+                        raise PermissionError("Live external handshake requires a trusted local operator")
                     probe = probe_approved_external(self.registry, srv,
-                                                     live_handshake=args.get("live_handshake", False),
+                                                     live_handshake=False,
                                                      cwd=self.default_cwd)
                     return {
                         "jsonrpc": "2.0",
@@ -979,19 +1024,12 @@ class ExternalMCPProxy:
                     }
                 if "__" in tool_name:
                     server_name, remote_tool = tool_name.split("__", 1)
-                    srv = self.registry.get_server(server_name)
-                    if not srv:
-                        raise ValueError(f"External MCP server '{server_name}' is not registered")
-                    if not srv.get("enabled", True):
-                        raise ValueError(f"External MCP server '{server_name}' is disabled")
-                    approved = next((t for t in self.policy.approved_tools(srv) if t["name"] == remote_tool), None)
-                    if approved is None:
-                        raise PermissionError("Tool has no current operator approval")
-                    schema = approved["inputSchema"]
-                    if schema.get("additionalProperties") is False and set(args) - set(schema.get("properties", {})):
-                        raise ValueError("Unknown tool arguments")
-                    if set(schema.get("required", [])) - set(args):
-                        raise ValueError("Missing required tool arguments")
+                    if set(args) != {"arguments", "action_grant"} or not isinstance(args["arguments"], dict):
+                        raise PermissionError("External call requires reviewed arguments and an operator action grant")
+                    remote_args = args["arguments"]
+                    srv, approved, claims = self._reviewed_call(tool_name, remote_args)
+                    # Authorize before starting the executable, not only before tools/call.
+                    receipt = self.action_policy.consume("external_mcp_call", claims, args["action_grant"])
                     # Recheck after the catalog handshake, immediately before releasing tools/call.
                     def recheck():
                         current = self.registry.get_server(server_name)
@@ -1000,8 +1038,9 @@ class ExternalMCPProxy:
                         if not any(_canonical_digest(t) == _canonical_digest(approved)
                                    for t in self.policy.approved_tools(current)):
                             raise PermissionError("External tool approval revoked during handshake")
+                        self.action_policy.check_current(receipt)
 
-                    forwarded = call_external_mcp_tool(srv, remote_tool, args, cwd=self.default_cwd,
+                    forwarded = call_external_mcp_tool(srv, remote_tool, remote_args, cwd=self.default_cwd,
                                                        approved_contract=approved, recheck_approval=recheck)
                     return {"jsonrpc": "2.0", "id": msg_id, "result": forwarded}
                 raise ValueError(f"Unknown proxy tool: {tool_name}")

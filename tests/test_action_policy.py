@@ -53,6 +53,21 @@ class ActionPolicyTests(unittest.TestCase):
             self.policy.consume("orchestra_run_job", self.args, token)
         self.policy.consume("orchestra_run_job", self.args, self.policy.issue("orchestra_run_job", self.args))
 
+    def test_receipt_recheck_expiry_and_epoch(self):
+        with patch("src.orchestra.action_policy.time.time", return_value=1000):
+            receipt = self.policy.consume("orchestra_run_job", self.args,
+                self.policy.issue("orchestra_run_job", self.args, ttl=2))
+            self.policy.check_current(receipt)
+        with patch("src.orchestra.action_policy.time.time", return_value=1002):
+            with self.assertRaises(PermissionError):
+                self.policy.check_current(receipt)
+        receipt = self.policy.consume("orchestra_run_job", self.args,
+            self.policy.issue("orchestra_run_job", self.args))
+        self.policy.set_stopped(True)
+        self.policy.set_stopped(False)
+        with self.assertRaises(PermissionError):
+            self.policy.check_current(receipt)
+
     def test_concurrent_replay_only_one_dispatch(self):
         token = self.policy.issue("orchestra_run_job", self.args)
         def attempt():

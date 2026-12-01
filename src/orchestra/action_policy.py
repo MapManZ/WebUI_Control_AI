@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import closing
+from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -35,6 +36,13 @@ def valid_secret(value):
 
 def check_secret(expected, supplied):
     return valid_secret(expected) and valid_secret(supplied) and hmac.compare_digest(expected, supplied)
+
+
+@dataclass(frozen=True)
+class DispatchReceipt:
+    nonce: str
+    epoch: int
+    expires: int
 
 
 class ActionPolicy:
@@ -115,6 +123,25 @@ class ActionPolicy:
                 db.execute("INSERT INTO used_grants VALUES (?, ?)", (claims["nonce"], claims["exp"]))
         except sqlite3.Error:
             raise PermissionError("Action grant already consumed or ledger unavailable") from None
+        return DispatchReceipt(claims["nonce"], claims["epoch"], claims["exp"])
+
+    def check_current(self, receipt: DispatchReceipt):
+        """Recheck a consumed grant at a later dispatch boundary (not a cancellation lock)."""
+        if not isinstance(receipt, DispatchReceipt):
+            raise PermissionError("Missing authorization receipt")
+        try:
+            with closing(sqlite3.connect(self.ledger, timeout=5)) as db, db:
+                self._initialize(db)
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT stopped, epoch FROM policy_control WHERE id=1").fetchone()
+                used = db.execute("SELECT expires FROM used_grants WHERE nonce=?", (receipt.nonce,)).fetchone()
+                now = int(time.time())
+                if ((row and row[0]) or receipt.epoch != (row[1] if row else 0)
+                        or not now < receipt.expires <= now + MAX_TTL
+                        or used != (receipt.expires,)):
+                    raise PermissionError("Action authorization is no longer current")
+        except sqlite3.Error:
+            raise PermissionError("Action authorization ledger unavailable") from None
 
     def set_stopped(self, stopped: bool):
         """Local operator control; does not cancel operations already dispatched."""

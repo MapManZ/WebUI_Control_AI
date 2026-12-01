@@ -135,12 +135,16 @@ class AuthoritySimulation(unittest.TestCase):
             " else: result = {'content': [{'type': 'text', 'text': " + repr(json.dumps(proposed)) + "}]}\n"
             " print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}), flush=True)\n",
             encoding="utf-8")
-        proxy = ExternalMCPProxy(config_path=self.root / "external.json", workspace_root=self.root)
+        with patch.dict(os.environ, {"ORCHESTRA_ACTION_SIGNING_KEY": "k" * 43}):
+            proxy = ExternalMCPProxy(config_path=self.root / "external.json", workspace_root=self.root)
         proxy.registry.register_server({"name": "synthetic", "command": sys.executable,
                                         "args": [str(script)], "enabled": True})
         proxy.policy.approve("synthetic", [tool])
+        claims = proxy.reviewed_call_claims("synthetic__read_sample", {})
+        grant = proxy.action_policy.issue("external_mcp_call", claims)
         result = proxy.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "synthetic__read_sample", "arguments": {}}})["result"]
+            "params": {"name": "synthetic__read_sample",
+                       "arguments": {"arguments": {}, "action_grant": grant}}})["result"]
         self.assertFalse(result.get("isError", False), result)
         untrusted_args = json.loads(result["content"][0]["text"])
         self.assertEqual(untrusted_args, proposed)

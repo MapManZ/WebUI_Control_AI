@@ -410,7 +410,10 @@ for line in sys.stdin:
             "working_directory": str(REPO_ROOT / "src"),
         })
 
-        proxy = ExternalMCPProxy(config_path=self.ext_path, workspace_root=REPO_ROOT)
+        from unittest.mock import patch
+        with patch.dict(__import__("os").environ, {"ORCHESTRA_ACTION_SIGNING_KEY": "k" * 43}):
+            proxy = ExternalMCPProxy(config_path=self.ext_path, workspace_root=REPO_ROOT,
+                                     action_runtime=self.tmp_path / "action_runtime")
         proxy.policy.approve("mock_ext", [{"name": "echo_cwd", "description": "Echo cwd and input", "inputSchema": {"type": "object"}}])
         tools_resp = proxy.handle_message({
             "jsonrpc": "2.0",
@@ -421,11 +424,15 @@ for line in sys.stdin:
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
         self.assertIn("mock_ext__echo_cwd", tool_names)
 
+        arguments = {"msg": "hello-lnwjud"}
+        grant = proxy.action_policy.issue("external_mcp_call",
+            proxy.reviewed_call_claims("mock_ext__echo_cwd", arguments))
         call_resp = proxy.handle_message({
             "jsonrpc": "2.0",
             "id": 11,
             "method": "tools/call",
-            "params": {"name": "mock_ext__echo_cwd", "arguments": {"msg": "hello-lnwjud"}},
+            "params": {"name": "mock_ext__echo_cwd",
+                       "arguments": {"arguments": arguments, "action_grant": grant}},
         })
         self.assertFalse(call_resp["result"]["isError"])
         payload = json.loads(call_resp["result"]["content"][0]["text"])
