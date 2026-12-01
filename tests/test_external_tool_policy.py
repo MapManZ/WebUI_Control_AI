@@ -111,3 +111,41 @@ class ExternalPolicyTests(unittest.TestCase):
                            "arguments": {"name": "fixture", "live_handshake": True}}})
             self.assertTrue(response["result"]["isError"])
             spawn.assert_not_called()
+
+    def test_removed_registration_does_not_revive_approval(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        self.assertTrue(self.proxy.registry.remove_server("fixture"))
+        self.proxy.registry.register_server(self.cfg)
+        self.assertTrue(self.call().get("isError", False))
+        self.assertFalse(self.marker.exists())
+
+    def test_restoring_old_configuration_requires_new_approval(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        self.proxy.registry.replace_map({"fixture": dict(self.cfg, enabled=False)})
+        self.proxy.registry.replace_map({"fixture": self.cfg})
+        self.assertTrue(self.call().get("isError", False))
+        self.assertFalse(self.marker.exists())
+
+    def test_boolean_and_numeric_contract_values_are_not_equivalent(self):
+        self.proxy.policy.approve("fixture", [TOOL])
+        self.catalog.write_text(json.dumps([dict(TOOL, annotations={"readOnlyHint": 1})]), encoding="utf-8")
+        self.assertTrue(self.call().get("isError", False))
+        self.assertFalse(self.marker.exists())
+
+
+    def test_revocation_during_catalog_handshake_blocks_dispatch(self):
+        from src.mcp import proxy_mcp
+        self.proxy.policy.approve("fixture", [TOOL])
+        original = proxy_mcp._sanitize_external_catalog
+
+        def revoke_after_live_catalog(tools, secrets):
+            result = original(tools, secrets)
+            # The gate has read the catalog from the child. Simulate local operator revocation.
+            if any(frame.function == "verify_contract" for frame in __import__("inspect").stack()):
+                self.proxy.policy.path.unlink(missing_ok=True)
+            return result
+
+        with patch.object(proxy_mcp, "_sanitize_external_catalog", side_effect=revoke_after_live_catalog):
+            result = self.call()
+        self.assertTrue(result.get("isError", False))
+        self.assertFalse(self.marker.exists())

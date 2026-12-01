@@ -13,8 +13,10 @@ servers use the local command `py -3.14 -m src.mcp.approve_external --name NAME
 --manifest REVIEWED_TOOLS.json`. The manifest is a JSON array of reviewed
 tool definitions. The approval file beside the registry is local runtime data;
 never commit it. Remove the approval file to invalidate all grants, then
-reapprove only needed servers. Changing effective launch settings invalidates
-the corresponding grant. Restrict access to the registry and approval files
+reapprove only needed servers. Every explicit registry write creates a fresh registration revision and invalidates
+the corresponding grant, even if old settings are restored. Bulk settings
+replacement invalidates grants for all replaced entries. Reapprove the reviewed
+capabilities after such writes; earlier approval files also require reapproval. Restrict access to the registry and approval files
 using OS permissions. Approvals are not binary hashes or signatures, and the
 operator must trust the actual registered process.
 

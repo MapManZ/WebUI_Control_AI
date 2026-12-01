@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import secrets
 import hmac
 from ctypes import wintypes
 import json
@@ -184,6 +185,7 @@ def _server_binding(server: Dict[str, Any], cwd: str) -> str:
         "args": server.get("args", []), "env": server.get("env", {}),
         "cwd": str(Path(server.get("working_directory") or cwd).resolve()),
         "enabled": server.get("enabled", False),
+        "registration_revision": server.get("_registration_revision"),
     })
 
 
@@ -305,6 +307,8 @@ def validate_server_entry(
     if not isinstance(raw, dict):
         raise ValueError(f"Server '{clean_name}' configuration must be a JSON object")
 
+    if type(raw.get("enabled", True)) is not bool:
+        raise ValueError("enabled must be boolean")
     command = str(raw.get("command", "")).strip()
     if not command or "\x00" in command:
         raise ValueError(f"Server '{clean_name}' requires a valid non-empty 'command'")
@@ -405,6 +409,8 @@ class ExternalMCPRegistry:
                         "description": cfg.get("description", ""),
                         "working_directory": cfg.get("working_directory", ""),
                     }
+                    if not redact_secrets:
+                        out[name]["_registration_revision"] = cfg.get("_registration_revision")
             return out
 
     def list_servers(self, redact_secrets: bool = True) -> List[Dict[str, Any]]:
@@ -424,6 +430,8 @@ class ExternalMCPRegistry:
             encrypted_env = encrypt_env(entry["env"], existing_env=existing_env)
             stored = {k: v for k, v in entry.items() if k != "name"}
             stored["env"] = encrypted_env
+            # Every explicit registry write invalidates old grants, even if values are restored.
+            stored["_registration_revision"] = secrets.token_hex(16)
             servers[name] = stored
             self._write_raw(doc)
             ret = dict(entry)
@@ -462,6 +470,7 @@ class ExternalMCPRegistry:
                 enc_env = encrypt_env(cfg.get("env", {}), existing_env=existing_env)
                 item = dict(cfg)
                 item["env"] = enc_env
+                item["_registration_revision"] = secrets.token_hex(16)
                 encrypted_map[name] = item
             self._write_raw({"mcpServers": encrypted_map})
             return self.read_map(redact_secrets=True)
@@ -750,7 +759,8 @@ def probe_approved_external(registry: ExternalMCPRegistry, server: dict, *,
     if live_handshake:
         observed = {tool["name"]: tool for tool in probe.get("tools", [])}
         probe["contract_match"] = bool(probe.get("handshake_ok")) and all(
-            observed.get(tool["name"]) == tool for tool in approved)
+            tool["name"] in observed and _canonical_digest(observed[tool["name"]]) == _canonical_digest(tool)
+            for tool in approved)
     probe["tools"] = approved
     probe["server_info"] = None
     return probe
@@ -764,6 +774,7 @@ def call_external_mcp_tool(
     timeout: float = 15.0,
     cwd: Optional[str] = None,
     approved_contract: Optional[Dict[str, Any]] = None,
+    recheck_approval: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Forward one tool invocation, optionally gating it on the same-process catalog."""
     command = str(server_config.get("command", "")).strip()
@@ -808,8 +819,10 @@ def call_external_mcp_tool(
             tools = _sanitize_external_catalog(listed[0]["result"].get("tools", []),
                                                _extract_secret_env_values(env))
             observed = next((tool for tool in tools if tool["name"] == tool_name), None)
-            if observed != approved_contract:
+            if observed is None or _canonical_digest(observed) != _canonical_digest(approved_contract):
                 raise PermissionError("External tool contract changed or unavailable")
+            if recheck_approval is not None:
+                recheck_approval()
 
         deferred = (call, verify_contract)
 
@@ -979,8 +992,17 @@ class ExternalMCPProxy:
                         raise ValueError("Unknown tool arguments")
                     if set(schema.get("required", [])) - set(args):
                         raise ValueError("Missing required tool arguments")
+                    # Recheck after the catalog handshake, immediately before releasing tools/call.
+                    def recheck():
+                        current = self.registry.get_server(server_name)
+                        if not current or _server_binding(current, self.default_cwd) != _server_binding(srv, self.default_cwd):
+                            raise PermissionError("External server registration changed during handshake")
+                        if not any(_canonical_digest(t) == _canonical_digest(approved)
+                                   for t in self.policy.approved_tools(current)):
+                            raise PermissionError("External tool approval revoked during handshake")
+
                     forwarded = call_external_mcp_tool(srv, remote_tool, args, cwd=self.default_cwd,
-                                                       approved_contract=approved)
+                                                       approved_contract=approved, recheck_approval=recheck)
                     return {"jsonrpc": "2.0", "id": msg_id, "result": forwarded}
                 raise ValueError(f"Unknown proxy tool: {tool_name}")
             except Exception as exc:
