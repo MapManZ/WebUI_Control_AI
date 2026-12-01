@@ -415,3 +415,26 @@ release gates. See SECURITY_SETUP.md for breaking migration details.
   policy recheck and transmission, approved child startup has host rights,
   full per-action coverage, native CDP/live browser and principal binding
   pending. Full suite and CI not verified. No release-readiness claim.
+
+## 2026-12-02 — P0 dispatch, diagnostics and cancellation integrity
+
+- Three negative baseline tests reproduced: MCP diagnostics invoked CLI
+  executables, stop during preflight did not prevent worker start, and
+  cancellation released an active lease without verified cleanup.
+- MCP CLI/doctor discovery is static; doctor no longer contacts browser CDP.
+  Supervisor rechecks grant and lease before worker start; CLI/Node workers
+  recheck at process boundaries. Revocation produces a policy block.
+- MCP-created active browser workers require authenticated extension relay
+  (Python and Node checks); no native CDP auto-launch/fallback. Trusted-local
+  native transport is retained and separately simulated.
+- Active/unreconciled cancellation fails closed, retains the lease, and
+  records CANCELLATION_DEFERRED; queued cancellation still works.
+- Final selected regression, three disjoint groups: 47/47 dispatch/lifecycle,
+  3/3 loopback browser transport, 39/39 external policy/prompt/boundary/fixture;
+  total 89/89. No real provider account, production browser or LLM used.
+  Native compatibility tests use explicitly injected trusted test workers.
+- DISM still returns error 740: OS isolation is not verified.
+- Remaining P0: actual isolated worker backend and credential/ACL separation,
+  atomic dispatch/revocation, verified active process cancellation, complete
+  per-action authorization/principal binding, browser navigation and live
+  acceptance. No full suite or CI assertion; no production release claim.

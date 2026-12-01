@@ -455,7 +455,9 @@ class WebUICDPWorker(WorkerAdapter):
         provider: Optional[str] = None,
         webui_model: Optional[str] = None,
         deepthink: Optional[bool] = None,
+        relay_only: bool = False,
     ):
+        self.relay_only = relay_only is True
         self.cdp_port = cdp_port
         self.manifest_path = manifest_path or (
             REPO_ROOT / "config" / "browser_targets.json"
@@ -469,14 +471,21 @@ class WebUICDPWorker(WorkerAdapter):
         self.default_webui_model = webui_model
         self.default_deepthink = deepthink
 
+    def _probe_targets(self) -> Dict[str, Any]:
+        if self.relay_only and not _cdp_worker_token(self.cdp_port):
+            return {"cdp_available": False, "cdp_mode": "extension_relay",
+                    "error": "Authenticated relay required"}
+        return probe_webui_targets(self.manifest_path, self.cdp_port)
+
     def capabilities(self) -> Dict[str, Any]:
-        probe = probe_webui_targets(self.manifest_path, self.cdp_port)
+        probe = self._probe_targets()
         return {
             "worker_type": "webui_cdp",
             "cdp_port": self.cdp_port,
             "manifest_path": str(self.manifest_path),
             "approve_send": self.approve_send,
-            "auto_launch_browser": self.auto_launch_browser,
+            "relay_only": self.relay_only,
+            "auto_launch_browser": self.auto_launch_browser and not self.relay_only,
             "auto_open_tab": self.auto_open_tab,
             "probe": probe,
             "supported_providers": list(PROVIDERS),
@@ -484,7 +493,8 @@ class WebUICDPWorker(WorkerAdapter):
         }
 
     def cancel(self, attempt_id: str) -> bool:
-        return True
+        # subprocess.run has no owned-process cancellation handle here.
+        return False
 
     def start(
         self,
@@ -570,8 +580,14 @@ class WebUICDPWorker(WorkerAdapter):
 
         # Check if Node and CDP are available (optionally launching side-by-side CDP browser without closing existing browser)
         node_bin = shutil.which("node")
-        probe = probe_webui_targets(self.manifest_path, cdp_port)
-        if approve and auto_launch and not probe.get("cdp_available") and not fixture and probe.get("cdp_mode") != "extension_relay" and not _cdp_worker_token(cdp_port):
+        dispatch_guard = kwargs.get("dispatch_guard")
+        if dispatch_guard is not None:
+            dispatch_guard()
+        probe = self._probe_targets()
+        if (not self.relay_only and approve and auto_launch and not probe.get("cdp_available")
+                and not fixture and probe.get("cdp_mode") != "extension_relay" and not _cdp_worker_token(cdp_port)):
+            if dispatch_guard is not None:
+                dispatch_guard()
             ensure_cdp_browser(
                 cdp_port=cdp_port,
                 mode="side-by-side",
@@ -586,7 +602,9 @@ class WebUICDPWorker(WorkerAdapter):
             and node_bin
             and CDP_SCRIPT_PATH.is_file()
             and self.manifest_path.is_file()
-            and (probe.get("cdp_available") or fixture)
+            and (probe.get("cdp_available") or (fixture and not self.relay_only))
+            and (not self.relay_only or
+                 (probe.get("cdp_mode") == "extension_relay" and bool(_cdp_worker_token(cdp_port))))
         )
 
         if not can_attempt_cdp:
@@ -671,7 +689,11 @@ class WebUICDPWorker(WorkerAdapter):
             cmd.append("--auto-open-tab")
         if fixture:
             cmd.append("--fixture")
+        if self.relay_only:
+            cmd.append("--require-relay")
 
+        if dispatch_guard is not None:
+            dispatch_guard()
         try:
             res = subprocess.run(
                 cmd,

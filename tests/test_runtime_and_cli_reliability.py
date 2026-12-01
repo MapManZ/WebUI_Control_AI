@@ -812,7 +812,9 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
 
                 class _FixtureGlmWorker(orig_cdp_cls_glm):
                     def __init__(self_w, **kw):
-                        super().__init__(manifest_path=manifest_file, **kw)
+                        assert kw.pop("relay_only") is True
+                        # This trusted test double exercises legacy native transport only.
+                        super().__init__(manifest_path=manifest_file, relay_only=False, **kw)
 
                     def start(self_w, job_contract, sandbox_dir, attempt_id, **kw):
                         kw["fixture"] = True
@@ -898,7 +900,9 @@ _signed_fixture_args(server_glm,                             {
 
                 class _FixtureWebUIWorker(orig_cdp_cls):
                     def __init__(self_w, **kw):
-                        super().__init__(manifest_path=manifest_file, **kw)
+                        assert kw.pop("relay_only") is True
+                        # This trusted test double exercises legacy native transport only.
+                        super().__init__(manifest_path=manifest_file, relay_only=False, **kw)
 
                     def start(self_w, job_contract, sandbox_dir, attempt_id, **kw):
                         kw["fixture"] = True
@@ -1169,7 +1173,7 @@ _signed_fixture_args(server,                             {
                     }),
                     encoding="utf-8",
                 )
-                w = WebUICDPWorker(cdp_port=relay_port, manifest_path=manifest_file, approve_send=True)
+                w = WebUICDPWorker(cdp_port=relay_port, manifest_path=manifest_file, approve_send=True, relay_only=True)
                 res = w.start(
                     {
                         "job_id": "webui-relay-1",

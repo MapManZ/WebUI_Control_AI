@@ -50,7 +50,6 @@ from src.workers.cli_harness_worker import (
 from src.workers.mock_worker import MockWorker
 from src.workers.webui_cdp_worker import (
     WebUICDPWorker,
-    probe_webui_targets,
 )
 from src.workers.webui_packet_worker import (
     DEFAULT_ROLES,
@@ -83,7 +82,7 @@ def _validate_job_id(raw_job_id: Any) -> str:
 MCP_TOOLS = [
     {
         "name": "orchestra_doctor",
-        "description": "Probe health and availability of all 4 Local CLIs (Antigravity, OpenCode, Hermes, DSH) and 5 WebUIs (Claude, ChatGPT, Gemini, GLM, DeepSeek).",
+        "description": "Inspect supported CLI executable presence and WebUI configuration without launching processes or contacting browser endpoints.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -162,7 +161,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_probe_cli",
-        "description": "Probe a specific local CLI harness for executable presence, version, and readiness.",
+        "description": "Inspect a supported local CLI harness for executable presence only; no version execution.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -722,10 +721,10 @@ class OrchestraMCPServer:
         if name == "orchestra_doctor":
             harnesses = ("antigravity", "opencode", "hermes", "dsh", "codex")
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-                futures = {h: executor.submit(probe_harness, h) for h in harnesses}
+                futures = {h: executor.submit(probe_harness, h, live=False) for h in harnesses}
                 cli_probes = {h: futures[h].result() for h in harnesses}
-            manifest_path = REPO_ROOT / "config" / "browser_targets.example.json"
-            webui_probe = probe_webui_targets(manifest_path, cdp_port=9222)
+            webui_probe = {"probe_mode": "static", "cdp_available": None,
+                           "ready": None, "error": "Live browser discovery is operator-only"}
             return {
                 "status": "ok",
                 "clis": cli_probes,
@@ -874,7 +873,9 @@ class OrchestraMCPServer:
 
         if name == "orchestra_probe_cli":
             harness = args["harness_name"]
-            return probe_harness(harness)
+            if not isinstance(harness, str) or harness not in _SAFE_CLI_HARNESSES:
+                raise ValueError("Unknown CLI harness")
+            return probe_harness(harness, live=False)
 
         if name == "orchestra_run_job":
             for key in ("require_human_approval", "approve_send", "auto_launch_browser", "auto_open_tab", "read_only", "allow_retry", "deepthink"):
@@ -887,10 +888,14 @@ class OrchestraMCPServer:
             active = wtype in (*_SAFE_CLI_HARNESSES, "cli_harness", "webui_cdp")
             args = dict(args)
             grant = args.pop("action_grant", None)
+            dispatch_guard = None
             if active and args.get("require_human_approval") is not True:
                 if not self._allow_active_execution:
                     raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
-                self._action_policy().consume("orchestra_run_job", args, grant)
+                action_policy = self._action_policy()
+                receipt = action_policy.consume("orchestra_run_job", args, grant)
+                def dispatch_guard():
+                    action_policy.check_current(receipt)
             raw_job_id = args.get("job_id")
             if raw_job_id is None:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -1079,6 +1084,7 @@ class OrchestraMCPServer:
                     approve_send=approve_send,
                     auto_launch_browser=auto_launch_browser,
                     auto_open_tab=auto_open_tab,
+                    relay_only=True,
                 )
             elif wtype == "webui_packet":
                 worker = WebUIPacketWorker()
@@ -1232,6 +1238,7 @@ class OrchestraMCPServer:
                     job_id,
                     worker,
                     source_root=str(sandbox_path) if has_staged else None,
+                    dispatch_guard=dispatch_guard,
                 )
 
                 wr_data: Dict[str, Any] = {}

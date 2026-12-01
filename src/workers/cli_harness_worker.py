@@ -504,12 +504,13 @@ def _validate_safe_argv(argv: List[str], uses_cmd_wrapper: bool = False) -> None
         _validate_safe_arg(str(item), label=f"argv[{idx}]", uses_cmd_wrapper=uses_cmd_wrapper)
 
 
-def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None, *, live: bool = True) -> Dict[str, Any]:
     all_configs = load_harness_config()
     cfg = config or all_configs.get(harness_name)
     if not cfg:
         return {
             "name": harness_name,
+            **({"probe_mode": "static", "ready": None} if not live else {}),
             "available": False,
             "version": "",
             "executable": "",
@@ -529,6 +530,7 @@ def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None) ->
     if not resolved_exe:
         return {
             "name": harness_name,
+            **({"probe_mode": "static", "ready": None} if not live else {}),
             "available": False,
             "version": "",
             "executable": raw_exe,
@@ -537,6 +539,11 @@ def probe_harness(harness_name: str, config: Optional[Dict[str, Any]] = None) ->
         }
 
     is_wrapper = _is_cmd_wrapper(resolved_exe)
+    if not live:
+        # Presence only: never execute a caller-selected installed binary from discovery.
+        return {"name": harness_name, "available": True, "version": "",
+                "executable": resolved_exe, "is_cmd_wrapper": is_wrapper,
+                "optional": optional, "error": None, "probe_mode": "static", "ready": None}
 
     # Special handling for DSH
     if harness_name == "dsh":
@@ -1348,6 +1355,9 @@ class CLIHarnessWorker(WorkerAdapter):
             )
         goal = raw_goal
 
+        dispatch_guard = kwargs.get("dispatch_guard")
+        if dispatch_guard is not None:
+            dispatch_guard()
         probe = probe_harness(harness_name, harness_cfg)
         cli_version = str(probe.get("version") or "")
         if not probe.get("available"):
@@ -1632,6 +1642,8 @@ class CLIHarnessWorker(WorkerAdapter):
                 ),
             )
 
+        if dispatch_guard is not None:
+            dispatch_guard()
         spawn_t0 = time.monotonic()
         try:
             proc = subprocess.Popen(

@@ -275,7 +275,8 @@ class Supervisor:
     # ------------------------------------------------------------------ run
     def run_job_attempt(self, job_id: str, worker: Any, *, source_root: str | os.PathLike | None = None,
                         include: list[str] | None = None, worker_mode: str | None = None,
-                        owner: str | None = None) -> AttemptOutcome:
+                        owner: str | None = None,
+                        dispatch_guard: Callable[[], None] | None = None) -> AttemptOutcome:
         """One full attempt: lease -> preflight -> worker -> independent QA -> gate -> (ACCEPTED | repair)."""
         self.check_batch_gate(job_id)
         crow = self.db.get_contract_row(job_id)
@@ -284,7 +285,7 @@ class Supervisor:
         lease = self.fsm.acquire_lease(job_id, owner, self.lease_ttl)
         try:
             return self._run_locked(job_id, crow, contract, worker, source_root, include, worker_mode,
-                                    lease.token, lease.generation)
+                                    lease.token, lease.generation, dispatch_guard)
         except StaleLeaseError as exc:
             self.db.append_audit("STALE_WRITER_REJECTED", job_id=job_id, payload={"detail": str(exc)})
             srow = self.db.get_state_row(job_id)
@@ -307,7 +308,8 @@ class Supervisor:
             self.repair.requeue_for_rework(job_id)
         return outcomes
 
-    def _run_locked(self, job_id, crow, contract, worker, source_root, include, worker_mode, tok, gen) -> AttemptOutcome:
+    def _run_locked(self, job_id, crow, contract, worker, source_root, include, worker_mode, tok, gen,
+                    dispatch_guard=None) -> AttemptOutcome:
         attempt_id = self.fsm.create_attempt(job_id, worker_type=type(worker).__name__, lease_token=tok,
                                              lease_generation=gen)
         num = self.db.get_attempt(attempt_id)["attempt_num"]
@@ -387,14 +389,33 @@ class Supervisor:
         self._workers[job_id] = worker
         wr = None
         worker_exc: BaseException | None = None
+        dispatch_denied = False
+
+        def check_dispatch():
+            nonlocal dispatch_denied
+            try:
+                ok, _ = self.fsm.check_lease(job_id, tok, gen)
+                if not ok:
+                    raise PermissionError("Dispatch lease no longer current")
+                dispatch_guard()
+            except (PermissionError, OSError):
+                dispatch_denied = True
+                self.db.append_audit("DISPATCH_AUTHORIZATION_DENIED", job_id=job_id,
+                    attempt_id=attempt_id, payload={"reason": "grant or lease no longer current"})
+                raise PermissionError("Dispatch authorization no longer current") from None
+
         try:
             kwargs = {"mode": worker_mode} if worker_mode else {}
+            if dispatch_guard is not None:
+                check_dispatch()
+                kwargs["dispatch_guard"] = check_dispatch
             wr = worker.start(dict(contract), sandbox.path, attempt_id, **kwargs)
         except SimulatedCrash:
             raise
         except Exception as exc:  # worker blew up -> infra class, never accepted
             worker_exc = exc
-        worker_status = getattr(wr, "status", "EXCEPTION" if worker_exc else "FAILED")
+        worker_status = ("AUTHORIZATION_DENIED" if dispatch_denied else
+                         getattr(wr, "status", "EXCEPTION" if worker_exc else "FAILED"))
         w_out = (getattr(wr, "stdout", "") or "") + "\n" + (getattr(wr, "stderr", "") or "")
         leaked = contains_secret(w_out)
         leak_blocks = leaked and contract.get("disallow_secret_leak", True)
@@ -540,7 +561,8 @@ class Supervisor:
             if leak_blocks:
                 reasons.append("worker output leaked a raw secret (redacted in evidence)")
         fc = classify_failure(worker_status=worker_status, gate=gate, exception=worker_exc,
-                              scope_violation=scope_bad, policy_block=bool(leak_blocks))
+                              scope_violation=scope_bad,
+                              policy_block=bool(leak_blocks or worker_status == "AUTHORIZATION_DENIED"))
         dec = self.repair.apply(job_id, attempt_id, fc, lease_token=tok, lease_generation=gen,
                                 detail={"reasons": reasons[:10], "worker_status": worker_status})
         self.fsm.update_attempt(attempt_id, ended_at=self.db.now_iso())
@@ -584,15 +606,23 @@ class Supervisor:
         return self.reconciler.reconcile(assume_all_stale=assume_all_stale)
 
     def cancel_job(self, job_id: str, actor: str = "operator") -> str:
-        w = self._workers.get(job_id)
-        srow = self.db.get_state_row(job_id)
-        if w is not None and srow["active_attempt_id"]:
-            try:
-                w.cancel(srow["active_attempt_id"])
-            except Exception:
-                pass
-        self.fsm.transition(job_id, fsm.CANCELLED, fence=True, actor=actor)
-        return self.fsm.state(job_id)
+        # A fenced lease is not proof of process termination. Serialize this
+        # check with lease acquisition so a queued job cannot start concurrently.
+        with self.db.transaction():
+            srow = self.db.get_state_row(job_id)
+            if srow is None:
+                raise FSMError(f"unknown job {job_id}")
+            if srow["current_state"] == fsm.CANCELLED:
+                return fsm.CANCELLED
+            if (srow["lease_token"] or srow["current_state"] in fsm.LEASE_HELD_STATES
+                    or srow["current_state"] == fsm.PAUSED_NEEDS_RECONCILIATION):
+                self.db.append_audit("CANCELLATION_DEFERRED", job_id=job_id,
+                    attempt_id=srow["active_attempt_id"],
+                    payload={"actor": actor, "reason": "process cleanup unverified"})
+            else:
+                self.fsm.transition(job_id, fsm.CANCELLED, fence=True, actor=actor)
+                return self.fsm.state(job_id)
+        raise FSMError("Active cancellation requires verified process cleanup; lease retained")
 
     def finalize_handoff(self, job_id: str, next_job_id: str, *, context_density: str = "Unknown") -> dict:
         """ACCEPTED -> generate handoff + NEXT_CONTEXT -> machine-verify against DB -> HANDOFF_VERIFIED."""

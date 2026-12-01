@@ -115,13 +115,34 @@ request. Do not change any other argument or reuse the grant. Tokens expire
 after 120 seconds by default (maximum 300). The runtime path must match the
 server's Supervisor runtime. The grant binds the action, runtime, argument
 digest, epoch and nonce; the SQLite ledger records one-time consumption.
+MCP jobs recheck the consumed grant and current lease after preflight, before
+live CLI version probes and before CLI/Node process creation. A revoked or
+expired grant at those boundaries causes a policy block, not automatic retry.
+These checks do not make subprocess creation atomic with revocation.
+
+Agent-facing orchestra_probe_cli and orchestra_doctor are now static discovery
+only. CLI availability means executable presence; ready is null and version is
+empty. Doctor no longer contacts browser endpoints. Use trusted local operator
+workflows for live diagnostics.
+
+MCP-created active WebUI workers require the authenticated extension relay.
+Provision the worker token and matching auth port; native CDP and native browser
+auto-launch are not available from this MCP dispatch path. Missing relay
+credentials/readiness produce the existing manual-packet fallback.
+The Node worker independently requires the relay credential for this path.
+Trusted local native CDP workflows remain separate.
 
     py -3.14 -m src.orchestra.authorize_action --runtime .runtime stop
     py -3.14 -m src.orchestra.authorize_action --runtime .runtime resume
 
 Stop prevents future grant-gated MCP dispatch and invalidates outstanding grants
 in the matching runtime. Resume requires newly issued grants. These commands
-do not kill an already dispatched operation. Protect the ledger and signing
+do not kill an already dispatched operation. Supervisor cancel_job now
+refuses to report CANCELLED for an active lease or unresolved reconciliation
+state until process cleanup can be verified. The lease is retained and a
+CANCELLATION_DEFERRED audit event is recorded; queued cancellation remains
+available. This is fail-closed status handling, not active-process cancellation.
+Protect the ledger and signing
 key by OS access control; same-user compromise is not contained by HMAC.
 Mock/manual packet workflows remain available. Other local entry points
 and browser sub-actions still have their own existing controls and are not

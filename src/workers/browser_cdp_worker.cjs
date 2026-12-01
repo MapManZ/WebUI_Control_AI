@@ -31,6 +31,7 @@ function parseArgs(argsList) {
     if (!key.startsWith("--")) fail("Invalid option: " + key);
     if (
       key === "--approve-send" ||
+      key === "--require-relay" ||
       key === "--fixture" ||
       key === "--allow-plain-text" ||
       key === "--auto-open-tab" ||
@@ -541,6 +542,9 @@ async function run(rawArgs) {
 
   const authPort = Number(process.env.ORCHESTRA_CDP_AUTH_PORT || 9222);
   const workerToken = port === authPort ? (process.env.ORCHESTRA_CDP_WORKER_TOKEN || "") : "";
+  if (args["--require-relay"] && !workerToken) {
+    fail("Authenticated relay endpoint required", "BROWSER_UNAVAILABLE");
+  }
   const authHeaders = {};
   if (workerToken) {
     if (!/^[A-Za-z0-9_-]{32,128}$/.test(workerToken)) fail("Invalid CDP worker credential", "BROWSER_UNAVAILABLE");
