@@ -550,7 +550,8 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
     def test_read_only_mcp_job_passes_qa_gate_without_writing_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            server = OrchestraMCPServer(hub_store_dir=root / "hub")
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                server = OrchestraMCPServer(hub_store_dir=root / "hub")
             sb_dir = REPO_ROOT / ".runtime" / "sandboxes" / f"test_ro_{int(time.time() * 1000)}"
             probe_ok = {"available": True, "executable": sys.executable, "version": "test-1.0", "is_cmd_wrapper": False}
             mock_proc = MagicMock(pid=12345, returncode=0)
@@ -799,7 +800,8 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     execution_log_dir=str(root / "ev_flash"),
                 )
                 sb_mcp = REPO_ROOT / ".runtime" / "sandboxes" / f"test_glm_mcp_{int(time.time() * 1000)}"
-                server_glm = OrchestraMCPServer(hub_store_dir=root / "hub_glm")
+                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                    server_glm = OrchestraMCPServer(hub_store_dir=root / "hub_glm")
                 from src.mcp import orchestra_mcp as mcp_mod
 
                 orig_cdp_cls_glm = mcp_mod.WebUICDPWorker
@@ -862,7 +864,8 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                server = OrchestraMCPServer(hub_store_dir=root / "hub")
+                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                    server = OrchestraMCPServer(hub_store_dir=root / "hub")
                 manifest_file = root / "manifest_ds.json"
                 manifest_file.write_text(
                     json.dumps({

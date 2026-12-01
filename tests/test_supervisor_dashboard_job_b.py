@@ -174,7 +174,8 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
     def test_run_job_blocks_argon_and_seals_model(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
-            srv = OrchestraMCPServer(hub_store_dir=rt / "webui_hub")
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                srv = OrchestraMCPServer(hub_store_dir=rt / "webui_hub")
             sb = REPO_ROOT / ".runtime" / "sandboxes" / "test_mcp_argon_sb"
             sb.mkdir(parents=True, exist_ok=True)
             try:
@@ -203,7 +204,8 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
     def test_run_job_cli_harness_nontrivial_qa_provenance_and_human_gate(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rt = Path(td) / "rt"
-            srv = OrchestraMCPServer(hub_store_dir=rt / "webui_hub")
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1"}):
+                srv = OrchestraMCPServer(hub_store_dir=rt / "webui_hub")
             sb_base = REPO_ROOT / ".runtime" / "sandboxes" / "test_mcp_cli_qa"
             sb_base.mkdir(parents=True, exist_ok=True)
             try:

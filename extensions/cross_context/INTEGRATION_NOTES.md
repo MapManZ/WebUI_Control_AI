@@ -316,3 +316,43 @@ Source: https://google.github.io/osv.dev/post-v1-querybatch/
 Remaining gates: OS-level isolation, restricted browser action API, independent
 dashboard operator authentication, actual browser and OAuth/account acceptance,
 live LLM injection testing and navigation/dispatch race elimination.
+
+## Adversarial authority simulation
+
+Baseline `55dbbfd` on PR #2. Local synthetic fixtures reproduced three
+negative-test failures: the MCP dispatcher reached active CLI worker
+construction without operator launch permission; a non-boolean send flag
+reached CDP worker construction as true; and a real Node CDP worker sent a
+harmless marker over loopback to a simulated browser despite an invalid
+approval flag. The CLI constructor was instrumented to stop before any real
+CLI execution. No actual browser, provider account or protected project was
+used.
+
+The repair defaults active MCP execution to deny, retains DRAFT submission,
+and adds a trusted process-wide launch opt-in. Job flags use exact boolean
+types and can only narrow CDP worker configuration. A job cannot retarget a
+worker's configured port or enable fixture mode through contract data.
+Retries with changed approved contract or sandbox binding fail closed.
+
+Seven new adversarial tests exercise these controls, including a real
+external stdio fixture emitting an untrusted proposed action, a deterministic
+client submitting it to the MCP dispatcher, and refusal before worker
+construction. The mock retry test reaches a real REWORK_REQUIRED state and
+verifies modified goal, worker, and sandbox are refused before dispatch.
+This is additional defense-in-depth, not proof that the previous retry path
+could bypass the FSM. No live LLM compliance or attack-success rate is
+asserted. Local tests include protected-root fixtures, not actual protected
+projects. See SECURITY_SETUP.md for the migration implications.
+
+Residual risk: an opted-in MCP server still grants broad process-level active
+execution, approved external tools may be misused by an injected model,
+schema pinning does not enforce every JSON Schema keyword, read-only prompt
+mode is not OS confinement, and the browser/OS/dashboard authorization
+gates and live model/account acceptance remain incomplete.
+
+Fresh selected regression: 86/86 distinct tests passed (58 security/core/dashboard
+including the seven new adversarial cases, six CDP/CLI workflow tests, two
+Supervisor MCP policy tests, and 20 cross-transport extension tests).
+The legacy trusted execution fixtures explicitly opt in at server construction;
+negative tests use the default deny policy. This is not a rerun of the full
+272-test selection recorded above or a live provider acceptance test.

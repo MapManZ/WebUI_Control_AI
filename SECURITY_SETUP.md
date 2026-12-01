@@ -62,6 +62,29 @@ Rotate both credentials and restart the relay if a credential is suspected
 exposed. Update the extension options and worker environment together. Real
 browser compatibility and account-level acceptance require operator testing.
 
+## MCP active execution authority
+
+By default, `orchestra_run_job` does not dispatch active CLI or CDP workers
+from MCP callers. Such requests can be submitted as DRAFT with
+`require_human_approval: true` for the existing operator workflow. A caller's
+boolean flags or tool result cannot grant execution authority.
+
+For an intentionally trusted local automation process only, the operator may
+set `ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION=1` before starting the Orchestra MCP
+server. The policy is read at server construction. Do not set this flag on a
+server exposed to untrusted models or clients. The flag is a process-wide
+capability, not independent human approval of each action. The existing
+programmatic provenance remains distinct from human approval. Mock/manual
+packet workflows remain available without this opt-in.
+
+Security-related flags must be actual JSON booleans. A CDP job can narrow a
+worker's configured send/open/launch permissions but cannot grant them or
+change its configured port. Fixture mode is a trusted test-harness option.
+Changed retry contracts (including the worker selection and sandbox binding)
+are rejected before dispatch. Existing jobs created before the new binding
+may require a new reviewed contract for a retry. This does not implement
+automatic requeue from REWORK_REQUIRED.
+
 ## Residual risks
 
 Native Chromium CDP remains a separate trusted-local debugging surface. The

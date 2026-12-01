@@ -510,14 +510,19 @@ class WebUICDPWorker(WorkerAdapter):
         context_id = kwargs.get("context_id", "B")
         role = kwargs.get("role", DEFAULT_ROLES.get(context_id, "Analyst"))
         provider = str(c_dict.get("provider") or kwargs.get("provider") or self.default_provider or "chatgpt").lower()
-        approve = bool(c_dict.get("approve_send", kwargs.get("approve_send", self.approve_send)))
-        cdp_port = int(c_dict.get("cdp_port", kwargs.get("cdp_port", self.cdp_port)))
+        # Job text/metadata can narrow, but never grant, the operator's send permission.
+        approve = self.approve_send is True and c_dict.get("approve_send", kwargs.get("approve_send", True)) is True
+        requested_port = c_dict.get("cdp_port", kwargs.get("cdp_port", self.cdp_port))
+        # A dispatched job cannot retarget a worker to a different local service.
+        approve = approve and type(requested_port) is int and requested_port == self.cdp_port
+        cdp_port = self.cdp_port
         deadline_sec = int(c_dict.get("timeout_seconds", kwargs.get("deadline_seconds", 60)))
-        fixture = bool(c_dict.get("fixture", kwargs.get("fixture", False)))
-        read_only = bool(c_dict.get("read_only", kwargs.get("read_only", False)))
-        allow_plain_text = bool(c_dict.get("allow_plain_text", kwargs.get("allow_plain_text", read_only)))
-        auto_launch = bool(c_dict.get("auto_launch_browser", kwargs.get("auto_launch_browser", self.auto_launch_browser)))
-        auto_open_tab = bool(c_dict.get("auto_open_tab", kwargs.get("auto_open_tab", self.auto_open_tab)))
+        # Fixture mode is a local test harness option, not a contract capability.
+        fixture = kwargs.get("fixture", False) is True
+        read_only = c_dict.get("read_only", kwargs.get("read_only", False)) is True
+        allow_plain_text = c_dict.get("allow_plain_text", kwargs.get("allow_plain_text", read_only)) is True
+        auto_launch = self.auto_launch_browser is True and c_dict.get("auto_launch_browser", kwargs.get("auto_launch_browser", True)) is True
+        auto_open_tab = self.auto_open_tab is True and c_dict.get("auto_open_tab", kwargs.get("auto_open_tab", True)) is True
         explicit_auto_open = ("auto_open_tab" in c_dict) or ("auto_open_tab" in kwargs)
         raw_prompt_arg = c_dict.get("raw_prompt", kwargs.get("raw_prompt"))
         raw_webui_model = (

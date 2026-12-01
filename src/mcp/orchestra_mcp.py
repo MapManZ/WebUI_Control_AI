@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -175,7 +176,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_run_job",
-        "description": "Dispatch a job to a local CLI harness, WebUI adapter, or mock worker inside a sandboxed directory.",
+        "description": "Submit a job to a local worker. Active CLI/CDP execution requires a trusted operator launch policy; otherwise request a DRAFT for operator review.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -234,7 +235,7 @@ MCP_TOOLS = [
                 },
                 "approve_send": {
                     "type": "boolean",
-                    "description": "Explicitly authorize sending prompt via browser CDP when worker_type is webui_cdp",
+                    "description": "Request sending via CDP, subject to trusted operator and worker authorization; does not itself grant permission.",
                 },
                 "cdp_port": {
                     "type": "integer",
@@ -616,6 +617,8 @@ class OrchestraMCPServer:
         external_mcp_path: Optional[Path] = None,
         settings_db_path: Optional[Path] = None,
     ):
+        # This is an operator launch policy, never a caller-provided tool argument.
+        self._allow_active_execution = os.environ.get("ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION") == "1"
         self._hub_store_dir_arg = hub_store_dir
         self.hub_store = HubStore(
             hub_store_dir or DEFAULT_HUB_STORE,
@@ -868,8 +871,16 @@ class OrchestraMCPServer:
             return probe_harness(harness)
 
         if name == "orchestra_run_job":
-            wtype = str(args["worker_type"]).strip().lower()
-            goal = str(args["goal"])
+            for key in ("require_human_approval", "approve_send", "auto_launch_browser", "auto_open_tab", "read_only", "allow_retry", "deepthink"):
+                if key in args and type(args[key]) is not bool:
+                    raise ValueError(f"{key} must be a boolean")
+            if not isinstance(args.get("worker_type"), str) or not isinstance(args.get("goal"), str):
+                raise ValueError("worker_type and goal must be strings")
+            wtype = args["worker_type"].strip().lower()
+            goal = args["goal"]
+            active = wtype in (*_SAFE_CLI_HARNESSES, "cli_harness", "webui_cdp")
+            if active and not self._allow_active_execution and args.get("require_human_approval") is not True:
+                raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
             raw_job_id = args.get("job_id")
             if raw_job_id is None:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -944,7 +955,7 @@ class OrchestraMCPServer:
                 raise ValueError("Invalid cdp_port: must be an integer between 1024 and 65535")
             else:
                 cdp_port = raw_cdp_port
-            if not 1024 <= cdp_port <= 65535 or cdp_port == 9121:
+            if not 1024 <= cdp_port <= 65535 or cdp_port in (8765, 9121, 9122, 19322):
                 raise ValueError(f"Disallowed cdp_port: {cdp_port}")
             auto_launch_browser = bool(args.get("auto_launch_browser", False))
             auto_open_tab = bool(args.get("auto_open_tab", True))
@@ -1019,6 +1030,8 @@ class OrchestraMCPServer:
                 "acceptance_checks": acceptance_checks,
                 "timeout_seconds": timeout,
                 "mock_behavior": args.get("mock_behavior", "pass"),
+                "worker_type": wtype,
+                "mcp_sandbox_binding": hashlib.sha256(os.path.normcase(str(sandbox_path.resolve())).encode("utf-8")).hexdigest(),
                 "approval_provenance": "pending_human_approval" if require_human_approval else "programmatic_mcp",
             }
             if read_only:
@@ -1084,6 +1097,11 @@ class OrchestraMCPServer:
                     trace_prev = _load_runtime_execution_trace(sup.runtime_root, job_id, wr_prev_meta)
 
                     if cur_state == "REWORK_REQUIRED" and args.get("allow_retry") is True:
+                        from src.contracts.validator import compute_contract_sha256
+                        if compute_contract_sha256(contract_meta) != compute_contract_sha256(contract):
+                            raise PermissionError("Retry contract differs from approved contract; submit a new job")
+                        if require_human_approval or (active and not self._allow_active_execution):
+                            raise PermissionError("Retry requires operator execution authority")
                         resuming_rework = True
                     elif cur_state in ("LEASED", "PREFLIGHT_PASSED", "RUNNING", "QA_RUNNING", "REVIEWING"):
                         return {
