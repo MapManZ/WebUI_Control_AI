@@ -32,7 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 from src.mcp.proxy_mcp import (
     BUILTIN_PRESETS,
     ExternalMCPRegistry,
-    probe_external_mcp,
+    probe_approved_external,
     redact_env,
     encrypt_env,
 )
@@ -1844,13 +1844,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not math.isfinite(raw_timeout):
                     raise ValueError("timeout must be a finite number")
                 timeout_val = max(1.0, min(3600.0, raw_timeout))
-                probe = probe_external_mcp(
-                    srv,
-                    live_handshake=bool(body.get("live_handshake", False)),
+                probe = probe_approved_external(
+                    self.store.external_mcp, srv,
+                    live_handshake=body.get("live_handshake", False),
                     timeout=timeout_val,
                     cwd=workdir,
                 )
                 self._send_json(200, {"ok": True, "probe": probe})
+            except PermissionError as e:
+                self._send_json(403, {"error": redact(str(e))})
             except Exception as e:
                 self._send_json(400, {"error": redact(str(e))})
             return

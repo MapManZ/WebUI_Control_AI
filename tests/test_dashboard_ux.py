@@ -303,6 +303,14 @@ class TestLnwjudAndExternalMCPIntegration(unittest.TestCase):
         self.assertEqual(probe_res["probe"]["name"], "lnwjud")
         self.assertTrue(probe_res["probe"]["available"], f"Expected npx available on machine: {probe_res}")
 
+        # Even a valid CSRF token cannot grant execution approval.
+        with __import__("unittest.mock", fromlist=["patch"]).patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
+            st_live, err_live = self._request("/api/mcp/external/probe", method="POST",
+                data={"name": "lnwjud", "live_handshake": True})
+            self.assertEqual(st_live, 403)
+            self.assertIn("operator approval", err_live["error"])
+            spawn.assert_not_called()
+
         # Safety block on port 9121 or REA Project
         st_bad, err_bad = self._request(
             "/api/mcp/external",
@@ -402,6 +410,7 @@ for line in sys.stdin:
         })
 
         proxy = ExternalMCPProxy(config_path=self.ext_path, workspace_root=REPO_ROOT)
+        proxy.policy.approve("mock_ext", [{"name": "echo_cwd", "description": "Echo cwd and input", "inputSchema": {"type": "object"}}])
         tools_resp = proxy.handle_message({
             "jsonrpc": "2.0",
             "id": 10,

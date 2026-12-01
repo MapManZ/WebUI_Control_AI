@@ -60,7 +60,7 @@ from src.workers.webui_packet_worker import (
     prompt_for,
     verify_and_import_response,
 )
-from src.mcp.proxy_mcp import BUILTIN_PRESETS, probe_external_mcp
+from src.mcp.proxy_mcp import BUILTIN_PRESETS, probe_approved_external
 from src.webui.dashboard_server import HubStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -1357,9 +1357,9 @@ class OrchestraMCPServer:
             if not srv:
                 raise ValueError(f"External MCP server '{sname}' not found")
             workdir = self.hub_store.settings.get_workdir()["working_directory"]
-            return probe_external_mcp(
-                srv,
-                live_handshake=bool(args.get("live_handshake", False)),
+            return probe_approved_external(
+                self.hub_store.external_mcp, srv,
+                live_handshake=args.get("live_handshake", False),
                 cwd=workdir,
             )
 

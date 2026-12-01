@@ -357,20 +357,27 @@ function matchesTargetUrl(raw, expected) {
 }
 
 class CDP {
-  constructor(url) {
+  constructor(url, workerToken = "", targetUrl = "") {
     this.url = url;
+    this.workerToken = workerToken;
+    this.targetUrl = targetUrl;
     this.ws = null;
     this.seq = 0;
     this.pending = new Map();
   }
 
   async open() {
-    this.ws = new WebSocket(this.url);
+    this.ws = this.workerToken ? new WebSocket(this.url, ["orchestra-cdp-v1", "auth." + this.workerToken]) : new WebSocket(this.url);
     const w = this.ws;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 5000);
       w.addEventListener("open", () => {
         clearTimeout(timer);
+        if (this.workerToken && w.protocol !== "orchestra-cdp-v1") {
+          w.close();
+          reject(new Error("Authenticated CDP protocol required"));
+          return;
+        }
         resolve();
       }, { once: true });
       w.addEventListener("error", (e) => {
@@ -415,7 +422,9 @@ class CDP {
         reject(new Error("CDP command timeout: " + method));
       }, 8000);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const message = { id, method, params };
+      if (this.workerToken) message.expectedUrl = this.targetUrl;
+      this.ws.send(JSON.stringify(message));
     });
   }
 
@@ -510,7 +519,7 @@ async function run(rawArgs) {
 
   const port = Number(args["--cdp-port"] || 9222);
   const deadline = Number(args["--deadline-seconds"] || 60);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) fail("Invalid CDP port: " + port);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || [8765, 9121, 9122, 19322].includes(port)) fail("Invalid CDP port: " + port);
   if (!Number.isInteger(deadline) || deadline < 5 || deadline > 300) fail("Invalid deadline seconds");
 
   const promptFile = args["--prompt-file"];
@@ -521,12 +530,32 @@ async function run(rawArgs) {
     fail("Job ID missing or not correlated with prompt text");
   }
 
+  const authPort = Number(process.env.ORCHESTRA_CDP_AUTH_PORT || 9222);
+  const workerToken = port === authPort ? (process.env.ORCHESTRA_CDP_WORKER_TOKEN || "") : "";
+  const authHeaders = {};
+  if (workerToken) {
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(workerToken)) fail("Invalid CDP worker credential", "BROWSER_UNAVAILABLE");
+    const ctrlVersion = new AbortController();
+    const versionTimer = setTimeout(() => ctrlVersion.abort(), 2000);
+    try {
+      const response = await fetch("http://127.0.0.1:" + port + "/json/version",
+                                   { signal: ctrlVersion.signal, redirect: "error" });
+      const version = response.ok ? await response.json() : {};
+      if (version.mode !== "extension_relay" || version.authentication_required !== true) {
+        fail("Authenticated relay endpoint required", "BROWSER_UNAVAILABLE");
+      }
+    } finally {
+      clearTimeout(versionTimer);
+    }
+    authHeaders["X-Orchestra-Worker-Token"] = workerToken;
+  }
+
   // Query CDP tabs
   const ctrl = new AbortController();
   const fetchTimer = setTimeout(() => ctrl.abort(), 4000);
   let tabs;
   try {
-    const resp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: ctrl.signal, redirect: "error" });
+    const resp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: ctrl.signal, redirect: "error", headers: authHeaders });
     if (!resp.ok) fail("CDP discovery HTTP " + resp.status, "BROWSER_UNAVAILABLE");
     tabs = await resp.json();
   } catch (err) {
@@ -550,7 +579,7 @@ async function run(rawArgs) {
       try {
         const openCtrl = new AbortController();
         const openTimer = setTimeout(() => openCtrl.abort(), 5000);
-        const openResp = await fetch(openEndpoint, { method, signal: openCtrl.signal, redirect: "error" });
+        const openResp = await fetch(openEndpoint, { method, signal: openCtrl.signal, redirect: "error", headers: authHeaders });
         clearTimeout(openTimer);
         if (openResp.ok) break;
       } catch (_) {}
@@ -560,7 +589,7 @@ async function run(rawArgs) {
       try {
         const reCtrl = new AbortController();
         const reTimer = setTimeout(() => reCtrl.abort(), 3000);
-        const reResp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: reCtrl.signal, redirect: "error" });
+        const reResp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: reCtrl.signal, redirect: "error", headers: authHeaders });
         clearTimeout(reTimer);
         if (reResp.ok) {
           const updatedTabs = await reResp.json();
@@ -577,7 +606,7 @@ async function run(rawArgs) {
   if (exactTabs.length !== 1) {
     fail("Ambiguous browser target; specify a unique conversation URL", "BROWSER_UNAVAILABLE");
   }
-  const cdpClient = new CDP(checkedDebuggerUrl(exactTabs[0].webSocketDebuggerUrl, port));
+  const cdpClient = new CDP(checkedDebuggerUrl(exactTabs[0].webSocketDebuggerUrl, port), workerToken, exactTabs[0].url);
   const startTime = Date.now();
   let modelMeta = {
     selected_model: null,

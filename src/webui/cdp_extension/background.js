@@ -1,5 +1,6 @@
 /* Zero-Restart MV3 Bridge Extension for WebUI Control AI. */
-const RELAY_WS_URL = "ws://127.0.0.1:9222/__extension_bridge";
+const AUTH_PROTOCOL = "orchestra-cdp-v1";
+const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const KEEPALIVE_ALARM = "webui_cdp_keepalive";
 const ALLOWED_WEBUI_HOSTS = new Set([
   "chatgpt.com",
@@ -20,7 +21,7 @@ const ALLOWED_CDP_METHODS = new Set([
 function isAllowedWebUiUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || "").trim());
-    if (u.protocol !== "https:") return false;
+    if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
     const hostname = (u.hostname || "").toLowerCase();
     return ALLOWED_WEBUI_HOSTS.has(hostname) || hostname.endsWith(".chatglm.cn");
   } catch (_) {
@@ -29,6 +30,8 @@ function isAllowedWebUiUrl(rawUrl) {
 }
 
 let ws = null;
+let connecting = false;
+let configGeneration = 0;
 let reconnectTimer = null;
 let reconnectDelayMs = 2000;
 const attachedTabs = new Set();
@@ -97,7 +100,8 @@ async function handleAction(action, payload) {
       url: targetUrl,
       active: Boolean(payload && payload.active),
     });
-    const finalTab = await waitForTabComplete(created.id, 4000).catch(() => created);
+    const finalTab = await waitForTabComplete(created.id, 4000);
+    if (!finalTab || !isAllowedWebUiUrl(finalTab.url)) throw new Error("Tab redirected outside WebUI allowlist");
     return {
       id: String(finalTab.id),
       type: "page",
@@ -123,13 +127,23 @@ async function handleAction(action, payload) {
     if (!tab || !isAllowedWebUiUrl(tab.url)) {
       throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
     }
+    if (typeof payload.expectedUrl !== "string" || payload.expectedUrl !== tab.url ||
+        (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+      throw new Error("Browser target binding missing or changed");
+    }
 
     try {
       await ensureAttached(tabId);
+      const current = await chrome.tabs.get(tabId);
+      if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url)) {
+        throw new Error("Browser target changed before CDP operation");
+      }
       const result = await chrome.debugger.sendCommand({ tabId }, method, params);
       return { result: result || {} };
     } catch (dbgErr) {
       if (method === "Input.insertText" && typeof params.text === "string") {
+        const current = await chrome.tabs.get(tabId);
+        if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url)) throw dbgErr;
         const execRes = await chrome.scripting.executeScript({
           target: { tabId },
           world: "MAIN",
@@ -172,61 +186,82 @@ function scheduleReconnect() {
   reconnectDelayMs = Math.min(5000, Math.round(reconnectDelayMs * 1.4));
 }
 
-function connectBridge() {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
+async function connectBridge() {
+  if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return;
+  if (!chrome.storage?.local) return;
+  connecting = true;
+  const generation = configGeneration;
+  let socket;
   try {
-    ws = new WebSocket(RELAY_WS_URL);
+    const config = await chrome.storage.local.get(["bridgeToken", "relayPort"]);
+    const port = Number(config.relayPort || 9222);
+    if (generation !== configGeneration) return;
+    if (!TOKEN_RE.test(config.bridgeToken || "") || !Number.isInteger(port) ||
+        port < 1024 || port > 65535 || [8765, 9121, 9122, 19322].includes(port)) return;
+    socket = new WebSocket(`ws://127.0.0.1:${port}/__extension_bridge`,
+                           [AUTH_PROTOCOL, "auth." + config.bridgeToken]);
+    ws = socket;
   } catch (_) {
     scheduleReconnect();
     return;
+  } finally {
+    connecting = false;
   }
 
-  ws.addEventListener("open", () => {
+  socket.addEventListener("open", () => {
+    if (ws !== socket || socket.protocol !== AUTH_PROTOCOL) {
+      socket.close();
+      return;
+    }
     reconnectDelayMs = 2000;
-    try {
-      ws.send(JSON.stringify({ type: "hello", client: "mv3_extension" }));
-    } catch (_) {}
   });
 
-  ws.addEventListener("message", async (ev) => {
+  socket.addEventListener("message", async (ev) => {
+    if (ws !== socket || socket.protocol !== AUTH_PROTOCOL) return;
     let msg;
     try {
       msg = JSON.parse(String(ev.data || ""));
     } catch (_) {
       return;
     }
-    if (!msg || !msg.reqId) return;
+    if (!msg || typeof msg.reqId !== "string") return;
     try {
       const data = await handleAction(msg.action, msg.payload || {});
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ reqId: msg.reqId, ok: true, data }));
+      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ reqId: msg.reqId, ok: true, data }));
       }
     } catch (err) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            reqId: msg.reqId,
-            ok: false,
-            error: (err && err.message) || String(err || "Unknown extension error"),
-          })
-        );
+      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ reqId: msg.reqId, ok: false,
+          error: (err && err.message) || "Extension action failed" }));
       }
     }
   });
 
-  ws.addEventListener("close", () => {
+  socket.addEventListener("close", () => {
+    if (ws !== socket) return;
     ws = null;
     scheduleReconnect();
   });
 
-  ws.addEventListener("error", () => {
-    try {
-      ws && ws.close();
-    } catch (_) {}
+  socket.addEventListener("error", () => {
+    try { socket.close(); } catch (_) {}
   });
 }
+
+if (chrome.storage?.local?.setAccessLevel) {
+  chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
+}
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== "local" || (!changes.bridgeToken && !changes.relayPort)) return;
+  configGeneration += 1;
+  const previous = ws;
+  ws = null;
+  if (previous) previous.close();
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  scheduleReconnect();
+});
 
 function ensureKeepaliveAlarm() {
   chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });

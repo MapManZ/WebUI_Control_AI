@@ -13,7 +13,8 @@ const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_EXTENSION_REQUESTS = 32;
-const EXTENSION_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/[a-z0-9_-]+$/i;
+const AUTH_PROTOCOL = "orchestra-cdp-v1";
+const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
 function normalizeLoopbackHost(rawHost) {
   const host = String(rawHost || "127.0.0.1").trim();
@@ -37,8 +38,12 @@ function isLoopbackHostHeader(hostHeader) {
   return lowered === "127.0.0.1" || lowered === "localhost" || lowered === "::1";
 }
 
-function isExtensionOrigin(origin) {
-  return typeof origin === "string" && EXTENSION_ORIGIN_RE.test(origin.trim());
+function hasWsToken(req, expected) {
+  const raw = req.headers["sec-websocket-protocol"];
+  if (typeof raw !== "string") return false;
+  const protocols = raw.split(",").map((s) => s.trim());
+  return protocols.length === 2 && protocols[0] === AUTH_PROTOCOL &&
+    constantTimeTokenMatch(protocols[1], "auth." + expected);
 }
 
 function constantTimeTokenMatch(provided, expected) {
@@ -53,7 +58,8 @@ function parseArgs(argv) {
   let port = 9222;
   let host = "127.0.0.1";
   let extensionId = process.env.ORCHESTRA_CDP_EXTENSION_ID || "";
-  let bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN || "";
+  const bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN || "";
+  const workerToken = process.env.ORCHESTRA_CDP_WORKER_TOKEN || "";
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--port" && i + 1 < argv.length) {
       port = Number(argv[++i]);
@@ -61,14 +67,14 @@ function parseArgs(argv) {
       host = String(argv[++i]);
     } else if (argv[i] === "--extension-id" && i + 1 < argv.length) {
       extensionId = String(argv[++i]).trim();
-    } else if (argv[i] === "--bridge-token" && i + 1 < argv.length) {
-      bridgeToken = String(argv[++i]);
+    } else {
+      throw new Error("Unknown relay option (credentials must be supplied in the environment)");
     }
   }
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || [8765, 9121, 9122, 19322].includes(port)) {
     throw new Error("Invalid --port: " + port);
   }
-  return { port, host: normalizeLoopbackHost(host), extensionId, bridgeToken };
+  return { port, host: normalizeLoopbackHost(host), extensionId, bridgeToken, workerToken };
 }
 
 function encodeWsFrame(opcode, payloadBuf) {
@@ -210,10 +216,16 @@ function createRelayServer({
   port = 9222,
   extensionId = process.env.ORCHESTRA_CDP_EXTENSION_ID || "",
   bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN || "",
+  workerToken = process.env.ORCHESTRA_CDP_WORKER_TOKEN || "",
 } = {}) {
   host = normalizeLoopbackHost(host);
   extensionId = String(extensionId || "").trim();
   bridgeToken = String(bridgeToken || "");
+  workerToken = String(workerToken || "");
+  if (!/^[a-p]{32}$/.test(extensionId) || !TOKEN_RE.test(bridgeToken) ||
+      !TOKEN_RE.test(workerToken) || constantTimeTokenMatch(bridgeToken, workerToken)) {
+    throw new Error("CDP relay requires extension ID and distinct valid bridge/worker credentials");
+  }
   let extConn = null;
   let extReqSeq = 0;
   const extPending = new Map();
@@ -285,11 +297,15 @@ function createRelayServer({
         "Protocol-Version": "1.3",
         mode: "extension_relay",
         extension_connected: Boolean(extConn),
-        webSocketDebuggerUrl: `ws://${host}:${boundPort}/__extension_bridge`,
+        authentication_required: true,
       });
       return;
     }
 
+    if (!constantTimeTokenMatch(req.headers["x-orchestra-worker-token"], workerToken)) {
+      writeJson(res, 403, { error: "Forbidden: worker authentication required" });
+      return;
+    }
     if (pathname === "/json/list" || pathname === "/json") {
       if (!extConn) {
         writeJson(res, 200, []);
@@ -372,7 +388,6 @@ function createRelayServer({
     const rawReqUrl = req.url || "/";
     const qIdx = rawReqUrl.indexOf("?");
     const pathname = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl;
-    const rawQuery = qIdx >= 0 ? rawReqUrl.slice(qIdx + 1) : "";
     const isBridge = pathname === "/__extension_bridge";
     const pageMatch = pathname.match(/^\/devtools\/page\/([^/]+)$/);
     if (!isBridge && !pageMatch) {
@@ -395,43 +410,23 @@ function createRelayServer({
       }
     }
 
+    if (qIdx >= 0) {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     const reqOrigin = req.headers.origin;
     if (pageMatch) {
-      if (typeof reqOrigin === "string" && reqOrigin.trim()) {
+      if ((typeof reqOrigin === "string" && reqOrigin.trim()) || !hasWsToken(req, workerToken)) {
         socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;
       }
     } else if (isBridge) {
-      if (typeof reqOrigin === "string" && reqOrigin.trim()) {
-        const cleanOrigin = reqOrigin.trim();
-        if (!isExtensionOrigin(cleanOrigin)) {
-          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-          socket.destroy();
-          return;
-        }
-        if (extensionId && cleanOrigin.toLowerCase() !== `chrome-extension://${extensionId.toLowerCase()}`) {
-          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-          socket.destroy();
-          return;
-        }
-      }
-      if (bridgeToken) {
-        const headerToken = req.headers["x-orchestra-bridge-token"];
-        let queryToken = "";
-        if (rawQuery) {
-          try {
-            queryToken = new URLSearchParams(rawQuery).get("token") || "";
-          } catch (_) {
-            queryToken = "";
-          }
-        }
-        const candidate = typeof headerToken === "string" ? headerToken : queryToken;
-        if (!constantTimeTokenMatch(candidate, bridgeToken)) {
-          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-          socket.destroy();
-          return;
-        }
+      if (reqOrigin !== `chrome-extension://${extensionId}` || !hasWsToken(req, bridgeToken)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
       }
     }
 
@@ -447,7 +442,8 @@ function createRelayServer({
       "HTTP/1.1 101 Switching Protocols\r\n" +
         "Upgrade: websocket\r\n" +
         "Connection: Upgrade\r\n" +
-        `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`
+        `Sec-WebSocket-Accept: ${acceptKey}\r\n` +
+        `Sec-WebSocket-Protocol: ${AUTH_PROTOCOL}\r\n\r\n`
     );
 
     if (isBridge) {
@@ -491,6 +487,7 @@ function createRelayServer({
 
     if (pageMatch) {
       let clientConn = null;
+      let boundTarget = null;
       clientConn = attachWsDecoder(
         socket,
         async (text) => {
@@ -502,8 +499,18 @@ function createRelayServer({
           }
           if (!msg || msg.id === undefined) return;
           try {
+            if (typeof msg.expectedUrl !== "string" || msg.expectedUrl.length > 4096 ||
+                (boundTarget !== null && boundTarget !== msg.expectedUrl)) {
+              throw new Error("Missing or changed browser target binding");
+            }
+            const target = new URL(msg.expectedUrl);
+            if (!["http:", "https:"].includes(target.protocol) || target.username || target.password || target.hash) {
+              throw new Error("Invalid browser target binding");
+            }
+            boundTarget = msg.expectedUrl;
             const out = await sendToExtension("cdp_command", {
               tabId,
+              expectedUrl: boundTarget,
               method: msg.method,
               params: msg.params || {},
             });
@@ -534,8 +541,8 @@ function createRelayServer({
 }
 
 if (require.main === module) {
-  const { host, port, extensionId, bridgeToken } = parseArgs(process.argv.slice(2));
-  const srv = createRelayServer({ host, port, extensionId, bridgeToken });
+  const { host, port, extensionId, bridgeToken, workerToken } = parseArgs(process.argv.slice(2));
+  const srv = createRelayServer({ host, port, extensionId, bridgeToken, workerToken });
   srv.listen(port, host, () => {
     const actualPort = srv.address().port;
     process.stdout.write(

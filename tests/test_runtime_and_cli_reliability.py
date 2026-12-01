@@ -1014,6 +1014,11 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
         assert node_bin is not None
         relay_port = _unused_local_port()
         relay_script = REPO_ROOT / "src" / "workers" / "cdp_extension_relay.cjs"
+        relay_env = {"ORCHESTRA_CDP_EXTENSION_ID": "a"*32, "ORCHESTRA_CDP_BRIDGE_TOKEN": "b"*43,
+                     "ORCHESTRA_CDP_WORKER_TOKEN": "w"*43, "ORCHESTRA_CDP_AUTH_PORT": str(relay_port)}
+        env_patch = patch.dict(os.environ, relay_env)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         relay_proc = subprocess.Popen(
             [node_bin, str(relay_script), "--port", str(relay_port)],
             stdout=subprocess.PIPE,
@@ -1050,6 +1055,8 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Origin: chrome-extension://{relay_env['ORCHESTRA_CDP_EXTENSION_ID']}\r\n"
+                f"Sec-WebSocket-Protocol: orchestra-cdp-v1, auth.{relay_env['ORCHESTRA_CDP_BRIDGE_TOKEN']}\r\n"
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             ).encode("ascii")
             ext_sock.sendall(handshake_req)

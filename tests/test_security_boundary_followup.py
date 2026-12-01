@@ -105,7 +105,7 @@ class TestRelayMalformedPath(unittest.TestCase):
             self.skipTest("Node not installed")
         # Listen on an OS-selected port in a fresh process, not a production relay.
         script = ROOT / "src" / "workers" / "cdp_extension_relay.cjs"
-        driver = "const {createRelayServer}=require(process.argv[1]);const s=createRelayServer();s.listen(0,'127.0.0.1',()=>console.log(s.address().port));"
+        driver = "const {createRelayServer}=require(process.argv[1]);const s=createRelayServer({extensionId:'a'.repeat(32),bridgeToken:'b'.repeat(43),workerToken:'w'.repeat(43)});s.listen(0,'127.0.0.1',()=>console.log(s.address().port));"
         with subprocess.Popen([node, "-e", driver, str(script)],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
             try:
@@ -136,12 +136,12 @@ class TestRelayMalformedPath(unittest.TestCase):
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const {createRelayServer} = require(process.argv[1]);
-const srv = createRelayServer({bridgeToken: 'synthetic-fixture-token'});
+const srv = createRelayServer({extensionId:'a'.repeat(32),bridgeToken:'b'.repeat(43),workerToken:'w'.repeat(43)});
 let bridge;
 const pending = [];
 function request(port) {
   return new Promise((resolve, reject) => {
-    const req = http.get({host: '127.0.0.1', port, path: '/json/list', agent: false}, res => {
+    const req = http.get({host: '127.0.0.1', port, path: '/json/list', agent: false, headers: {'X-Orchestra-Worker-Token':'w'.repeat(43)}}, res => {
       res.resume(); res.on('end', () => resolve(res.statusCode));
     });
     req.setTimeout(3000, () => req.destroy(new Error('fixture timeout')));
@@ -151,7 +151,7 @@ function request(port) {
 (async () => {
   await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
   const port = srv.address().port;
-  bridge = new WebSocket('ws://127.0.0.1:' + port + '/__extension_bridge?token=synthetic-fixture-token');
+  bridge = new WebSocket('ws://127.0.0.1:' + port + '/__extension_bridge', {protocols:['orchestra-cdp-v1','auth.'+'b'.repeat(43)],headers:{Origin:'chrome-extension://'+'a'.repeat(32)}});
   await new Promise((resolve, reject) => {
     bridge.addEventListener('open', resolve, {once: true});
     bridge.addEventListener('error', reject, {once: true});

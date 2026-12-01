@@ -252,3 +252,37 @@ dashboard operator authentication, continuous target binding (navigation races),
 and actual provider/account acceptance. Loopback, CSRF, redaction and model
 instructions alone are not privilege boundaries. Do not expose these local
 services to untrusted clients.
+
+## Operator capability approval and authenticated relay
+
+Follow-up to the post-merge security branch, baseline commit `885fc43`.
+
+- Operator-owned approval manifests default deny; agent discovery is static.
+  Effective registry launch changes invalidate approval. Live probes through
+  proxy, dashboard and Orchestra require approval. Tool calls are deferred
+  until the same subprocess returns the pinned tool contract. Known secrets
+  are still redacted. Approval is not binary integrity or OS confinement.
+- Relay requires separate worker and bridge credentials and a pinned extension
+  ID. Credentials are not URL parameters or command-line arguments. Worker
+  credentials are scoped to the configured port; the Node worker does not
+  inherit the bridge credential. Missing authentication cannot trigger native
+  CDP fallback on the configured relay port. Reserved service ports are
+  rejected. Extension options support local credential provisioning.
+- The authenticated relay binds each page connection to the selected URL,
+  and the extension checks target and pending navigation before dispatch.
+  This is not an atomic browser transaction; navigation races remain possible.
+
+Verification: 113 distinct selected tests passed (47 core/security/dashboard
+tests, three CDP workflow tests, 63 extension tests including migration).
+Seven new capability tests, two new relay-authentication tests and one new
+migration test were added; existing integration fixtures now use explicit
+synthetic approval and credentials. The CDP workflow includes a real local
+relay and simulated extension, not a real installed browser/account.
+No real OAuth credentials, production services or protected workspace were
+used as targets. See SECURITY_SETUP.md for breaking migration steps.
+
+Remaining acceptance: restrict arbitrary Runtime.evaluate to typed actions,
+OS-level filesystem/network isolation, independent dashboard operator
+authentication, dependency CVE audit, native CDP trust, navigation race
+elimination, and real provider/account/LLM injection tests. No complete
+production security certification is asserted.

@@ -60,18 +60,30 @@ def main():
     parser.add_argument("--target", action="append", default=[])
     parser.add_argument("--db", type=Path)
     parser.add_argument("--name", default="cross_context")
-    parser.add_argument("--register", action="store_true",
-                        help="Explicitly add a NEW entry to the local Orchestra registry")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--register", action="store_true",
+                      help="Explicitly add a NEW entry and approve bundled reviewed tools")
+    mode.add_argument("--approve-existing", action="store_true",
+                      help="Approve bundled tools only if the existing launch configuration matches")
     args = parser.parse_args()
     cfg = make_config(args.actor, args.target, db_path=args.db, name=args.name)
-    if args.register:
+    if args.register or args.approve_existing:
         repo = ROOT.parents[1]
         sys.path.insert(0, str(repo))
-        from src.mcp.proxy_mcp import ExternalMCPRegistry
+        from src.mcp.proxy_mcp import ExternalMCPRegistry, ExternalToolPolicy
+        from cross_context_mcp import TOOLS
         registry = ExternalMCPRegistry(workspace_root=repo)
-        if registry.get_server(cfg["name"]) is not None:
-            parser.error("Registry entry already exists; review or remove it explicitly first")
-        cfg = registry.register_server(cfg)
+        existing = registry.get_server(cfg["name"])
+        if args.register:
+            if existing is not None:
+                parser.error("Registry entry already exists; review or remove it explicitly first")
+            cfg = registry.register_server(cfg)
+        else:
+            if existing is None or any(existing.get(key) != cfg[key] for key in
+                    ("name", "command", "args", "env", "working_directory", "enabled")):
+                parser.error("Existing launch configuration differs from the reviewed configuration")
+            cfg = registry.get_server(cfg["name"], redact_secrets=True)
+        ExternalToolPolicy(registry, str(repo)).approve(cfg["name"], TOOLS)
     print(json.dumps(cfg, indent=2))
 
 if __name__ == "__main__":

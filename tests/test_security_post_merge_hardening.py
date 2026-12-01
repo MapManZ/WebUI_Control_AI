@@ -38,6 +38,10 @@ RELAY_SCRIPT = REPO_ROOT / "src" / "workers" / "cdp_extension_relay.cjs"
 EXT_BG_JS = REPO_ROOT / "src" / "webui" / "cdp_extension" / "background.js"
 EXT_MANIFEST = REPO_ROOT / "src" / "webui" / "cdp_extension" / "manifest.json"
 DASHBOARD_JS = REPO_ROOT / "src" / "webui" / "static" / "dashboard.js"
+# Synthetic test credentials, never production values.
+EXTENSION_ID = "a" * 32
+BRIDGE_TOKEN = "b" * 43
+WORKER_TOKEN = "w" * 43
 
 
 def _unused_port() -> int:
@@ -70,6 +74,9 @@ class TestCDPRelayHardening(unittest.TestCase):
         cls.port = _unused_port()
         cls.proc = subprocess.Popen(
             [cls.node_bin, str(RELAY_SCRIPT), "--port", str(cls.port)],
+            env={**os.environ, "ORCHESTRA_CDP_EXTENSION_ID": EXTENSION_ID,
+                 "ORCHESTRA_CDP_BRIDGE_TOKEN": BRIDGE_TOKEN,
+                 "ORCHESTRA_CDP_WORKER_TOKEN": WORKER_TOKEN},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -128,7 +135,7 @@ class TestCDPRelayHardening(unittest.TestCase):
         resp_get_new = _raw_http_exchange(
             "127.0.0.1",
             self.port,
-            f"GET /json/new?https://chatgpt.com/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode(),
+            f"GET /json/new?https://chatgpt.com/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Orchestra-Worker-Token: {WORKER_TOKEN}\r\nConnection: close\r\n\r\n".encode(),
         )
         self.assertTrue(resp_get_new.startswith("HTTP/1.1 405"), resp_get_new)
 
@@ -140,7 +147,7 @@ class TestCDPRelayHardening(unittest.TestCase):
         )
         self.assertTrue(resp_sfs.startswith("HTTP/1.1 403"), resp_sfs)
 
-    def _ws_handshake(self, path: str, *, host: str | None = None, origin: str | None = None) -> str:
+    def _ws_handshake(self, path: str, *, host: str | None = None, origin: str | None = None, token: str | None = None) -> str:
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         lines = [
             f"GET {path} HTTP/1.1",
@@ -152,6 +159,8 @@ class TestCDPRelayHardening(unittest.TestCase):
         ]
         if origin is not None:
             lines.append(f"Origin: {origin}")
+        if token is not None:
+            lines.append(f"Sec-WebSocket-Protocol: orchestra-cdp-v1, auth.{token}")
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         with socket.create_connection(("127.0.0.1", self.port), timeout=3.0) as sock:
             sock.sendall(payload)
@@ -166,12 +175,12 @@ class TestCDPRelayHardening(unittest.TestCase):
     def test_ws_cswsh_origins_rejected_and_valid_bridge_allowed(self) -> None:
         # /devtools/page/* must reject Origin: null, evil origin, AND even localhost browser origins
         for bad_origin in ("null", "https://evil.example", "http://127.0.0.1:8765"):
-            hdrs = self._ws_handshake("/devtools/page/77", origin=bad_origin)
+            hdrs = self._ws_handshake("/devtools/page/77", origin=bad_origin, token=WORKER_TOKEN)
             self.assertTrue(hdrs.startswith("HTTP/1.1 403"), f"origin={bad_origin} got {hdrs!r}")
 
         # /__extension_bridge must reject Origin: null and https:// origins
         for bad_origin in ("null", "https://evil.example", "http://127.0.0.1:8765"):
-            hdrs = self._ws_handshake("/__extension_bridge", origin=bad_origin)
+            hdrs = self._ws_handshake("/__extension_bridge", origin=bad_origin, token=BRIDGE_TOKEN)
             self.assertTrue(hdrs.startswith("HTTP/1.1 403"), f"bridge origin={bad_origin} got {hdrs!r}")
 
         # DNS rebinding Host on WS upgrade must fail
@@ -183,12 +192,43 @@ class TestCDPRelayHardening(unittest.TestCase):
         self.assertTrue(hdrs_404.startswith("HTTP/1.1 404"), hdrs_404)
 
         # Valid extension origin on /__extension_bridge succeeds
-        hdrs_ext = self._ws_handshake("/__extension_bridge", origin="chrome-extension://abcdefghijklmnop")
+        hdrs_ext = self._ws_handshake("/__extension_bridge", origin="chrome-extension://" + EXTENSION_ID, token=BRIDGE_TOKEN)
         self.assertTrue(hdrs_ext.startswith("HTTP/1.1 101"), hdrs_ext)
 
         # Non-browser worker connection (no Origin) on /devtools/page/* succeeds
-        hdrs_worker = self._ws_handshake("/devtools/page/77")
+        hdrs_worker = self._ws_handshake("/devtools/page/77", token=WORKER_TOKEN)
         self.assertTrue(hdrs_worker.startswith("HTTP/1.1 101"), hdrs_worker)
+
+
+    def test_relay_rejects_unprovisioned_credentials(self) -> None:
+        env = dict(os.environ)
+        for key in ("ORCHESTRA_CDP_EXTENSION_ID", "ORCHESTRA_CDP_BRIDGE_TOKEN", "ORCHESTRA_CDP_WORKER_TOKEN"):
+            env.pop(key, None)
+        res = subprocess.run([self.node_bin, str(RELAY_SCRIPT), "--port", str(_unused_port())],
+                             env=env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("requires extension ID", res.stderr)
+
+    def test_distinct_worker_and_bridge_roles(self) -> None:
+        for token in (None, BRIDGE_TOKEN, "x"*43):
+            lines = [f"GET /json/list HTTP/1.1", f"Host: 127.0.0.1:{self.port}", "Connection: close"]
+            if token is not None:
+                lines.append(f"X-Orchestra-Worker-Token: {token}")
+            response = _raw_http_exchange("127.0.0.1", self.port, ("\r\n".join(lines) + "\r\n\r\n").encode())
+            self.assertTrue(response.startswith("HTTP/1.1 403"))
+            self.assertTrue(self._ws_handshake("/devtools/page/77", token=token).startswith("HTTP/1.1 403"))
+        for token in (None, WORKER_TOKEN, "x"*43):
+            self.assertTrue(self._ws_handshake("/__extension_bridge", origin="chrome-extension://"+EXTENSION_ID,
+                                              token=token).startswith("HTTP/1.1 403"))
+        self.assertTrue(self._ws_handshake("/__extension_bridge", origin="chrome-extension://"+"c"*32,
+                                          token=BRIDGE_TOKEN).startswith("HTTP/1.1 403"))
+        self.assertTrue(self._ws_handshake("/__extension_bridge", token=BRIDGE_TOKEN).startswith("HTTP/1.1 403"))
+        response = _raw_http_exchange("127.0.0.1", self.port, (
+            f"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            f"X-Orchestra-Worker-Token: {WORKER_TOKEN}\r\nConnection: close\r\n\r\n").encode())
+        self.assertTrue(response.startswith("HTTP/1.1 200"))
+        self.assertNotIn(WORKER_TOKEN, response)
+        self.assertNotIn(BRIDGE_TOKEN, response)
 
 
 class TestMV3ExtensionHardening(unittest.TestCase):
@@ -283,7 +323,11 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS))}, "utf8"), sandbo
     /Blocked CDP method/
   );
 
-  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, method: "Runtime.evaluate", params: {{ expression: "1+1" }} }});
+  await assert.rejects(
+    () => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/different", method: "Runtime.evaluate", params: {{ expression: "1+1" }} }}),
+    /target binding/
+  );
+  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Runtime.evaluate", params: {{ expression: "1+1" }} }});
   assert.equal(okRes.result.okMethod, "Runtime.evaluate");
   console.log("EXTENSION_SANDBOX_OK");
 }})().catch((err) => {{

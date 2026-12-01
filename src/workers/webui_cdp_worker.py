@@ -14,6 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.qa.runner import SAFE_ENV_KEYS
 from src.workers.base import (
     WorkerAdapter,
     WorkerResult,
@@ -50,6 +51,8 @@ WEBUI_STATUS_SELECTOR_FAILED = "SELECTOR_FAILED"
 WEBUI_STATUS_RESPONSE_TIMEOUT = "RESPONSE_TIMEOUT"
 
 _BRIDGE_CODE_RE = re.compile(r"BROWSER_BRIDGE_FAILED\s*\[([A-Z_]+)\]")
+_CDP_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{32,128}")
+_RESERVED_CDP_PORTS = {8765, 9121, 9122, 19322}
 
 
 def _classify_cdp_error(stderr_text: str, exit_code: Optional[int] = None) -> str:
@@ -89,10 +92,48 @@ def _load_manifest_providers(manifest_path: str | Path) -> Dict[str, Any]:
         return {}
 
 
+def _cdp_worker_token(port: int) -> str:
+    try:
+        auth_port = int(os.environ.get("ORCHESTRA_CDP_AUTH_PORT", "9222"))
+    except ValueError:
+        return ""
+    token = os.environ.get("ORCHESTRA_CDP_WORKER_TOKEN", "")
+    return token if port == auth_port and port not in _RESERVED_CDP_PORTS and _CDP_TOKEN_RE.fullmatch(token) else ""
+
+
+class _NoCDPRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _fetch_cdp_json(url: str, *, method: str = "GET", timeout: float = 3.0) -> Any:
-    req = urllib.request.Request(url, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    target = urllib.parse.urlsplit(url)
+    if target.scheme != "http" or target.hostname != "127.0.0.1" or target.port in _RESERVED_CDP_PORTS:
+        raise ValueError("Invalid local CDP endpoint")
+    headers = {}
+    token = _cdp_worker_token(target.port)
+    if token and target.path != "/json/version":
+        headers["X-Orchestra-Worker-Token"] = token
+    req = urllib.request.Request(url, method=method, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoCDPRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        data = resp.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
+            raise ValueError("CDP discovery response exceeds budget")
+        return json.loads(data.decode("utf-8"))
+
+
+def _cdp_process_env(port: int, *, relay: bool = False) -> Dict[str, str]:
+    allow = {key.casefold() for key in SAFE_ENV_KEYS}
+    env = {key: value for key, value in os.environ.items() if key.casefold() in allow}
+    token = _cdp_worker_token(port)
+    if token:
+        env["ORCHESTRA_CDP_WORKER_TOKEN"] = token
+        env["ORCHESTRA_CDP_AUTH_PORT"] = str(port)
+    if relay:
+        for key in ("ORCHESTRA_CDP_BRIDGE_TOKEN", "ORCHESTRA_CDP_EXTENSION_ID"):
+            env[key] = os.environ.get(key, "")
+    return env
 
 
 def find_chromium_executable() -> Optional[str]:
@@ -140,13 +181,14 @@ def open_cdp_tab(cdp_port: int, target_url: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _spawn_detached(cmd: List[str]) -> subprocess.Popen:
+def _spawn_detached(cmd: List[str], *, env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
     kwargs: Dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
         "shell": False,
+        "env": env,
     }
     if os.name == "nt":
         creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -167,6 +209,8 @@ def ensure_cdp_browser(
     wait_seconds: float = 10.0,
 ) -> Dict[str, Any]:
     """Ensure a CDP endpoint is reachable on *cdp_port* WITHOUT closing the user's running browser."""
+    if type(cdp_port) is not int or not 1024 <= cdp_port <= 65535 or cdp_port in _RESERVED_CDP_PORTS:
+        return {"ok": False, "existing_browser_untouched": True, "error": "Invalid or protected CDP port"}
     eff_manifest = manifest_path or (
         REPO_ROOT / "config" / "browser_targets.json"
         if (REPO_ROOT / "config" / "browser_targets.json").is_file()
@@ -212,6 +256,9 @@ def ensure_cdp_browser(
         }
 
     norm_mode = str(mode or "side-by-side").strip().lower()
+    if probe.get("cdp_mode") == "extension_relay" and not probe.get("cdp_available"):
+        return {"ok": False, "mode": "extension_relay", "already_running": True,
+                "existing_browser_untouched": True, "error": "Relay authentication failed; configure operator credentials", "probe": probe}
     if norm_mode == "probe":
         return {
             "ok": False,
@@ -225,6 +272,13 @@ def ensure_cdp_browser(
         }
 
     if norm_mode == "extension-relay":
+        relay_env = _cdp_process_env(cdp_port, relay=True)
+        if (not _cdp_worker_token(cdp_port) or
+                not _CDP_TOKEN_RE.fullmatch(relay_env.get("ORCHESTRA_CDP_BRIDGE_TOKEN", "")) or
+                relay_env["ORCHESTRA_CDP_BRIDGE_TOKEN"] == _cdp_worker_token(cdp_port) or
+                not re.fullmatch(r"[a-p]{32}", relay_env.get("ORCHESTRA_CDP_EXTENSION_ID", ""))):
+            return {"ok": False, "mode": "extension-relay", "existing_browser_untouched": True,
+                    "error": "Configure distinct relay credentials and the installed extension ID first", "probe": probe}
         node_bin = shutil.which("node")
         if not node_bin or not RELAY_SCRIPT_PATH.is_file():
             return {
@@ -236,7 +290,7 @@ def ensure_cdp_browser(
                 "extension_dir": str(EXTENSION_DIR),
                 "probe": probe,
             }
-        proc = _spawn_detached([node_bin, str(RELAY_SCRIPT_PATH), "--port", str(cdp_port)])
+        proc = _spawn_detached([node_bin, str(RELAY_SCRIPT_PATH), "--port", str(cdp_port)], env=relay_env)
         deadline = time.monotonic() + max(1.0, wait_seconds)
         while time.monotonic() < deadline:
             probe = probe_webui_targets(eff_manifest, cdp_port)
@@ -257,6 +311,9 @@ def ensure_cdp_browser(
             "probe": probe,
         }
 
+    if _cdp_worker_token(cdp_port):
+        return {"ok": False, "mode": "side-by-side", "existing_browser_untouched": True,
+                "error": "Configured authenticated relay port cannot launch native CDP", "probe": probe}
     browser_exe = find_chromium_executable()
     if not browser_exe:
         return {
@@ -280,7 +337,8 @@ def ensure_cdp_browser(
         "--no-default-browser-check",
         *launch_urls,
     ]
-    proc = _spawn_detached(cmd)
+    # Native Chromium never receives relay credentials.
+    proc = _spawn_detached(cmd, env=_cdp_process_env(-1))
     deadline = time.monotonic() + max(2.0, wait_seconds)
     while time.monotonic() < deadline:
         probe = probe_webui_targets(eff_manifest, cdp_port)
@@ -311,29 +369,32 @@ def ensure_cdp_browser(
 
 def probe_webui_targets(manifest_path: str | Path, cdp_port: int = 9222) -> Dict[str, Any]:
     """Probe whether the local browser CDP port is open and identify matching WebUI tabs."""
-    endpoint = f"http://127.0.0.1:{cdp_port}/json/list"
-    try:
-        tabs = _fetch_cdp_json(endpoint, timeout=3.0)
-    except Exception as exc:
-        return {
-            "cdp_available": False,
-            "webui_status": WEBUI_STATUS_BROWSER_UNAVAILABLE,
-            "port": cdp_port,
-            "error": f"Cannot connect to CDP on 127.0.0.1:{cdp_port}: {exc}",
-            "open_tabs": [],
-            "matched_providers": [],
-        }
-
     version_info: Dict[str, Any] = {}
     try:
         v_data = _fetch_cdp_json(f"http://127.0.0.1:{cdp_port}/json/version", timeout=1.5)
         if isinstance(v_data, dict):
             version_info = v_data
     except Exception:
-        version_info = {}
-
+        pass
     cdp_mode = "extension_relay" if version_info.get("mode") == "extension_relay" else "native_cdp"
     extension_connected = version_info.get("extension_connected")
+    endpoint = f"http://127.0.0.1:{cdp_port}/json/list"
+    try:
+        if cdp_mode == "extension_relay" and (not version_info.get("authentication_required") or not _cdp_worker_token(cdp_port)):
+            raise PermissionError("Authenticated relay configuration required")
+        if _cdp_worker_token(cdp_port) and cdp_mode != "extension_relay":
+            raise PermissionError("Configured relay endpoint did not identify as an authenticated relay")
+        tabs = _fetch_cdp_json(endpoint, timeout=3.0)
+    except Exception:
+        return {
+            "cdp_available": False,
+            "cdp_mode": cdp_mode,
+            "webui_status": WEBUI_STATUS_BROWSER_UNAVAILABLE,
+            "port": cdp_port,
+            "error": "CDP unavailable or authentication failed",
+            "open_tabs": [],
+            "matched_providers": [],
+        }
 
     manifest_providers = _load_manifest_providers(manifest_path)
 
@@ -505,7 +566,7 @@ class WebUICDPWorker(WorkerAdapter):
         # Check if Node and CDP are available (optionally launching side-by-side CDP browser without closing existing browser)
         node_bin = shutil.which("node")
         probe = probe_webui_targets(self.manifest_path, cdp_port)
-        if approve and auto_launch and not probe.get("cdp_available") and not fixture:
+        if approve and auto_launch and not probe.get("cdp_available") and not fixture and probe.get("cdp_mode") != "extension_relay" and not _cdp_worker_token(cdp_port):
             ensure_cdp_browser(
                 cdp_port=cdp_port,
                 mode="side-by-side",
@@ -612,6 +673,7 @@ class WebUICDPWorker(WorkerAdapter):
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
+                env=_cdp_process_env(cdp_port),
                 timeout=cdp_deadline + 10,
             )
             duration_ms = int((time.time() - start_time) * 1000)
