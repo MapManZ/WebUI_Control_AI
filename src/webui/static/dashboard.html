@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{CSRF_TOKEN}}">
   <title>WebUI Control AI · Multi-Agent Orchestra</title>
-  <link rel="stylesheet" href="/dashboard.css">
+  <link rel="stylesheet" href="/dashboard.css?v={{ASSET_VERSION}}">
   <script nonce="{{CSP_NONCE}}">
     (function() {
       window.__orchestra_csrf = "{{CSRF_TOKEN}}";
@@ -32,211 +32,223 @@
       };
     })();
   </script>
-  <script src="/dashboard.js" defer></script>
+  <script src="/dashboard.js?v={{ASSET_VERSION}}" defer></script>
 </head>
 <body>
   <div class="app-layout">
-    <aside class="sidebar" title="แถบเมนูด้านข้าง (Sidebar): แสดงสถานะการเชื่อมต่อ, โฟลเดอร์ทำงานปัจจุบัน, ค่าย AI ที่รองรับ, นโยบายโมเดล และประวัติงานล่าสุด" data-tooltip="แถบเมนูด้านข้าง (Sidebar): ศูนย์นำทางและตรวจสอบสถานะระบบทั้งหมด">
+    <aside class="sidebar" aria-label="Sidebar navigation" title="แถบเมนูด้านข้าง (Sidebar): นำทางระหว่างหน้าจอหลัก, ดูโฟลเดอร์ทำงาน และเปิดประวัติงานล่าสุด">
       <div class="brand" title="WebUI Control AI: ระบบประสานงาน Multi-Agent Orchestra เชื่อมต่อ 5 WebUI และ 4 Local CLI" data-tooltip="ศูนย์ควบคุมวงดนตรี AI หลายตัว (Multi-Agent Orchestra)">
-        <span class="brand-logo">◈</span>
+        <span class="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12 12 2"/><circle cx="12" cy="12" r="3"/></svg>
+        </span>
         <div class="brand-text">
           <span class="brand-title">WebUI Control AI</span>
           <span class="brand-sub">Multi-Agent Orchestra</span>
         </div>
       </div>
 
-      <div class="nav-section-title" title="แผงควบคุมหลัก: สลับระหว่างหน้าส่งงาน (Relay Board), เชื่อมต่อ MCP ภายนอก และตั้งค่าระบบ" data-tooltip="แผงควบคุมหลักสำหรับสลับหน้าจอการทำงาน">CONTROL PLANE</div>
+      <div class="nav-section-title">WORKSPACE VIEWS</div>
       <nav class="nav-tabs" aria-label="Dashboard sections">
-        <button type="button" class="nav-pill active" data-tab="relay" title="หน้ากระดานส่งต่อคำสั่ง (Context Relay Board): สร้างใบสั่งงาน Brainstorm ปรับบทบาท/โมเดล และทำงานต่อจากงานเดิม" data-tooltip="กระดานส่งต่อคำสั่ง Brainstorm, Continue Work และคลังอ้างอิง">▦ Context Relay Board</button>
-        <button type="button" class="nav-pill" data-tab="catalog" title="จัดการบทบาท, ผู้ให้บริการ และโมเดล (Roles & Models Studio): เพิ่ม แก้ไข ลบ Roles, Providers, Models และ Team Presets" data-tooltip="เพิ่มและแก้ไข Roles, Providers, Models สำหรับทุกงาน">🎛️ Roles &amp; Models Studio</button>
-        <button type="button" class="nav-pill" data-tab="mcp" title="การเชื่อมต่อ MCP ภายนอก (MCP Integrations): ลงทะเบียน ทดสอบ และจัดการเซิร์ฟเวอร์ MCP เช่น Lnwjud" data-tooltip="เชื่อมต่อและทดสอบ MCP ภายนอก เช่น Lnwjud">🔌 MCP Integrations</button>
-        <button type="button" class="nav-pill" data-tab="settings" title="ตั้งค่าระบบ (Settings): จัดการ Active Working Directory, รายชื่อ MCP ภายนอก และสิทธิ์ Model Policy Overrides" data-tooltip="ตั้งค่าโฟลเดอร์ทำงาน, MCP ภายนอก และนโยบายโมเดล">⚙ Settings</button>
+        <button type="button" class="nav-pill active" data-tab="relay" title="กระดานส่งต่อคำสั่ง (Context Relay Board): สร้างใบสั่งงาน Brainstorm ปรับบทบาทและทำงานต่อจากงานเดิม" data-tooltip="กระดานส่งต่อคำสั่ง Brainstorm และ Continue Work">Context Relay</button>
+        <button type="button" class="nav-pill" data-tab="catalog" title="จัดการบทบาท, ผู้ให้บริการ และโมเดล (Roles &amp; Models Studio): ตั้งค่าคู่ Provider-Model ที่เข้ากันได้" data-tooltip="เพิ่มและแก้ไข Roles, Providers, Models สำหรับทุกงาน">Roles &amp; Models</button>
+        <button type="button" class="nav-pill" data-tab="registry" title="คลังข้อมูลอ้างอิงกลาง (Shared References): จัดเก็บ Skill, Tool, Hook และ Knowledge พร้อมรหัส SHA-256" data-tooltip="คลังเอกสารอ้างอิงกลางพร้อมตรวจสอบ SHA-256">Shared References</button>
+        <button type="button" class="nav-pill" data-tab="mcp" title="การเชื่อมต่อ MCP ภายนอก (MCP Integrations): ลงทะเบียน ทดสอบ และจัดการเซิร์ฟเวอร์ stdio MCP เช่น filesystem และ cross-context" data-tooltip="เชื่อมต่อและทดสอบ External Stdio MCP Servers">MCP Integrations</button>
+        <button type="button" class="nav-pill" data-tab="settings" title="ตั้งค่าระบบ (Settings): จัดการ Active Working Directory, รายชื่อ MCP ภายนอก และ Model Policy Overrides" data-tooltip="ตั้งค่าโฟลเดอร์ทำงาน, MCP ภายนอก และนโยบายโมเดล">Settings</button>
       </nav>
 
-      <div class="nav-section-title" title="โฟลเดอร์ทำงานปัจจุบัน (Active Working Directory): ขอบเขตโฟลเดอร์ที่ Agent และ MCP ใช้งานได้ภายใต้ PathGuard" data-tooltip="โฟลเดอร์ทำงานปัจจุบันที่ผ่านการตรวจสอบ PathGuard แล้ว">ACTIVE WORKING DIRECTORY</div>
-      <div id="sidebar-workdir-box" class="workdir-box" title="Active Working Directory: โฟลเดอร์ทำงานปัจจุบันที่อนุญาตให้ระบบอ่าน/อ้างอิงได้ (เปลี่ยนได้ในแท็บ Settings)" data-tooltip="คลิกเพื่อแก้ไข Active Working Directory ในแท็บ Settings">
+      <div class="nav-section-title" title="โฟลเดอร์ทำงานปัจจุบัน (Active Working Directory): ขอบเขตโฟลเดอร์ที่ Agent และ MCP ใช้งานได้ภายใต้ PathGuard">ACTIVE WORKING DIRECTORY</div>
+      <button id="sidebar-workdir-box" type="button" class="workdir-box" title="Active Working Directory: โฟลเดอร์ทำงานปัจจุบันที่อนุญาตให้ระบบอ่าน/อ้างอิงได้ (คลิกเพื่อไปที่ Settings)" data-tooltip="คลิกเพื่อแก้ไข Active Working Directory ในแท็บ Settings">
         <span class="workdir-label">Active Working Directory</span>
         <code id="sidebar-workdir-path" class="workdir-path">Loading...</code>
-      </div>
+      </button>
 
-      <div class="nav-section-title" title="5 เว็บแชต AI (WebUI) ที่รองรับการสร้างชุดคำสั่ง Prompt แบบเข้ารหัส SHA-256" data-tooltip="เว็บแชต AI ทั้ง 5 ค่ายที่รองรับการส่งชุดคำสั่งแบบ 1-Click Copy">SUPPORTED WEBUI TARGETS</div>
-      <div class="provider-badges">
-        <span class="badge webui-badge claude" title="Claude (claude.ai): เหมาะกับงานวิเคราะห์โครงสร้างและโค้ดที่ต้องการความถูกต้องสูง">Claude</span>
-        <span class="badge webui-badge chatgpt" title="ChatGPT (chatgpt.com): เหมาะกับการตรวจสอบข้อมูล วางแผน และสร้าง Test Case">ChatGPT</span>
-        <span class="badge webui-badge gemini" title="Gemini (gemini.google.com): เหมาะกับงานทบทวนบริบทขนาดใหญ่และตรวจจุดบกพร่อง">Gemini</span>
-        <span class="badge webui-badge glm" title="GLM (chat.z.ai / chatglm.cn): โมเดลทางเลือกสำหรับเปรียบเทียบมุมมอง">GLM</span>
-        <span class="badge webui-badge deepseek" title="DeepSeek (chat.deepseek.com): เด่นด้านการคิดวิเคราะห์เชิงลึก (Deep Thinking)">DeepSeek</span>
-      </div>
-
-      <div class="nav-section-title" title="4 โปรแกรม Agent CLI บนเครื่องที่สั่งรันงานใน Sandbox ได้โดยตรง" data-tooltip="โปรแกรม CLI บนเครื่องที่พร้อมใช้งานร่วมกับ Orchestra">LOCAL AGENT CLIS</div>
-      <div class="provider-badges">
-        <span class="badge cli-badge agy" title="Antigravity CLI (agy-cli.cmd): Agent หลักพร้อมรองรับโปรโตคอล MCP">Antigravity</span>
-        <span class="badge cli-badge opencode" title="OpenCode CLI (opencode-cli.cmd): Agent เขียนโค้ดแบบ Standalone ใน Sandbox">OpenCode</span>
-        <span class="badge cli-badge hermes" title="Hermes CLI (hermes-cli.cmd): รองรับหลายโปรไฟล์และโหมดปลอดภัย">Hermes</span>
-        <span class="badge cli-badge dsh" title="DeepSeek Harness CLI (dsh-cli.cmd): สั่งงาน DeepSeek แบบ Headless บน Windows">DSH</span>
-      </div>
-
-      <div class="nav-section-title" title="กฎการใช้โมเดล 4 ระดับ (Model Tier Policy): แยกโมเดลคนทำงานและโมเดลตรวจรับงานอย่างชัดเจน" data-tooltip="นโยบายแบ่งระดับโมเดล 4 ระดับ (Argon ใช้ตรวจรับเท่านั้น)">MODEL TIER POLICY</div>
-      <div class="provider-badges">
-        <span class="badge model-badge flash" title="Gemini 3.8 Flash: โมเดลคนทำงานหลัก รวดเร็ว ประหยัดโควตา">Gemini 3.8 Flash [Default Worker]</span>
-        <span class="badge model-badge hydrogen" title="Gemini 4 Hydrogen: โมเดลเสริมพลังสำหรับงานคิดวิเคราะห์หลายขั้นตอน">Gemini 4 Hydrogen [Worker]</span>
-        <span class="badge model-badge sonnet" title="Claude Sonnet 5.5: สำรองไว้สำหรับงานสถาปัตยกรรมและความปลอดภัยขั้นสูง">Claude Sonnet 5.5 [Hard Tasks Only]</span>
-        <span class="badge model-badge argon" title="Gemini 4 Argon: สงวนไว้สำหรับตรวจรับงาน (Review) และรวมผล (Merge) เท่านั้น ห้ามใช้เขียนโค้ดทั่วไป">Gemini 4 Argon [Review &amp; Merge Only]</span>
-      </div>
-
-      <div class="nav-section-title" title="ประวัติใบสั่งงานล่าสุด (Recent Jobs): คลิกที่รายการเพื่อเปิดดู Prompt หรือส่งคำตอบย้อนหลัง" data-tooltip="รายการงานล่าสุดใน HubStore คลิกเพื่อเปิดดูรายละเอียด">RECENT JOBS</div>
+      <div class="nav-section-title" title="ประวัติใบสั่งงานล่าสุด (Recent Jobs): คลิกที่รายการเพื่อเปิดดู Prompt หรือส่งคำตอบย้อนหลัง">RECENT JOBS</div>
       <div id="recent-jobs" class="recent-list">
         <span class="empty-hint">Loading jobs...</span>
       </div>
 
-      <div class="sidebar-footer" title="เซิร์ฟเวอร์ทำงานเฉพาะเครื่อง Localhost (127.0.0.1) เท่านั้น ไม่เปิดพอร์ตสู่ภายนอก" data-tooltip="รันบน 127.0.0.1 เท่านั้นเพื่อความปลอดภัยสูงสุด">
-        <span class="status-dot online"></span>
+      <details class="sidebar-capabilities">
+        <summary class="capabilities-summary">System Capabilities · 5 WebUIs · 4 CLIs</summary>
+        <div class="capabilities-body">
+          <div class="cap-group">
+            <span class="cap-label">WebUI Targets</span>
+            <div class="provider-badges">
+              <span class="badge webui-badge claude" title="Claude (claude.ai)">Claude</span>
+              <span class="badge webui-badge chatgpt" title="ChatGPT (chatgpt.com)">ChatGPT</span>
+              <span class="badge webui-badge gemini" title="Gemini (gemini.google.com)">Gemini</span>
+              <span class="badge webui-badge glm" title="GLM (chat.z.ai / chatglm.cn)">GLM</span>
+              <span class="badge webui-badge deepseek" title="DeepSeek (chat.deepseek.com)">DeepSeek</span>
+            </div>
+          </div>
+          <div class="cap-group">
+            <span class="cap-label">Local CLIs</span>
+            <div class="provider-badges">
+              <span class="badge cli-badge agy" title="Antigravity CLI">Antigravity</span>
+              <span class="badge cli-badge opencode" title="OpenCode CLI">OpenCode</span>
+              <span class="badge cli-badge hermes" title="Hermes CLI">Hermes</span>
+              <span class="badge cli-badge dsh" title="DeepSeek Harness CLI">DSH</span>
+            </div>
+          </div>
+          <div class="cap-group">
+            <span class="cap-label">Model Tier Policy</span>
+            <div class="provider-badges">
+              <span class="badge model-badge flash">Flash · Default Worker</span>
+              <span class="badge model-badge hydrogen">Hydrogen · Worker</span>
+              <span class="badge model-badge sonnet">Sonnet 5.5 · Hard Tasks</span>
+              <span class="badge model-badge argon">Argon · Review &amp; Merge Only</span>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="sidebar-footer" title="เซิร์ฟเวอร์ทำงานเฉพาะเครื่อง Localhost (127.0.0.1) เท่านั้น ไม่เปิดพอร์ตสู่ภายนอก">
+        <span class="status-dot online" aria-hidden="true"></span>
         <span>127.0.0.1 LOCAL SECURE</span>
       </div>
     </aside>
 
     <main class="main-content">
       <header class="top-nav">
-        <div class="breadcrumbs" title="แถบนำทางด้านบน (Title Bar): แสดงตำแหน่งหน้าปัจจุบันและ Active Working Directory" data-tooltip="แสดงตำแหน่งหน้าปัจจุบันในระบบ Orchestra">
-          <span>Orchestra</span> / <span>WebUI Control AI</span> / <b id="active-tab-breadcrumb">Relay &amp; Verification Board</b>
+        <div class="breadcrumbs">
+          <span>Orchestra</span> / <span>WebUI Control AI</span> / <b id="active-tab-breadcrumb">Relay, Brainstorm &amp; Verification Board</b>
         </div>
         <div class="top-tags">
-          <span class="pill-tag workdir-pill" title="Active Working Directory: โฟลเดอร์ทำงานปัจจุบันที่ถูกจำกัดสิทธิ์ภายใต้ PathGuard" data-tooltip="โฟลเดอร์ทำงานปัจจุบัน (Active Working Directory)">
-            📁 Active Working Directory: <code id="topbar-workdir-path">Loading...</code>
+          <span class="pill-tag workdir-pill" title="โฟลเดอร์ทำงานปัจจุบัน (Active Working Directory) ภายใต้ PathGuard">
+            Dir: <code id="topbar-workdir-path">Loading...</code>
           </span>
-          <span class="pill-tag" title="ระบบส่งงานภายในขอบเขต Sandbox ป้องกันการเขียนทับไฟล์นอกโครงการหรือโฟลเดอร์ต้องห้าม" data-tooltip="ยืนยันการทำงานแบบ Sandbox ปลอดภัย">SANDBOXED DISPATCH</span>
-          <span class="pill-tag green" title="พร้อมเชื่อมต่อผ่านโปรโตคอล MCP (Model Context Protocol) ทั้ง Orchestra และ External MCP" data-tooltip="MCP พร้อมใช้งานสำหรับทุก Agent">MCP READY</span>
+          <span class="pill-tag" title="ระบบส่งงานภายในขอบเขต Sandbox ป้องกันการเขียนทับไฟล์นอกโครงการ">SANDBOXED DISPATCH</span>
+          <span class="pill-tag green" title="พร้อมเชื่อมต่อผ่านโปรโตคอล MCP">MCP READY</span>
         </div>
       </header>
 
       <div class="content-container">
         <!-- TAB 1: Context Relay Board -->
         <div id="tab-relay" class="tab-panel">
-          <!-- Supervisor CLI Jobs (Orchestra SQLite Engine) -->
-          <section id="supervisor-jobs-section" class="card-panel supervisor-panel" title="รายการงาน Supervisor CLI จากฐานข้อมูล SQLite WAL (.runtime/state/orchestra.db)" data-tooltip="งาน Supervisor CLI จาก orchestra.db พร้อมผลตรวจรับ Gate G0-G5 และสถานะ Handoff">
-            <div class="panel-header">
-              <div>
-                <span class="badge-num">SUPERVISOR CLI / ORCHESTRA SQLITE</span>
-                <h2 title="Supervisor CLI Jobs: งานที่รันผ่าน Supervisor CLI (เช่น Antigravity, OpenCode, Hermes, DSH)" data-tooltip="งานจาก CLI Harness พร้อมผลตรวจรับทางเทคนิคและหลักฐานใน SQLite WAL">
-                  Supervisor CLI Jobs (Orchestra Engine) <span class="tooltip-badge" title="งานที่ประมวลผลผ่าน Supervisor CLI Harness และบันทึกลงใน .runtime/state/orchestra.db">?</span>
-                </h2>
-              </div>
-              <div class="bundle-actions">
+          <!-- Compact Collapsible Supervisor CLI Jobs Drawer -->
+          <details id="supervisor-jobs-drawer" class="card-panel supervisor-drawer">
+            <summary class="supervisor-drawer-summary" title="งาน Supervisor CLI จากฐานข้อมูล SQLite WAL (.runtime/state/orchestra.db)" data-tooltip="คลิกเพื่อกางดูงาน Supervisor CLI และผลตรวจรับ Gate">
+              <div class="drawer-title-group">
+                <h2>Supervisor CLI Jobs</h2>
+                <span class="pill-tag" id="supervisor-count-badge">0 jobs</span>
                 <span class="pill-tag green" id="supervisor-sync-badge">WAL SYNCED</span>
-                <button id="supervisor-refresh-btn" class="btn btn-ghost btn-sm" type="button" title="รีเฟรชรายการงาน Supervisor จาก orchestra.db">↻ Refresh Jobs</button>
               </div>
-            </div>
+              <span class="help-text">คลิกเพื่อดูรายการงาน CLI, หลักฐาน QA และดึงบริบทไปสานต่อ</span>
+            </summary>
 
-            <div class="supervisor-container">
-              <div class="supervisor-list-wrapper">
-                <div class="section-subheading">CLI Harness Contracts &amp; Execution States</div>
-                <div id="supervisor-job-list" class="supervisor-job-list">
-                  <span class="empty-hint">Loading Supervisor jobs from orchestra.db...</span>
+            <section id="supervisor-jobs-section" class="supervisor-panel-body">
+              <div class="supervisor-toolbar">
+                <span class="section-subheading">CLI Harness Contracts &amp; Execution States (.runtime/state/orchestra.db)</span>
+                <button id="supervisor-refresh-btn" class="btn btn-ghost btn-sm" type="button" title="รีเฟรชรายการงาน Supervisor จาก orchestra.db">Refresh Jobs</button>
+              </div>
+              <div class="supervisor-container">
+                <div class="supervisor-list-wrapper">
+                  <div id="supervisor-job-list" class="supervisor-job-list">
+                    <span class="empty-hint">Loading Supervisor jobs from orchestra.db...</span>
+                  </div>
+                </div>
+                <div id="supervisor-detail-panel" class="supervisor-detail-panel">
+                  <span class="empty-hint">Select a Supervisor CLI job to inspect verification evidence, QA checks, and audit trail.</span>
                 </div>
               </div>
+            </section>
+          </details>
 
-              <div id="supervisor-detail-panel" class="supervisor-detail-panel">
-                <span class="empty-hint">Select a Supervisor CLI job above to inspect verification evidence, QA checks, and audit trail.</span>
-              </div>
-            </div>
-          </section>
-
-          <!-- Section 1: Dispatch Job / Brainstorm & Continuation -->
+          <!-- Primary Action: New Orchestra Assignment / Brainstorm -->
           <section class="card-panel">
             <div class="panel-header">
               <div>
-                <span class="badge-num">01 / DISPATCH &amp; BRAINSTORM</span>
-                <h2 title="สร้างใบสั่งงานใหม่ (New Orchestra Assignment): จัดทีม Brainstorm แบบกำหนดเอง หรือทำงานต่อจากโปรเจกต์/งานเดิม" data-tooltip="สร้างใบสั่งงานใหม่ หรือทำงานต่อจากงานเดิม พร้อมกำหนด Roles, Providers และ Models ได้อิสระ">
-                  New Orchestra Assignment / Brainstorm <span class="tooltip-badge" title="เลือกระหว่างเปิดงานใหม่หรือทำต่อจากงานเดิม จัดทีม AI และกำหนดโมเดลแยกแต่ละบทบาทได้">?</span>
+                <h2 title="สร้างใบสั่งงานใหม่ (New Orchestra Assignment): จัดทีม Brainstorm แบบกำหนดเอง หรือทำงานต่อจากโปรเจกต์/งานเดิม" data-tooltip="สร้างใบสั่งงานใหม่ หรือทำงานต่อจากงานเดิม พร้อมกรองโมเดลที่ตรงกับ Provider อัตโนมัติ">
+                  New Orchestra Assignment / Brainstorm
                 </h2>
+                <p class="panel-subtitle">จัดทีม Multi-Agent พร้อมแนบบริบทโปรเจกต์และกรองโมเดลให้ตรงกับ Provider อัตโนมัติ</p>
               </div>
-              <span class="panel-subtitle" title="รองรับทั้ง Brainstorm ภาษาคน และ B/C/D SHA-256">Human-friendly Brainstorm &amp; Continuation</span>
             </div>
 
             <form id="create-job-form">
+              <div id="relay-workspace-strip" class="workspace-context-strip" aria-label="Active workspace context">
+                <span class="ctx-chip">Project: <strong id="relay-parent-project">-</strong></span>
+                <span class="ctx-chip">Dir: <code id="relay-workdir-rel">.</code></span>
+                <span class="ctx-chip">Branch: <code id="relay-git-branch">-</code></span>
+                <span class="ctx-chip ctx-fullpath-chip" title="Full Working Directory"><code id="relay-workdir-full">-</code></span>
+                <button id="relay-change-workdir-btn" type="button" class="btn btn-ghost btn-sm" title="ไปที่ Settings เพื่อเปลี่ยน Working Directory">เปลี่ยน Workspace</button>
+              </div>
+
               <!-- Workflow Mode Bar: New vs Continue Existing Work -->
               <div class="workflow-mode-bar">
                 <div class="form-grid-3">
                   <div class="form-group">
-                    <label for="workflow-mode-select" title="เลือกโหมดการทำงาน: เปิดงานใหม่ หรือ ทำต่อจากงานเดิม / Round ถัดไป">
-                      โหมดงาน (Workflow Mode) <span class="tooltip-badge" title="เปิดงานใหม่ หรือ ดึงบริบทจากงาน Supervisor / Brainstorm รอบก่อนมาต่อยอด">?</span>
-                    </label>
+                    <label for="workflow-mode-select">โหมดงาน (Workflow Mode)</label>
                     <select id="workflow-mode-select">
-                      <option value="new" selected>🆕 เปิดงานใหม่ (New Task / Brainstorm)</option>
-                      <option value="continue">🔄 ทำต่อจากงานเดิม / รอบถัดไป (Continue Existing Work)</option>
+                      <option value="new" selected>เปิดงานใหม่ (New Task / Brainstorm)</option>
+                      <option value="continue">ทำต่อจากงานเดิม (Continue Existing Work)</option>
                     </select>
                   </div>
                   <div class="form-group">
-                    <label for="continue-source-job" title="เลือกงานเดิมที่ต้องการสานต่อ (รองรับทั้งงาน Brainstorm และ Supervisor CLI)">
-                      อ้างอิงจากงานเดิม (Source Job)
-                    </label>
+                    <label for="continue-source-job">อ้างอิงจากงานเดิม (Source Job)</label>
                     <select id="continue-source-job" disabled>
                       <option value="">-- เลือกงานเดิมเมื่อใช้โหมดทำต่อ --</option>
                     </select>
                   </div>
                   <div class="form-group workflow-load-col">
-                    <label>&nbsp;</label>
-                    <button id="load-source-job-btn" type="button" class="btn btn-ghost btn-sm" disabled title="ดึงโจทย์งานและบริบทล่าสุดจากงานที่เลือก">📥 ดึงโจทย์ &amp; บริบทมาต่อยอด</button>
+                    <label for="load-source-job-btn">ดึงบริบท</label>
+                    <button id="load-source-job-btn" type="button" class="btn btn-ghost btn-sm" disabled title="ดึงโจทย์งานและบริบทล่าสุดจากงานที่เลือก">ดึงโจทย์ &amp; บริบทมาต่อยอด</button>
                   </div>
                 </div>
               </div>
 
               <div class="form-grid-4">
                 <div class="form-group">
-                  <label for="case-id" title="รหัสอ้างอิงเคสงาน (Case Identifier): ใช้ตั้งชื่อและจัดกลุ่มงานในประวัติ เช่น ORCH-DISPATCH-001" data-tooltip="รหัสเคสงานสำหรับอ้างอิงและค้นหาในประวัติ">
-                    Case Identifier <span class="tooltip-badge" title="รหัสอ้างอิงเคสงาน เช่น ORCH-DISPATCH-001 ช่วยแยกแยะงานแต่ละชิ้นในประวัติ">?</span>
-                  </label>
-                  <input id="case-id" required maxlength="96" value="ORCH-DISPATCH-001" title="กรอกรหัสอ้างอิงเคสงาน (สูงสุด 96 ตัวอักษร)">
+                  <label for="case-id" title="รหัสอ้างอิงเคสงาน (Case Identifier)" data-tooltip="รหัสเคสงานสำหรับอ้างอิงและค้นหาในประวัติ">Case Identifier</label>
+                  <input id="case-id" required maxlength="96" value="ORCH-DISPATCH-001" placeholder="e.g. ORCH-DISPATCH-001">
+                  <span class="field-hint">รหัสอ้างอิงสำหรับจัดกลุ่มและค้นหาในประวัติ</span>
                 </div>
                 <div class="form-group">
-                  <label for="model-tier" title="ระดับโมเดล (Model Tier): โมเดลตั้งต้นของงาน (แต่ละ Role ด้านล่างสามารถเลือกโมเดลเฉพาะตัวแยกได้)" data-tooltip="เลือกโมเดลหลักเริ่มต้นของใบสั่งงาน">
+                  <label for="model-tier" title="ระดับโมเดล (Model Tier)" data-tooltip="เลือกโมเดลหลักเริ่มต้นของใบสั่งงาน">
                     Model Tier <span id="model-tier-badge" class="badge model-badge flash">Default Worker</span>
-                    <span class="tooltip-badge" title="นโยบายโมเดล: เลือกจาก Catalog ปัจจุบันได้ หรือปรับแยกทีละ Role ใน Roster ด้านล่าง">?</span>
                   </label>
-                  <select id="model-tier" title="เลือกระดับโมเดลสำหรับใบสั่งงานนี้">
+                  <select id="model-tier">
                     <option value="gemini-3.8-flash" selected>Gemini 3.8 Flash [Default Worker]</option>
                     <option value="gemini-4-hydrogen">Gemini 4 Hydrogen [Worker]</option>
                     <option value="claude-sonnet-5.5">Claude Sonnet 5.5 [Hard Tasks Only]</option>
                     <option value="gemini-4-argon">Gemini 4 Argon [Review &amp; Merge Only]</option>
                   </select>
+                  <span class="field-hint">โมเดลตั้งต้นของใบงาน (ปรับแยกรายบทบาทด้านล่างได้)</span>
                 </div>
                 <div class="form-group">
-                  <label for="response-mode" title="รูปแบบการตอบของ AI: ภาษาคน Markdown (ใช้งานง่าย) หรือ JSON เคร่งครัด">
-                    Response Style <span class="tooltip-badge" title="Human Markdown: อ่านง่าย ก๊อปข้อความตอบจากแชตวางได้ทันที | Strict JSON: ตรวจสอบสคีมาเข้มงวด">?</span>
-                  </label>
+                  <label for="response-mode">Response Style</label>
                   <select id="response-mode">
-                    <option value="human_markdown" selected>💬 Human Markdown / Smart Paste (ใช้งานง่าย)</option>
-                    <option value="strict_json">🔒 Strict JSON Packet (เข้มงวด)</option>
+                    <option value="human_markdown" selected>Human Markdown / Smart Paste</option>
+                    <option value="strict_json">Strict JSON Packet</option>
                   </select>
+                  <span class="field-hint">Human Markdown อ่านง่ายและวางคำตอบได้ทันที</span>
                 </div>
                 <div class="form-group">
-                  <label for="ttl" title="กรอบเวลาส่งคำตอบ (Deadline Window): กำหนดอายุของชุดคำสั่ง หากส่งคำตอบเกินเวลา ระบบจะปฏิเสธอัตโนมัติ" data-tooltip="กำหนดเวลาหมดอายุของชุดคำสั่ง (TTL)">
-                    Deadline Window <span class="tooltip-badge" title="ระยะเวลาหมดอายุ (TTL) ของ Work Packet เพื่อป้องกันการนำคำตอบเก่าที่หมดอายุมาใช้ซ้ำ">?</span>
-                  </label>
-                  <select id="ttl" title="เลือกกรอบเวลาหมดอายุของ Work Packet">
+                  <label for="ttl" title="กรอบเวลาส่งคำตอบ (Deadline Window)" data-tooltip="กำหนดเวลาหมดอายุของชุดคำสั่ง (TTL)">Deadline Window</label>
+                  <select id="ttl">
                     <option value="300">5 minutes (300s)</option>
                     <option value="600" selected>10 minutes (600s)</option>
                     <option value="1800">30 minutes (1800s)</option>
                     <option value="3600">1 hour (3600s)</option>
                   </select>
+                  <span class="field-hint">อายุของ Work Packet ป้องกันคำตอบค้างเก่า</span>
                 </div>
               </div>
 
-              <!-- Workspace Context Attachment Drawer (Brownfield Support) -->
+              <!-- Workspace Context Attachment Drawer -->
               <details id="workspace-context-details" class="context-drawer">
                 <summary class="context-summary">
-                  <span>📂 แนบบริบทโค้ด/โปรเจกต์ปัจจุบัน (Attach Existing Project Context — Tree, Git, Files)</span>
+                  <span>แนบบริบทโค้ด/โปรเจกต์ปัจจุบัน (Project Tree, Git Summary, Files)</span>
                   <span id="workspace-ctx-pill" class="pill-tag">Optional</span>
                 </summary>
                 <div class="context-drawer-body">
                   <div class="context-controls-row">
                     <label class="checkbox-inline"><input type="checkbox" id="attach-tree-chk" checked> แนบโครงสร้างโฟลเดอร์ (Project Tree)</label>
                     <label class="checkbox-inline"><input type="checkbox" id="attach-git-chk" checked> แนบสถานะ Git &amp; Commits ล่าสุด</label>
-                    <button id="refresh-workspace-ctx-btn" type="button" class="btn btn-ghost btn-sm">↻ โหลดไฟล์ในโปรเจกต์</button>
+                    <button id="refresh-workspace-ctx-btn" type="button" class="btn btn-ghost btn-sm">โหลดไฟล์ในโปรเจกต์</button>
                   </div>
                   <div id="workspace-git-preview" class="workspace-git-preview">กำลังเตรียมข้อมูลโปรเจกต์...</div>
                   <div class="form-group" style="margin-top:8px;">
-                    <label>เลือกไฟล์จาก Active Working Directory เพื่อส่งให้ทีม AI อ่านประกอบ (สูงสุด 10 ไฟล์ ภายใต้ PathGuard):</label>
+                    <label>เลือกไฟล์จาก Active Working Directory (สูงสุด 10 ไฟล์ ภายใต้ PathGuard):</label>
                     <div id="workspace-files-checklist" class="file-checklist-grid">
                       <span class="empty-hint">กดปุ่มโหลดไฟล์เพื่อแสดงรายการไฟล์ในโปรเจกต์</span>
                     </div>
@@ -248,8 +260,8 @@
               <div class="roster-builder">
                 <div class="roster-header">
                   <div>
-                    <strong>👥 ทีม AI สำหรับงานนี้ (Dynamic Brainstorm Roster)</strong>
-                    <span class="help-text">เพิ่ม/ลบ บทบาท (Roles), เปลี่ยนค่าย AI (Providers), และเลือก Model แยกแต่ละบทบาทได้อย่างอิสระ</span>
+                    <strong>ทีม AI สำหรับงานนี้ (Dynamic Brainstorm Roster)</strong>
+                    <span class="help-text">เมื่อเปลี่ยน Provider ระบบจะคัดเฉพาะโมเดลที่ค่ายนั้นรองรับและเลือกโมเดลแนะนำให้อัตโนมัติ</span>
                   </div>
                   <div class="preset-toolbar">
                     <select id="team-preset-select" title="เลือกชุดทีมสำเร็จรูป">
@@ -261,18 +273,25 @@
                     <button id="add-participant-btn" type="button" class="btn btn-primary btn-sm">+ เพิ่ม Role</button>
                   </div>
                 </div>
+                <div id="roster-compat-banner" class="compat-hint is-warn hidden"></div>
+                <div class="roster-columns-head" aria-hidden="true">
+                  <span>Role ID</span>
+                  <span>Role Name</span>
+                  <span>Provider</span>
+                  <span>Compatible Model</span>
+                  <span>Role Focus</span>
+                  <span></span>
+                </div>
                 <div id="dynamic-roster-list" class="dynamic-roster-list"></div>
               </div>
 
-              <!-- Legacy B/C/D quick selects kept synced in collapsible details for backward compatibility -->
+              <!-- Legacy B/C/D quick selects synced with Roster B/C/D -->
               <details class="legacy-provider-fallback">
-                <summary class="help-text">⚙️ Legacy Classic B/C/D Provider Mapping (Synced with Roster B/C/D)</summary>
+                <summary class="help-text">Legacy Classic B/C/D Quick Provider Mapping (ซิงค์กับ Roster B/C/D อัตโนมัติ)</summary>
                 <div class="form-grid-3 provider-assignment-row" style="margin-top:8px;">
                   <div class="form-group">
-                    <label for="provider-b" title="เลือกเว็บแชต AI สำหรับบทบาท Context B (Analyst - ผู้วิเคราะห์หลัก)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท B (นักวิเคราะห์)">
-                      Context B Provider <span class="tooltip-badge" title="บทบาท B (Analyst): วิเคราะห์โจทย์หลักและสรุปหลักฐาน">?</span>
-                    </label>
-                    <select id="provider-b" title="เลือกค่าย AI สำหรับ Context B">
+                    <label for="provider-b">Context B Provider</label>
+                    <select id="provider-b">
                       <option value="claude" selected>Claude (Anthropic)</option>
                       <option value="chatgpt">ChatGPT (OpenAI)</option>
                       <option value="gemini">Gemini (Google)</option>
@@ -281,10 +300,8 @@
                     </select>
                   </div>
                   <div class="form-group">
-                    <label for="provider-c" title="เลือกเว็บแชต AI สำหรับบทบาท Context C (Verifier - ผู้ตรวจสอบตัวเลขและช่องโหว่)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท C (ผู้ตรวจสอบ)">
-                      Context C Provider <span class="tooltip-badge" title="บทบาท C (Verifier): ตรวจสอบความถูกต้อง สมมติฐาน และหลักฐานที่ขาดหาย">?</span>
-                    </label>
-                    <select id="provider-c" title="เลือกค่าย AI สำหรับ Context C">
+                    <label for="provider-c">Context C Provider</label>
+                    <select id="provider-c">
                       <option value="chatgpt" selected>ChatGPT (OpenAI)</option>
                       <option value="claude">Claude (Anthropic)</option>
                       <option value="gemini">Gemini (Google)</option>
@@ -293,10 +310,8 @@
                     </select>
                   </div>
                   <div class="form-group">
-                    <label for="provider-d" title="เลือกเว็บแชต AI สำหรับบทบาท Context D (Reviewer - ผู้ทบทวนอิสระ)" data-tooltip="ผู้ให้บริการ AI สำหรับบทบาท D (ผู้ทบทวน)">
-                      Context D Provider <span class="tooltip-badge" title="บทบาท D (Reviewer): ท้าทายข้อขัดแย้ง ตรวจสอบกรณีขอบ และข้อจำกัด">?</span>
-                    </label>
-                    <select id="provider-d" title="เลือกค่าย AI สำหรับ Context D">
+                    <label for="provider-d">Context D Provider</label>
+                    <select id="provider-d">
                       <option value="gemini" selected>Gemini (Google)</option>
                       <option value="claude">Claude (Anthropic)</option>
                       <option value="chatgpt">ChatGPT (OpenAI)</option>
@@ -308,25 +323,22 @@
               </details>
 
               <div class="form-group">
-                <label for="scenario" title="โจทย์และสถานการณ์ทำงาน (Task Brief & Input Scenario): รายละเอียดงานที่ต้องการให้ AI ช่วยวิเคราะห์หรือปรับปรุง" data-tooltip="ระบุรายละเอียดโจทย์หรือเป้าหมายที่ต้องการให้ AI ช่วยคิด/พัฒนาต่อ">
-                  Task Brief &amp; Goal (โจทย์งาน / ประเด็น Brainstorm) <span class="tooltip-badge" title="คำอธิบายโจทย์ ขอบเขต และข้อกำหนดที่จะถูกส่งไปพร้อมบริบทโปรเจกต์และลายเซ็น SHA-256">?</span>
-                </label>
-                <textarea id="scenario" rows="3" required title="พิมพ์คำอธิบายงานหรือโจทย์ที่ต้องการวิเคราะห์" placeholder="อธิบายเป้าหมาย ปัญหาที่ต้องการแก้ หรือหัวข้อที่อยากให้ทีม AI ช่วยกัน Brainstorm...">Analyze multi-agent architecture and propose practical improvements for existing code workflows.</textarea>
+                <label for="scenario">Task Brief &amp; Goal (โจทย์งาน / ประเด็น Brainstorm)</label>
+                <textarea id="scenario" rows="3" required placeholder="อธิบายเป้าหมาย ปัญหาที่ต้องการแก้ หรือหัวข้อที่อยากให้ทีม AI ช่วยกัน Brainstorm...">Analyze multi-agent architecture and propose practical improvements for existing code workflows.</textarea>
               </div>
 
               <div class="form-actions">
-                <span id="dispatch-help-text" class="help-text" title="ระบบสร้างชุดคำสั่งที่ปลอดภัยพร้อม SHA-256 และบริบทโปรเจกต์">พร้อมสร้างชุดคำสั่ง Brainstorm ตาม Roster และแนบบริบทโปรเจกต์ที่เลือก</span>
-                <button id="dispatch-submit-btn" type="submit" class="btn btn-primary" title="กดเพื่อสร้าง Work Packet ตามทีม Roles ที่กำหนด พร้อมปุ่มคัดลอก 1-Click" data-tooltip="สร้างใบสั่งงาน Brainstorm / Continue Work">Dispatch Brainstorm / Job Packets ↗</button>
+                <span id="dispatch-help-text" class="help-text">สร้าง Work Packet พร้อมลายเซ็น SHA-256 และบริบทโปรเจกต์ที่เลือก</span>
+                <button id="dispatch-submit-btn" type="submit" class="btn btn-primary" data-tooltip="สร้างใบสั่งงาน Brainstorm / Continue Work">Dispatch Brainstorm / Job Packets</button>
               </div>
             </form>
           </section>
 
-          <!-- Section 2: Active Job Relay Cards -->
+          <!-- Active Job Relay Cards -->
           <section id="active-job-panel" class="card-panel hidden">
             <div class="panel-header">
               <div>
-                <span class="badge-num">02 / ACTIVE BRAINSTORM &amp; RELAY</span>
-                <h2 id="active-job-title" title="กระดานส่งต่อคำสั่งงานปัจจุบัน (Active Relay): คัดลอก Prompt ไปวางใน AI และวางคำตอบกลับมาที่นี่" data-tooltip="จัดการคัดลอก Prompt และวางคำตอบภาษาคนหรือ JSON ของงานปัจจุบัน">Job Details</h2>
+                <h2 id="active-job-title">Job Details</h2>
               </div>
               <div class="job-meta">
                 <span>JOB ID: <code id="active-job-id">-</code></span>
@@ -334,31 +346,32 @@
                 <span id="active-job-parent" class="pill-tag hidden">From: -</span>
                 <span>MODEL: <span id="active-job-model" class="badge model-badge flash">gemini-3.8-flash</span></span>
                 <span>STATUS: <span id="active-job-status" class="status-tag">PENDING</span></span>
-                <button id="refresh-job-btn" class="btn btn-ghost btn-sm" type="button" title="รีเฟรชสถานะของงานปัจจุบันจากเซิร์ฟเวอร์">↻ Refresh</button>
+                <button id="refresh-job-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
               </div>
             </div>
 
+            <div id="active-job-context-bar" class="job-context-bar hidden" aria-label="Job execution workspace context"></div>
             <div id="active-job-goal-banner" class="sup-goal-banner hidden"></div>
 
             <!-- Inline Edit Active Roles/Providers/Models Drawer -->
             <details id="edit-active-participants-details" class="context-drawer" style="margin-bottom:14px;">
               <summary class="context-summary">
-                <span>⚙️ แก้ไข/เพิ่มบทบาท &amp; โมเดลในงานนี้ (Edit Active Job Roles, Providers &amp; Models)</span>
+                <span>แก้ไขหรือเพิ่มบทบาทและโมเดลในงานนี้ (Edit Active Job Roster)</span>
                 <span class="pill-tag">Live Update</span>
               </summary>
               <div class="context-drawer-body">
-                <p class="help-text">คุณสามารถเพิ่มบทบาทใหม่ หรือเปลี่ยน Provider/Model ของบทบาทที่ยังไม่สมบูรณ์ได้โดยไม่กระทบคำตอบที่ส่งเข้ามาแล้ว</p>
+                <p class="help-text">ปรับ Provider และ Model ที่รองรับสำหรับบทบาทที่ยังไม่เสร็จ โดยไม่กระทบคำตอบที่บันทึกไว้แล้ว</p>
+                <div id="active-roster-compat-banner" class="compat-hint is-warn hidden" style="margin-top:8px;"></div>
                 <div id="active-roster-editor" class="dynamic-roster-list" style="margin-top:8px;"></div>
                 <div class="bundle-actions" style="margin-top:10px;">
                   <button id="add-active-participant-btn" type="button" class="btn btn-ghost btn-sm">+ เพิ่ม Role ในงานนี้</button>
-                  <button id="save-active-participants-btn" type="button" class="btn btn-primary btn-sm">💾 บันทึกการเปลี่ยน Roster งานนี้</button>
+                  <button id="save-active-participants-btn" type="button" class="btn btn-primary btn-sm">บันทึกการเปลี่ยน Roster งานนี้</button>
                 </div>
               </div>
             </details>
 
             <div id="worker-cards-grid" class="worker-cards-grid">
-              <!-- Context B Card -->
-              <article class="worker-card" data-role="B" title="การ์ดบทบาท B (Analyst): คัดลอก Prompt ไปวางในเว็บ AI และนำผลลัพธ์ JSON กลับมาวางด้านล่าง">
+              <article class="worker-card" data-role="B">
                 <div class="card-top">
                   <div class="role-identity">
                     <span class="role-badge role-b">B</span>
@@ -370,17 +383,16 @@
                   <span id="slot-status-B" class="status-tag pending">pending</span>
                 </div>
                 <p class="role-desc">Analyze assigned research problem and state supported findings with verifiable evidence.</p>
-                <button type="button" class="btn btn-copy copy-prompt-btn" data-role="B" title="คัดลอกชุดคำสั่งของบทบาท B ไปยัง Clipboard ทันที">📋 1-Click Copy Prompt for B</button>
+                <button type="button" class="btn btn-copy copy-prompt-btn" data-role="B">1-Click Copy Prompt for B</button>
                 <div class="paste-zone">
-                  <label for="reply-text-B" title="วางข้อความ JSON ที่ได้จาก AI บทบาท B เพื่อตรวจสอบ SHA-256 และบันทึก">Paste B's JSON Response:</label>
+                  <label for="reply-text-B">Paste B's Response:</label>
                   <textarea id="reply-text-B" rows="4" spellcheck="false" placeholder='{"protocol":"ai-subagent-webui-v1", ...}'></textarea>
-                  <button type="button" class="btn btn-submit submit-reply-btn" data-role="B" title="ตรวจสอบลายเซ็นและบันทึกคำตอบของบทบาท B">Submit B Response →</button>
+                  <button type="button" class="btn btn-submit submit-reply-btn" data-role="B">Submit B Response</button>
                 </div>
                 <div id="reply-note-B" class="reply-note"></div>
               </article>
 
-              <!-- Context C Card -->
-              <article class="worker-card" data-role="C" title="การ์ดบทบาท C (Verifier): คัดลอก Prompt ไปวางในเว็บ AI และนำผลลัพธ์ JSON กลับมาวางด้านล่าง">
+              <article class="worker-card" data-role="C">
                 <div class="card-top">
                   <div class="role-identity">
                     <span class="role-badge role-c">C</span>
@@ -392,17 +404,16 @@
                   <span id="slot-status-C" class="status-tag pending">pending</span>
                 </div>
                 <p class="role-desc">Check numbers, evidence gaps, assumptions, and consistency.</p>
-                <button type="button" class="btn btn-copy copy-prompt-btn" data-role="C" title="คัดลอกชุดคำสั่งของบทบาท C ไปยัง Clipboard ทันที">📋 1-Click Copy Prompt for C</button>
+                <button type="button" class="btn btn-copy copy-prompt-btn" data-role="C">1-Click Copy Prompt for C</button>
                 <div class="paste-zone">
-                  <label for="reply-text-C" title="วางข้อความ JSON ที่ได้จาก AI บทบาท C เพื่อตรวจสอบ SHA-256 และบันทึก">Paste C's JSON Response:</label>
+                  <label for="reply-text-C">Paste C's Response:</label>
                   <textarea id="reply-text-C" rows="4" spellcheck="false" placeholder='{"protocol":"ai-subagent-webui-v1", ...}'></textarea>
-                  <button type="button" class="btn btn-submit submit-reply-btn" data-role="C" title="ตรวจสอบลายเซ็นและบันทึกคำตอบของบทบาท C">Submit C Response →</button>
+                  <button type="button" class="btn btn-submit submit-reply-btn" data-role="C">Submit C Response</button>
                 </div>
                 <div id="reply-note-C" class="reply-note"></div>
               </article>
 
-              <!-- Context D Card -->
-              <article class="worker-card" data-role="D" title="การ์ดบทบาท D (Reviewer): คัดลอก Prompt ไปวางในเว็บ AI และนำผลลัพธ์ JSON กลับมาวางด้านล่าง">
+              <article class="worker-card" data-role="D">
                 <div class="card-top">
                   <div class="role-identity">
                     <span class="role-badge role-d">D</span>
@@ -414,277 +425,58 @@
                   <span id="slot-status-D" class="status-tag pending">pending</span>
                 </div>
                 <p class="role-desc">Challenge contradictions, source quality, edge cases, and limitations.</p>
-                <button type="button" class="btn btn-copy copy-prompt-btn" data-role="D" title="คัดลอกชุดคำสั่งของบทบาท D ไปยัง Clipboard ทันที">📋 1-Click Copy Prompt for D</button>
+                <button type="button" class="btn btn-copy copy-prompt-btn" data-role="D">1-Click Copy Prompt for D</button>
                 <div class="paste-zone">
-                  <label for="reply-text-D" title="วางข้อความ JSON ที่ได้จาก AI บทบาท D เพื่อตรวจสอบ SHA-256 และบันทึก">Paste D's JSON Response:</label>
+                  <label for="reply-text-D">Paste D's Response:</label>
                   <textarea id="reply-text-D" rows="4" spellcheck="false" placeholder='{"protocol":"ai-subagent-webui-v1", ...}'></textarea>
-                  <button type="button" class="btn btn-submit submit-reply-btn" data-role="D" title="ตรวจสอบลายเซ็นและบันทึกคำตอบของบทบาท D">Submit D Response →</button>
+                  <button type="button" class="btn btn-submit submit-reply-btn" data-role="D">Submit D Response</button>
                 </div>
                 <div id="reply-note-D" class="reply-note"></div>
               </article>
             </div>
 
-            <!-- Section 3: Human Synthesis & Bundle Export -->
-            <div class="synthesis-panel" title="ส่วนสังเคราะห์ผลลัพธ์ (Synthesis & Review): เปรียบเทียบมุมมองของทุกบทบาท อ่านเข้าใจง่าย และเปิดรอบถัดไปได้ทันที">
+            <!-- Human Synthesis & Bundle Export -->
+            <div class="synthesis-panel">
               <div class="synthesis-header">
                 <div>
-                  <span class="badge-num">03 / SYNTHESIS &amp; REVIEW</span>
-                  <h3 title="สรุปผลลัพธ์จากทีม AI ทุกบทบาทในรูปแบบที่คนอ่านเข้าใจง่าย พร้อมปุ่มส่งต่อรอบถัดไป" data-tooltip="เปรียบเทียบความเห็นและสังเคราะห์ข้อสรุปจากทีม AI">Human Synthesis &amp; Multi-Context Summary</h3>
+                  <h3>Human Synthesis &amp; Multi-Context Summary</h3>
+                  <p class="help-text">เปรียบเทียบข้อสรุปและข้อจำกัดจากทีม AI ทุกบทบาท และเปิดรอบถัดไปได้ทันที</p>
                 </div>
                 <div class="bundle-actions">
-                  <button id="copy-synthesis-prompt-btn" type="button" class="btn btn-primary btn-sm" disabled title="คัดลอกชุดสรุปทั้งหมดเพื่อนำไปให้ Reviewer/Argon สรุปหรือตัดสินใจขั้นสุดท้าย">✨ Copy Synthesis Prompt</button>
-                  <button id="continue-next-round-btn" type="button" class="btn btn-ghost btn-sm" title="นำสรุปของรอบนี้ไปเปิดรอบ Brainstorm / ทำงานต่อ (Round N+1)">🔁 Start Next Round (R+1)</button>
-                  <button id="copy-bundle-btn" class="btn btn-ghost btn-sm" disabled title="คัดลอก Verified Bundle ทั้งหมดไปยัง Clipboard">📋 Copy JSON Bundle</button>
-                  <button id="download-bundle-btn" class="btn btn-ghost btn-sm" disabled title="ดาวน์โหลด Verified Bundle เป็นไฟล์ JSON">↓ Export JSON</button>
+                  <button id="copy-synthesis-prompt-btn" type="button" class="btn btn-primary btn-sm" disabled>Copy Synthesis Prompt</button>
+                  <button id="continue-next-round-btn" type="button" class="btn btn-ghost btn-sm">Start Next Round (R+1)</button>
+                  <button id="copy-bundle-btn" class="btn btn-ghost btn-sm" disabled>Copy JSON Bundle</button>
+                  <button id="download-bundle-btn" class="btn btn-ghost btn-sm" disabled>Export JSON</button>
                 </div>
               </div>
               <div id="human-synthesis-cards" class="synthesis-cards-grid">
                 <span class="empty-hint">ส่งคำตอบจากทีม AI อย่างน้อย 1 บทบาท เพื่อแสดงการเปรียบเทียบผลลัพธ์และข้อจำกัดแบบอ่านง่ายที่นี่</span>
               </div>
               <details class="tech-drawer" style="margin-top:12px;">
-                <summary>🔍 Technical Inspector: Raw Verified Bundle JSON</summary>
+                <summary>Technical Inspector: Raw Verified Bundle JSON</summary>
                 <pre id="bundle-preview" class="code-preview">Submit validated responses from contexts to unlock synthesis bundle.</pre>
               </details>
             </div>
           </section>
-
-          <!-- Section 4: Shared Registry -->
-          <section class="card-panel">
-            <div class="panel-header">
-              <div>
-                <span class="badge-num">04 / SHARED REFERENCES</span>
-                <h2 title="คลังข้อมูลอ้างอิงกลาง (Shared References): จัดเก็บ Skill, Tool, Hook และ Knowledge พร้อมรหัสแฮช SHA-256 สำหรับใช้ร่วมกัน" data-tooltip="คลังเอกสารอ้างอิงกลางพร้อมตรวจสอบ SHA-256 (ไม่รันโค้ดอัตโนมัติ)">
-                  Skills · Tools · Hooks · Knowledge Registry <span class="tooltip-badge" title="บันทึกข้อมูลอ้างอิงกลาง เช่น เช็กลิสต์ความปลอดภัยหรือสเปก API โดยระบบจะเข้ารหัส SHA-256 กำกับไว้เสมอ">?</span>
-                </h2>
-              </div>
-              <button id="refresh-registry-btn" class="btn btn-ghost btn-sm" type="button" title="โหลดรายการเอกสารอ้างอิงล่าสุดจากคลังกลาง">↻ Refresh Catalog</button>
-            </div>
-
-            <form id="add-asset-form">
-              <div class="form-grid-4">
-                <div class="form-group">
-                  <label for="asset-kind" title="ประเภทของข้อมูลอ้างอิง (Skill, Tool, Hook, Knowledge)" data-tooltip="เลือกหมวดหมู่ของเอกสารอ้างอิง">
-                    Kind <span class="tooltip-badge" title="Skill = ทักษะ, Tool = คำอธิบายเครื่องมือ, Hook = กฎควบคุม, Knowledge = องค์ความรู้">?</span>
-                  </label>
-                  <select id="asset-kind" title="เลือกประเภทของเอกสารอ้างอิง">
-                    <option value="skill">Skill</option>
-                    <option value="tool">Tool</option>
-                    <option value="hook">Hook</option>
-                    <option value="knowledge" selected>Knowledge</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label for="asset-id" title="รหัสอ้างอิงเฉพาะของเอกสาร (Asset Identifier): ใช้ตัวอักษรภาษาอังกฤษ ตัวเลข - หรือ _" data-tooltip="รหัสเฉพาะของเอกสารอ้างอิง">
-                    Asset Identifier <span class="tooltip-badge" title="รหัสอ้างอิง เช่น audit-checklist (2-64 ตัวอักษรภาษาอังกฤษ/ตัวเลข/-/_)">?</span>
-                  </label>
-                  <input id="asset-id" required pattern="[0-9a-zA-Z_-]{2,64}" placeholder="e.g. audit-checklist" title="ระบุรหัสเอกสารอ้างอิง">
-                </div>
-                <div class="form-group">
-                  <label for="asset-title" title="ชื่อหัวข้อของเอกสารอ้างอิง" data-tooltip="ชื่อหัวข้อเอกสารสำหรับแสดงผล">
-                    Title <span class="tooltip-badge" title="ชื่อที่อ่านเข้าใจง่าย เช่น Safety Boundary Checklist">?</span>
-                  </label>
-                  <input id="asset-title" required placeholder="Safety Boundary Checklist" title="ระบุชื่อหัวข้อของเอกสาร">
-                </div>
-                <div class="form-group">
-                  <label for="asset-scope" title="ขอบเขตการใช้งาน: shared สำหรับทุกโปรเจกต์ หรือระบุ project_id เฉพาะ" data-tooltip="ขอบเขตการใช้งาน (shared หรือระบุ project_id)">
-                    Scope <span class="tooltip-badge" title="ใส่ shared เพื่อแชร์ทุกโปรเจกต์ หรือระบุชื่อโปรเจกต์เฉพาะ">?</span>
-                  </label>
-                  <input id="asset-scope" value="shared" placeholder="shared or project-id" title="กำหนดขอบเขตการใช้งานเอกสาร">
-                </div>
-              </div>
-
-              <div class="form-group">
-                <label for="asset-content" title="เนื้อหาคำแนะนำ กฎ หรือโครงสร้างอ้างอิง (เก็บเป็นข้อความเท่านั้น ไม่รันอัตโนมัติ)" data-tooltip="เนื้อหาเอกสารอ้างอิง (ไม่ถูกนำไปรันเป็นโค้ดอัตโนมัติ)">
-                  Content (Instructions / Schema / Reference) <span class="tooltip-badge" title="เนื้อหาเอกสารที่จะถูกคำนวณ SHA-256 เพื่อป้องกันการแก้ไขโดยไม่ตั้งใจ">?</span>
-                </label>
-                <textarea id="asset-content" rows="3" required title="พิมพ์เนื้อหาเอกสารอ้างอิง" placeholder="Textual reference content. Immutable once saved."></textarea>
-              </div>
-
-              <div class="form-actions">
-                <span class="help-text">References are text documents verified by SHA-256 digests. Never auto-executed.</span>
-                <button type="submit" class="btn btn-primary btn-sm" title="บันทึกเอกสารอ้างอิงเข้าสู่คลังกลางพร้อมคำนวณ SHA-256">Save Reference Asset</button>
-              </div>
-            </form>
-
-            <div id="registry-items" class="registry-cards">
-              <span class="empty-hint">Loading registry items...</span>
-            </div>
-          </section>
         </div>
 
-        <!-- TAB 2: MCP Integrations (Lnwjud & External MCPs) -->
-        <div id="tab-mcp" class="tab-panel hidden">
-          <section class="card-panel">
-            <div class="panel-header">
-              <div>
-                <span class="badge-num">05 / MCP INTEGRATIONS</span>
-                <h2 title="จัดการการเชื่อมต่อ MCP ภายนอก (External MCP Servers): รองรับ Lnwjud และเซิร์ฟเวอร์ stdio MCP อื่นๆ โดยบันทึกลง .runtime/mcp_configs/external.json" data-tooltip="ลงทะเบียนและทดสอบ External MCP Servers (เช่น Lnwjud)">
-                  External MCP Servers &amp; Lnwjud Bridge <span class="tooltip-badge" title="เชื่อมต่อ External MCP Servers เช่น Lnwjud (npx --no-install @engasnm111/lnwjud@1.0.0) ผ่าน proxy_mcp.py โดยเก็บค่าใน .runtime/mcp_configs/external.json">?</span>
-                </h2>
-              </div>
-              <div class="bundle-actions">
-                <button id="load-lnwjud-preset-btn" class="btn btn-ghost btn-sm" type="button" title="เติมค่าเริ่มต้นของ Lnwjud MCP (npx --no-install @engasnm111/lnwjud@1.0.0) ลงในฟอร์มทันที">⚡ Load Lnwjud Preset</button>
-                <button id="refresh-mcp-btn" class="btn btn-ghost btn-sm" type="button" title="รีเฟรชรายการ External MCP Servers จาก .runtime/mcp_configs/external.json">↻ Refresh Servers</button>
-              </div>
-            </div>
-
-            <form id="register-mcp-form">
-              <div class="form-grid-3">
-                <div class="form-group">
-                  <label for="mcp-server-name" title="ชื่ออ้างอิงเซิร์ฟเวอร์ MCP (เช่น lnwjud)" data-tooltip="ชื่อเรียกของ External MCP Server">
-                    Server Name <span class="tooltip-badge" title="ชื่ออ้างอิง 2-64 ตัวอักษร เช่น lnwjud">?</span>
-                  </label>
-                  <input id="mcp-server-name" required pattern="[0-9a-zA-Z_-]{2,64}" placeholder="lnwjud" title="ระบุชื่อเซิร์ฟเวอร์ MCP">
-                </div>
-                <div class="form-group">
-                  <label for="mcp-server-command" title="คำสั่งรันหลักของ MCP Server เช่น npx, python, node" data-tooltip="คำสั่งหลักที่ใช้เปิดเซิร์ฟเวอร์ MCP">
-                    Command <span class="tooltip-badge" title="คำสั่ง Executable เช่น npx หรือ python">?</span>
-                  </label>
-                  <input id="mcp-server-command" required placeholder="npx" title="ระบุคำสั่งรัน เช่น npx">
-                </div>
-                <div class="form-group">
-                  <label for="mcp-server-args" title="อาร์กิวเมนต์ของคำสั่ง คั่นด้วยช่องว่าง เช่น --no-install @engasnm111/lnwjud@1.0.0" data-tooltip="รายการอาร์กิวเมนต์ของคำสั่ง MCP">
-                    Arguments <span class="tooltip-badge" title="อาร์กิวเมนต์คั่นด้วยช่องว่าง เช่น --no-install @engasnm111/lnwjud@1.0.0">?</span>
-                  </label>
-                  <input id="mcp-server-args" placeholder="--no-install @engasnm111/lnwjud@1.0.0" title="ระบุอาร์กิวเมนต์ เช่น --no-install @engasnm111/lnwjud@1.0.0">
-                </div>
-              </div>
-
-              <div class="form-grid-2">
-                <div class="form-group">
-                  <label for="mcp-server-desc" title="คำอธิบายหน้าที่ของเซิร์ฟเวอร์ MCP นี้" data-tooltip="คำอธิบายเพิ่มเติมของเซิร์ฟเวอร์">
-                    Description
-                  </label>
-                  <input id="mcp-server-desc" placeholder="Lnwjud External MCP Server (@engasnm111/lnwjud@1.0.0)" title="คำอธิบายสั้นๆ ของเซิร์ฟเวอร์ MCP">
-                </div>
-                <div class="form-group">
-                  <label for="mcp-server-enabled" title="เปิดหรือปิดการใช้งานเซิร์ฟเวอร์ MCP นี้ใน Proxy" data-tooltip="เลือกเปิด/ปิดการใช้งานใน Proxy">
-                    Status
-                  </label>
-                  <select id="mcp-server-enabled" title="สถานะการเปิดใช้งานเซิร์ฟเวอร์">
-                    <option value="false" selected>Disabled (Default)</option>
-                    <option value="true">Enabled (Active in Proxy)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="form-actions">
-                <span class="help-text" title="ค่าทั้งหมดถูกบันทึกอย่างปลอดภัยใน .runtime/mcp_configs/external.json และป้องกันการเข้าถึงพอร์ต 9121 หรือ REA Project">Saved to <code>.runtime/mcp_configs/external.json</code> (Port 9121 &amp; REA Project blocked).</span>
-                <div class="bundle-actions">
-                  <button id="probe-mcp-form-btn" type="button" class="btn btn-ghost btn-sm" title="ทดสอบความพร้อมของคำสั่ง MCP ที่กรอกในฟอร์ม">🔍 Probe Command</button>
-                  <button type="submit" class="btn btn-primary btn-sm" title="บันทึกการตั้งค่าเซิร์ฟเวอร์ MCP ลงใน external.json">Save MCP Server</button>
-                </div>
-              </div>
-            </form>
-
-            <div id="external-mcp-list" class="registry-cards">
-              <span class="empty-hint">Loading external MCP servers...</span>
-            </div>
-
-            <div class="synthesis-panel" style="margin-top: 16px;">
-              <div class="synthesis-header">
-                <div>
-                  <span class="badge-num">MCP PROBE OUTPUT</span>
-                  <h3>Connection &amp; Discovery Result</h3>
-                </div>
-              </div>
-              <pre id="mcp-probe-output" class="code-preview">Click "Probe" on any registered server (or Lnwjud preset) to verify executable readiness and JSON-RPC handshake.</pre>
-            </div>
-          </section>
-        </div>
-
-        <!-- TAB 3: Settings -->
-        <div id="tab-settings" class="tab-panel hidden">
-          <section class="card-panel">
-            <div class="panel-header">
-              <div>
-                <span class="badge-num">06 / SETTINGS</span>
-                <h2 title="ตั้งค่าระบบ (Settings): จัดการ Active Working Directory, รายชื่อ External MCP Servers และสิทธิ์ Model Policy Overrides" data-tooltip="ตั้งค่า Working Directory, External MCP และ Model Policy Overrides">
-                  Dashboard &amp; Workspace Settings <span class="tooltip-badge" title="จัดการค่า Active Working Directory, External MCP Servers และ Model Policy Overrides (สำหรับ Reviewer เท่านั้น)">?</span>
-                </h2>
-              </div>
-              <div class="job-meta">
-                <label for="settings-user-role" title="บทบาทผู้ใช้งานปัจจุบัน (Role): เฉพาะสิทธิ์ reviewer เท่านั้นที่แก้ไข Model Policy Overrides ได้" style="margin:0;">Active Role:</label>
-                <select id="settings-user-role" title="เลือกบทบาทผู้ใช้งาน (operator หรือ reviewer)" style="padding:4px 8px; font-size:12px;">
-                  <option value="operator" selected>operator (Standard)</option>
-                  <option value="reviewer">reviewer (Policy Review &amp; Merge)</option>
-                </select>
-              </div>
-            </div>
-
-            <form id="settings-form">
-              <div class="settings-block" title="ตั้งค่า Active Working Directory: ระบบใช้ PathGuard ตรวจสอบอย่างเข้มงวด ห้ามออกนอก WebUI_Control_AI หรือเข้าถึงโฟลเดอร์ต้องห้าม">
-                <h3>1. Working Directory (`working_directory`)</h3>
-                <p class="role-desc">กำหนดโฟลเดอร์ทำงานปัจจุบัน ระบบ PathGuard จะไม่อนุญาตให้ตั้งค่านอกโฟลเดอร์โครงการหรือเข้าถึงโฟลเดอร์ต้องห้าม (`.git`, `.runtime/keys`, `REA Project`)</p>
-                <div class="form-group">
-                  <label for="settings-workdir-input" title="ระบุเส้นทางโฟลเดอร์ทำงานภายใน WebUI_Control_AI">Active Working Directory Path</label>
-                  <input id="settings-workdir-input" required placeholder="." title="ระบุพาธของ Working Directory ที่ต้องการใช้งาน">
-                </div>
-              </div>
-
-              <div class="settings-block" title="จัดการโครงสร้าง JSON ของ External MCP Servers ทั้งหมด (ซิงค์กับ .runtime/mcp_configs/external.json และฐานข้อมูล)">
-                <h3>2. External MCP Servers (`external_mcp_servers`)</h3>
-                <p class="role-desc">แก้ไขรายการ External MCP Servers (เช่น Lnwjud) ในรูปแบบ JSON ซึ่งจะซิงค์ไปยัง `.runtime/mcp_configs/external.json` และฐานข้อมูล SQLite</p>
-                <div class="form-group">
-                  <label for="settings-external-mcp-json" title="โครงสร้าง JSON ของ External MCP Servers">External MCP Servers Map (JSON)</label>
-                  <textarea id="settings-external-mcp-json" rows="6" spellcheck="false" title="ระบุ JSON object ของ external_mcp_servers"></textarea>
-                </div>
-              </div>
-
-              <div class="settings-block" title="Model Policy Overrides: ปรับแต่งนโยบายโมเดลได้เฉพาะผู้ที่มีบทบาท reviewer เท่านั้น">
-                <div class="card-top" style="margin-bottom:8px;">
-                  <h3>3. Model Policy Overrides (`model_policy_overrides`)</h3>
-                  <span id="policy-role-lock-badge" class="status-tag blocked">LOCKED (REQUIRES REVIEWER ROLE)</span>
-                </div>
-                <p id="policy-role-hint" class="role-desc">เฉพาะผู้ใช้งานที่มีสิทธิ์ <code>reviewer</code> เท่านั้นจึงจะสามารถแก้ไข Model Policy Overrides ได้ (เพื่อป้องกันไม่ให้ Worker ปรับสิทธิ์ใช้ Gemini 4 Argon เอง)</p>
-                <div class="form-grid-2">
-                  <div class="form-group">
-                    <label for="settings-default-worker-model" title="กำหนดโมเดลเริ่มต้นสำหรับ Worker">Default Worker Model Override</label>
-                    <select id="settings-default-worker-model" disabled>
-                      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-                      <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-                      <option value="claude-sonnet-5.5">claude-sonnet-5.5</option>
-                    </select>
-                  </div>
-                  <div class="form-group">
-                    <label for="settings-allow-argon-override" title="อนุญาตให้ Argon ทำงานในโหมด Reviewer Override หรือไม่">Argon Override Mode</label>
-                    <select id="settings-allow-argon-override" disabled>
-                      <option value="false" selected>False (Strict Review &amp; Merge Only)</option>
-                      <option value="true">True (Reviewer Emergency Override)</option>
-                    </select>
-                  </div>
-                </div>
-                <div class="form-group" style="margin-top:10px;">
-                  <label for="settings-policy-notes" title="หมายเหตุเหตุผลในการปรับแต่ง Policy">Policy Override Notes</label>
-                  <input id="settings-policy-notes" disabled placeholder="Reason for policy override (reviewer audit log)" title="บันทึกเหตุผลการปรับนโยบายโมเดล">
-                </div>
-              </div>
-
-              <div class="form-actions">
-                <span id="settings-status-banner" class="help-text">Settings are persisted in SQLite WAL DB (`dashboard_settings.db`).</span>
-                <div class="bundle-actions">
-                  <button id="reload-settings-btn" type="button" class="btn btn-ghost btn-sm" title="โหลดค่าล่าสุดจากฐานข้อมูล">↻ Reload Settings</button>
-                  <button id="save-settings-btn" type="submit" class="btn btn-primary" title="บันทึกการตั้งค่าทั้งหมดลงฐานข้อมูล SQLite">Save Settings ✓</button>
-                </div>
-              </div>
-            </form>
-          </section>
-        </div>
-
-        <!-- TAB 4: Roles, Providers & Models Studio -->
+        <!-- TAB 2: Roles, Providers & Models Studio -->
         <div id="tab-catalog" class="tab-panel hidden">
           <section class="card-panel">
             <div class="panel-header">
               <div>
-                <span class="badge-num">STUDIO / AGENT CATALOG</span>
                 <h2>Roles, Providers &amp; Models Studio</h2>
+                <p class="panel-subtitle">กำหนดบทบาท ผู้ให้บริการ และโมเดล พร้อมระบบคัดกรองความเข้ากันได้อัตโนมัติ (Gemini 4 Argon สงวนสิทธิ์เป็น Review &amp; Merge Only เสมอ)</p>
               </div>
               <div class="bundle-actions">
+                <span id="catalog-sync-meta" class="pill-tag">Auto Config</span>
                 <span class="pill-tag green">SQLite Persisted</span>
-                <button id="refresh-catalog-btn" type="button" class="btn btn-ghost btn-sm">↻ Refresh Catalog</button>
+                <button id="sync-models-header-btn" type="button" class="btn btn-primary btn-sm" title="ดึงรายชื่อโมเดลล่าสุดจาก Config และ WebUI CDP Tabs (Read-Only)">Sync Live Models</button>
+                <button id="refresh-catalog-btn" type="button" class="btn btn-ghost btn-sm">Refresh Catalog</button>
               </div>
             </div>
-            <p class="role-desc">เพิ่ม แก้ไข หรือลบ บทบาท (Roles), ผู้ให้บริการ (WebUI / Local CLI / Custom Providers) และรายชื่อโมเดล (Models) สำหรับนำไปใช้จัดทีม Brainstorm ในแต่ละงานได้อย่างอิสระ (หมายเหตุ: Gemini 4 Argon สงวนสิทธิ์เป็น Review &amp; Merge Only เสมอ)</p>
+
+            <div id="catalog-sync-status-banner" class="compat-hint is-info hidden" role="status" aria-live="polite"></div>
 
             <div class="studio-grid">
               <!-- Roles Manager -->
@@ -707,15 +499,26 @@
                       <select id="cat-role-provider"></select>
                     </div>
                     <div class="form-group">
-                      <label for="cat-role-model">Default Model</label>
+                      <div class="label-row-between">
+                        <label for="cat-role-model">Default Model (Filtered)</label>
+                        <button id="sync-role-models-btn" type="button" class="btn btn-ghost btn-sm" title="ดึงโมเดลล่าสุดของ Provider นี้จาก Config และ WebUI CDP Tab">Sync Live</button>
+                      </div>
                       <select id="cat-role-model"></select>
                     </div>
                   </div>
-                  <div class="form-group">
+                  <div id="cat-role-compat-hint" class="compat-hint is-ok"></div>
+                  <details id="role-custom-model-details" class="quick-custom-model">
+                    <summary>+ เพิ่ม Custom Model ID ด่วนสำหรับ Provider ที่เลือก</summary>
+                    <div class="quick-custom-model-row">
+                      <input id="cat-role-custom-model-id" pattern="[0-9a-zA-Z_.:\-/]{1,64}" placeholder="เช่น gpt-6.2 หรือ claude-fable-5.2">
+                      <button id="cat-role-add-custom-model-btn" type="button" class="btn btn-ghost btn-sm">เพิ่มและเลือกทันที</button>
+                    </div>
+                  </details>
+                  <div class="form-group" style="margin-top:10px;">
                     <label for="cat-role-task">Role Instruction / Focus</label>
                     <textarea id="cat-role-task" rows="2" required placeholder="อธิบายหน้าที่ของบทบาทนี้เวลาวิเคราะห์งาน..."></textarea>
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm">💾 Save / Add Role</button>
+                  <button type="submit" class="btn btn-primary btn-sm" style="margin-top:10px;">Save / Add Role</button>
                 </form>
                 <div id="catalog-roles-list" class="catalog-list"></div>
               </div>
@@ -748,11 +551,12 @@
                       <select id="cat-prov-model"></select>
                     </div>
                   </div>
-                  <div class="form-group">
+                  <div id="cat-prov-model-hint" class="compat-hint is-info"></div>
+                  <div class="form-group" style="margin-top:10px;">
                     <label for="cat-prov-desc">Description</label>
                     <input id="cat-prov-desc" placeholder="รายละเอียดการใช้งานหรือ URL อ้างอิง">
                   </div>
-                  <button type="submit" class="btn btn-primary btn-sm">💾 Save / Add Provider</button>
+                  <button type="submit" class="btn btn-primary btn-sm" style="margin-top:10px;">Save / Add Provider</button>
                 </form>
                 <div id="catalog-providers-list" class="catalog-list"></div>
               </div>
@@ -760,44 +564,280 @@
 
             <!-- Models Manager -->
             <div class="settings-block" style="margin-top:16px;">
-              <h3>3. Models Catalog (โมเดลที่เลือกใช้ได้ในแต่ละ Role)</h3>
-              <form id="catalog-model-form" class="studio-form">
-                <div class="form-grid-4">
+              <h3>3. Models Catalog (โมเดลและผู้ให้บริการที่รองรับ)</h3>
+              <details id="catalog-model-form-details" class="context-drawer">
+                <summary class="context-summary">
+                  <span>+ เพิ่ม / แก้ไขโมเดล (Add / Edit Model)</span>
+                  <span class="pill-tag">Manual Catalog Entry</span>
+                </summary>
+                <div class="context-drawer-body">
+                  <form id="catalog-model-form" class="studio-form" style="margin-bottom:0; padding-bottom:0; border-bottom:none;">
+                    <div class="form-grid-4">
+                      <div class="form-group">
+                        <label for="cat-model-id">Model ID</label>
+                        <input id="cat-model-id" required pattern="[0-9a-zA-Z_.:\-/]{1,64}" placeholder="e.g. gpt-6.2">
+                      </div>
+                      <div class="form-group">
+                        <label for="cat-model-name">Display Name</label>
+                        <input id="cat-model-name" required placeholder="e.g. GPT-6.2">
+                      </div>
+                      <div class="form-group">
+                        <label for="cat-model-provider">Primary Provider</label>
+                        <select id="cat-model-provider"></select>
+                      </div>
+                      <div class="form-group">
+                        <label for="cat-model-tier">Tier Label</label>
+                        <select id="cat-model-tier">
+                          <option value="worker_default">Worker Default</option>
+                          <option value="worker_reasoning" selected>Worker Reasoning</option>
+                          <option value="hard_tasks">Hard Tasks Only</option>
+                          <option value="external_webui">External WebUI</option>
+                          <option value="custom">Custom</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="form-group">
+                      <label for="cat-model-compat">Compatible Providers (คั่นด้วยจุลภาค, ตัวเลือกเพิ่มเติม)</label>
+                      <input id="cat-model-compat" placeholder="e.g. gemini, antigravity, opencode (เว้นว่างเพื่อใช้ Primary Provider)">
+                    </div>
+                    <div class="form-actions" style="margin-top:10px;">
+                      <span class="help-text">หมายเหตุ: ระบบบังคับให้โมเดลที่มีชื่อ <code>argon</code> เป็น Review &amp; Merge Only อัตโนมัติ</span>
+                      <button type="submit" class="btn btn-primary btn-sm">Save / Add Model</button>
+                    </div>
+                  </form>
+                </div>
+              </details>
+
+              <div id="models-catalog-toolbar" class="models-toolbar">
+                <div class="models-toolbar-row">
+                  <input id="catalog-model-search" type="search" class="models-search-input" placeholder="ค้นหาโมเดล... เช่น gpt-6, sonnet, hydrogen, opencode" aria-label="Search models">
+                  <select id="catalog-model-source-filter" class="models-source-select" aria-label="Filter models by source">
+                    <option value="all" selected>ทุกแหล่งที่มา (All Sources)</option>
+                    <option value="live_cli">Live CLI</option>
+                    <option value="live_cdp">Live WebUI</option>
+                    <option value="manifest">Manifest</option>
+                    <option value="cli_config">CLI Config</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                  <div class="models-toolbar-actions">
+                    <span id="catalog-model-count" class="pill-tag">0 models</span>
+                    <button id="catalog-models-expand-all-btn" type="button" class="btn btn-ghost btn-sm">ขยายทั้งหมด</button>
+                    <button id="catalog-models-collapse-all-btn" type="button" class="btn btn-ghost btn-sm">พับทั้งหมด</button>
+                  </div>
+                </div>
+                <div id="catalog-model-provider-pills" class="provider-filter-pills" role="group" aria-label="Filter models by provider"></div>
+              </div>
+
+              <div id="catalog-models-list" class="catalog-models-grouped"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 3: Shared References Registry -->
+        <div id="tab-registry" class="tab-panel hidden">
+          <section class="card-panel">
+            <div class="panel-header">
+              <div>
+                <h2 title="คลังข้อมูลอ้างอิงกลาง (Shared References): จัดเก็บ Skill, Tool, Hook และ Knowledge พร้อมรหัสแฮช SHA-256 สำหรับใช้ร่วมกัน" data-tooltip="คลังเอกสารอ้างอิงกลางพร้อมตรวจสอบ SHA-256 (ไม่รันโค้ดอัตโนมัติ)">
+                  Skills · Tools · Hooks · Knowledge Registry
+                </h2>
+                <p class="panel-subtitle">บันทึกคำแนะนำ สเปก API และกฎควบคุมเป็นข้อความอ้างอิงกลางที่ตรวจสอบด้วย SHA-256 (ไม่ถูกนำไปรันเป็นโค้ดอัตโนมัติ)</p>
+              </div>
+              <button id="refresh-registry-btn" class="btn btn-ghost btn-sm" type="button">Refresh Catalog</button>
+            </div>
+
+            <form id="add-asset-form">
+              <div class="form-grid-4">
+                <div class="form-group">
+                  <label for="asset-kind">Kind</label>
+                  <select id="asset-kind">
+                    <option value="skill">Skill</option>
+                    <option value="tool">Tool</option>
+                    <option value="hook">Hook</option>
+                    <option value="knowledge" selected>Knowledge</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="asset-id">Asset Identifier</label>
+                  <input id="asset-id" required pattern="[0-9a-zA-Z_-]{2,64}" placeholder="e.g. audit-checklist">
+                </div>
+                <div class="form-group">
+                  <label for="asset-title">Title</label>
+                  <input id="asset-title" required placeholder="Safety Boundary Checklist">
+                </div>
+                <div class="form-group">
+                  <label for="asset-scope">Scope</label>
+                  <input id="asset-scope" value="shared" placeholder="shared or project-id">
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="asset-content">Content (Instructions / Schema / Reference)</label>
+                <textarea id="asset-content" rows="3" required placeholder="Textual reference content. Immutable once saved."></textarea>
+              </div>
+
+              <div class="form-actions">
+                <span class="help-text">References are text documents verified by SHA-256 digests. Never auto-executed.</span>
+                <button type="submit" class="btn btn-primary btn-sm">Save Reference Asset</button>
+              </div>
+            </form>
+
+            <div id="registry-items" class="registry-cards">
+              <span class="empty-hint">Loading registry items...</span>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 4: MCP Integrations (Standard External MCPs) -->
+        <div id="tab-mcp" class="tab-panel hidden">
+          <section class="card-panel">
+            <div class="panel-header">
+              <div>
+                <h2 title="จัดการการเชื่อมต่อ MCP ภายนอก (External MCP Servers): รองรับเซิร์ฟเวอร์ stdio MCP มาตรฐาน โดยบันทึกลง .runtime/mcp_configs/external.json" data-tooltip="ลงทะเบียนและทดสอบ External MCP Servers (เช่น filesystem และ cross-context)">
+                  External MCP Servers &amp; Stdio Bridge
+                </h2>
+                <p class="panel-subtitle">เชื่อมต่อเซิร์ฟเวอร์ stdio MCP มาตรฐานผ่าน <code>proxy_mcp.py</code> (บันทึกแยกใน <code>.runtime/mcp_configs/external.json</code> และปิดใช้งานเป็นค่าเริ่มต้นเพื่อความปลอดภัย)</p>
+              </div>
+              <div class="bundle-actions">
+                <button id="load-filesystem-preset-btn" class="btn btn-ghost btn-sm" type="button" title="เติมตัวอย่าง Official Filesystem MCP Server ลงในฟอร์ม">Load Filesystem Example</button>
+                <button id="load-crosscontext-preset-btn" class="btn btn-ghost btn-sm" type="button" title="เติมตัวอย่าง Cross-Context Task Exchange MCP ใน repo ลงในฟอร์ม">Load Cross-Context Example</button>
+                <button id="refresh-mcp-btn" class="btn btn-ghost btn-sm" type="button">Refresh Servers</button>
+              </div>
+            </div>
+
+            <form id="register-mcp-form">
+              <div class="form-grid-3">
+                <div class="form-group">
+                  <label for="mcp-server-name">Server Name</label>
+                  <input id="mcp-server-name" required pattern="[0-9a-zA-Z_-]{2,64}" placeholder="filesystem">
+                </div>
+                <div class="form-group">
+                  <label for="mcp-server-command">Command</label>
+                  <input id="mcp-server-command" required placeholder="npx">
+                </div>
+                <div class="form-group">
+                  <label for="mcp-server-args">Arguments</label>
+                  <input id="mcp-server-args" placeholder="--no-install @modelcontextprotocol/server-filesystem@2025.3.28 .">
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="form-group">
+                  <label for="mcp-server-desc">Description</label>
+                  <input id="mcp-server-desc" placeholder="Official MCP Filesystem Server (pinned @2025.3.28, workspace-scoped)">
+                </div>
+                <div class="form-group">
+                  <label for="mcp-server-enabled">Status</label>
+                  <select id="mcp-server-enabled">
+                    <option value="false" selected>Disabled (Default)</option>
+                    <option value="true">Enabled (Active in Proxy)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <span class="help-text">Saved to <code>.runtime/mcp_configs/external.json</code> (Port 9121 &amp; protected workspace boundaries enforced).</span>
+                <div class="bundle-actions">
+                  <button id="probe-mcp-form-btn" type="button" class="btn btn-ghost btn-sm">Probe Command</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Save MCP Server</button>
+                </div>
+              </div>
+            </form>
+
+            <div id="external-mcp-list" class="registry-cards">
+              <span class="empty-hint">Loading external MCP servers...</span>
+            </div>
+
+            <div class="synthesis-panel" style="margin-top: 16px;">
+              <div class="synthesis-header">
+                <div>
+                  <h3>Connection &amp; Discovery Result</h3>
+                </div>
+              </div>
+              <pre id="mcp-probe-output" class="code-preview">Click "Probe" on any registered server (or load the Filesystem / Cross-Context example) to verify executable readiness.</pre>
+            </div>
+          </section>
+        </div>
+
+        <!-- TAB 5: Settings -->
+        <div id="tab-settings" class="tab-panel hidden">
+          <section class="card-panel">
+            <div class="panel-header">
+              <div>
+                <h2 title="ตั้งค่าระบบ (Settings): จัดการ Active Working Directory, รายชื่อ External MCP Servers และสิทธิ์ Model Policy Overrides" data-tooltip="ตั้งค่า Working Directory, External MCP และ Model Policy Overrides">
+                  Dashboard &amp; Workspace Settings
+                </h2>
+              </div>
+              <div class="job-meta">
+                <label for="settings-user-role" style="margin:0;">Active Role:</label>
+                <select id="settings-user-role" style="padding:4px 8px; font-size:12px;">
+                  <option value="operator" selected>operator (Standard)</option>
+                  <option value="reviewer">reviewer (Policy Review &amp; Merge)</option>
+                </select>
+              </div>
+            </div>
+
+            <form id="settings-form">
+              <div class="settings-block">
+                <h3>1. Working Directory (<code>working_directory</code>)</h3>
+                <p class="role-desc">กำหนดโฟลเดอร์ทำงานปัจจุบัน ระบบ PathGuard จะไม่อนุญาตให้ตั้งค่านอกโฟลเดอร์โครงการหรือเข้าถึงโฟลเดอร์ต้องห้าม (<code>.git</code>, <code>.runtime/keys</code>, <code>REA Project</code>)</p>
+                <div class="form-group">
+                  <label for="settings-workdir-input">Active Working Directory Path</label>
+                  <input id="settings-workdir-input" required placeholder=".">
+                </div>
+              </div>
+
+              <div class="settings-block">
+                <h3>2. External MCP Servers (<code>external_mcp_servers</code>)</h3>
+                <p class="role-desc">แก้ไขรายการ External MCP Servers (เช่น <code>filesystem</code> หรือ <code>cross-context</code>) ในรูปแบบ JSON ซึ่งจะซิงค์ไปยัง <code>.runtime/mcp_configs/external.json</code> และฐานข้อมูล SQLite</p>
+                <div class="form-group">
+                  <label for="settings-external-mcp-json">External MCP Servers Map (JSON)</label>
+                  <textarea id="settings-external-mcp-json" rows="6" spellcheck="false"></textarea>
+                </div>
+              </div>
+
+              <div class="settings-block">
+                <div class="card-top" style="margin-bottom:8px;">
+                  <h3>3. Model Policy Overrides (<code>model_policy_overrides</code>)</h3>
+                  <span id="policy-role-lock-badge" class="status-tag blocked">LOCKED (REQUIRES REVIEWER ROLE)</span>
+                </div>
+                <p id="policy-role-hint" class="role-desc">เฉพาะผู้ใช้งานที่มีสิทธิ์ <code>reviewer</code> เท่านั้นจึงจะสามารถแก้ไข Model Policy Overrides ได้ (เพื่อป้องกันไม่ให้ Worker ปรับสิทธิ์ใช้ Gemini 4 Argon เอง)</p>
+                <div class="form-grid-2">
                   <div class="form-group">
-                    <label for="cat-model-id">Model ID</label>
-                    <input id="cat-model-id" required pattern="[0-9a-zA-Z_.-]{1,64}" placeholder="e.g. gpt-5.4-thinking">
+                    <label for="settings-default-worker-model">Default Worker Model Override</label>
+                    <select id="settings-default-worker-model" disabled>
+                      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                      <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                      <option value="claude-sonnet-5.5">claude-sonnet-5.5</option>
+                    </select>
                   </div>
                   <div class="form-group">
-                    <label for="cat-model-name">Display Name</label>
-                    <input id="cat-model-name" required placeholder="e.g. GPT-5.4 Thinking">
-                  </div>
-                  <div class="form-group">
-                    <label for="cat-model-provider">Provider</label>
-                    <select id="cat-model-provider"></select>
-                  </div>
-                  <div class="form-group">
-                    <label for="cat-model-tier">Tier Label</label>
-                    <select id="cat-model-tier">
-                      <option value="worker_default">Worker Default</option>
-                      <option value="worker_reasoning" selected>Worker Reasoning</option>
-                      <option value="hard_tasks">Hard Tasks Only</option>
-                      <option value="external_webui">External WebUI</option>
-                      <option value="custom">Custom</option>
+                    <label for="settings-allow-argon-override">Argon Override Mode</label>
+                    <select id="settings-allow-argon-override" disabled>
+                      <option value="false" selected>False (Strict Review &amp; Merge Only)</option>
+                      <option value="true">True (Reviewer Emergency Override)</option>
                     </select>
                   </div>
                 </div>
-                <div class="form-actions" style="margin-top:6px;">
-                  <span class="help-text">หมายเหตุ: ระบบบังคับล็อกให้โมเดลที่มีชื่อ `argon` เป็น Review &amp; Merge Only อัตโนมัติ</span>
-                  <button type="submit" class="btn btn-primary btn-sm">💾 Save / Add Model</button>
+                <div class="form-group" style="margin-top:10px;">
+                  <label for="settings-policy-notes">Policy Override Notes</label>
+                  <input id="settings-policy-notes" disabled placeholder="Reason for policy override (reviewer audit log)">
                 </div>
-              </form>
-              <div id="catalog-models-list" class="catalog-list catalog-models-grid"></div>
-            </div>
+              </div>
+
+              <div class="form-actions">
+                <span id="settings-status-banner" class="help-text">Settings are persisted in SQLite WAL DB (<code>dashboard_settings.db</code>).</span>
+                <div class="bundle-actions">
+                  <button id="reload-settings-btn" type="button" class="btn btn-ghost btn-sm">Reload Settings</button>
+                  <button id="save-settings-btn" type="submit" class="btn btn-primary">Save Settings</button>
+                </div>
+              </div>
+            </form>
           </section>
         </div>
       </div>
 
-      <div id="toast" class="toast hidden"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     </main>
   </div>
 </body>

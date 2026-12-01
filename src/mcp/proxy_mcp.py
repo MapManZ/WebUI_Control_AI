@@ -1,4 +1,4 @@
-"""Dynamic External MCP Proxy & Registry (supports Lnwjud and custom stdio MCP servers).
+"""Dynamic External MCP Proxy & Registry (supports standard stdio MCP servers).
 
 Stores server configurations in `.runtime/mcp_configs/external.json` and exposes
 both programmatic probing/bridging and a JSON-RPC 2.0 stdio MCP proxy server.
@@ -150,13 +150,22 @@ def encrypt_env(env: Dict[str, str], existing_env: Optional[Dict[str, str]] = No
     return out
 
 BUILTIN_PRESETS: Dict[str, Dict[str, Any]] = {
-    "lnwjud": {
-        "name": "lnwjud",
+    "filesystem": {
+        "name": "filesystem",
         "command": "npx",
-        "args": ["--no-install", "@engasnm111/lnwjud@1.0.0"],
+        "args": ["--no-install", "@modelcontextprotocol/server-filesystem@2025.3.28", "."],
         "env": {},
         "enabled": False,
-        "description": "Lnwjud External MCP Server (@engasnm111/lnwjud@1.0.0)",
+        "description": "Official MCP Filesystem Server (pinned @2025.3.28, workspace-scoped)",
+        "working_directory": "",
+    },
+    "cross-context": {
+        "name": "cross-context",
+        "command": "py",
+        "args": ["-3.14", "-m", "extensions.cross_context.cross_context_mcp"],
+        "env": {},
+        "enabled": False,
+        "description": "Built-in Cross-Context Task Exchange MCP Server (stdio)",
         "working_directory": "",
     },
 }
@@ -567,12 +576,12 @@ def call_external_mcp_tool(
 BUILTIN_PROXY_TOOLS = [
     {
         "name": "proxy_list_servers",
-        "description": "List all registered external MCP servers (including Lnwjud) from external.json.",
+        "description": "List all registered external MCP servers (including standard presets like filesystem and cross-context) from external.json.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "proxy_probe_server",
-        "description": "Probe an external MCP server by name (or preset like 'lnwjud').",
+        "description": "Probe an external MCP server by name (or standard preset like 'filesystem' or 'cross-context').",
         "inputSchema": {
             "type": "object",
             "properties": {

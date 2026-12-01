@@ -7,6 +7,12 @@ let relayJobsCache = [];
 let supervisorJobsCache = [];
 let draftRoster = [];
 let activeRosterDraft = [];
+let lastDiscoveryInfo = null;
+let currentWorkingDirInfo = null;
+let modelsFilterProvider = "all";
+let modelsFilterSearch = "";
+let modelsFilterSource = "all";
+let modelsExpandOverride = null;
 
 const MODEL_META = {
   "gemini-3.8-flash": { label: "Default Worker", cls: "flash" },
@@ -18,9 +24,57 @@ const MODEL_META = {
 const TAB_TITLES = {
   relay: "Relay, Brainstorm & Verification Board",
   catalog: "Roles, Providers & Models Studio",
-  mcp: "MCP Integrations (Lnwjud & External)",
+  registry: "Shared References Registry",
+  mcp: "MCP Integrations (External Stdio Servers)",
   settings: "Settings & Workspace Policy",
 };
+
+const FALLBACK_PROVIDERS = [
+  { id: "claude", name: "Claude (WebUI)", kind: "webui", default_model: "claude-sonnet-5.5" },
+  { id: "chatgpt", name: "ChatGPT (WebUI)", kind: "webui", default_model: "gpt-6.2" },
+  { id: "gemini", name: "Gemini (WebUI)", kind: "webui", default_model: "gemini-4-hydrogen" },
+  { id: "deepseek", name: "DeepSeek (WebUI)", kind: "webui", default_model: "deepseek-reasoner" },
+  { id: "glm", name: "GLM (WebUI)", kind: "webui", default_model: "glm-5.3" },
+  { id: "antigravity", name: "Antigravity CLI (Local)", kind: "cli", default_model: "gemini-4-hydrogen-medium" },
+  { id: "opencode", name: "OpenCode CLI (Local)", kind: "cli", default_model: "opencode/big-pickle" },
+  { id: "hermes", name: "Hermes CLI (Local)", kind: "cli", default_model: "upstage/solar-mini4:free" },
+  { id: "dsh", name: "DeepSeek Harness CLI (Local)", kind: "cli", default_model: "deepseek-reasoner" },
+];
+
+const FALLBACK_MODELS = [
+  { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", provider: "gemini", compatible_providers: ["gemini"], allow_worker: true, source: "manifest" },
+  { id: "gemini-4-neon", name: "Gemini 4 Neon", provider: "gemini", compatible_providers: ["gemini"], allow_worker: true, source: "manifest" },
+  { id: "gemini-4-carbon", name: "Gemini 4 Carbon", provider: "gemini", compatible_providers: ["gemini"], allow_worker: true, source: "manifest" },
+  { id: "gemini-auto", name: "Gemini Auto", provider: "gemini", compatible_providers: ["gemini"], allow_worker: true, source: "manifest" },
+  { id: "claude-sonnet-5.5", name: "Claude Sonnet 5.5", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-opus-5.5", name: "Claude Opus 5.5", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-fable-5.2", name: "Claude Fable 5.2", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-haiku-5.5", name: "Claude Haiku 5.5", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-fable-5.1", name: "Claude Fable 5.1", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-fable-5", name: "Claude Fable 5", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-opus-5", name: "Claude Opus 5", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-sonnet-5", name: "Claude Sonnet 5", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-opus-4.8", name: "Claude Opus 4.8", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-opus-4.7", name: "Claude Opus 4.7", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-opus-4.6", name: "Claude Opus 4.6", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6", provider: "claude", compatible_providers: ["claude"], allow_worker: true, source: "manifest" },
+  { id: "gpt-6.2", name: "GPT-6.2", provider: "chatgpt", compatible_providers: ["chatgpt"], allow_worker: true, source: "manifest" },
+  { id: "gpt-6", name: "GPT-6", provider: "chatgpt", compatible_providers: ["chatgpt"], allow_worker: true, source: "manifest" },
+  { id: "gpt-5.6-sol", name: "GPT-5.6 Sol", provider: "chatgpt", compatible_providers: ["chatgpt"], allow_worker: true, source: "manifest" },
+  { id: "deepseek-reasoner", name: "DeepSeek Reasoner (DeepThink)", provider: "deepseek", compatible_providers: ["deepseek"], allow_worker: true, source: "manifest" },
+  { id: "deepseek-chat", name: "DeepSeek Chat", provider: "deepseek", compatible_providers: ["deepseek"], allow_worker: true, source: "manifest" },
+  { id: "glm-5.3", name: "GLM-5.3", provider: "glm", compatible_providers: ["glm"], allow_worker: true, source: "manifest" },
+  { id: "glm-5.3-flash", name: "GLM-5.3 Flash", provider: "glm", compatible_providers: ["glm"], allow_worker: true, source: "manifest" },
+  { id: "glm-5.2", name: "GLM-5.2", provider: "glm", compatible_providers: ["glm"], allow_worker: true, source: "manifest" },
+  { id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)", provider: "antigravity", compatible_providers: ["antigravity"], allow_worker: true, source: "cli_config" },
+  { id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)", provider: "antigravity", compatible_providers: ["antigravity"], allow_worker: true, source: "cli_config" },
+  { id: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)", provider: "antigravity", compatible_providers: ["antigravity"], allow_worker: true, source: "cli_config" },
+  { id: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)", provider: "antigravity", compatible_providers: ["antigravity"], allow_worker: true, source: "cli_config" },
+  { id: "opencode/big-pickle", name: "OpenCode Big Pickle", provider: "opencode", compatible_providers: ["opencode"], allow_worker: true, source: "cli_config" },
+  { id: "opencode/claude-sonnet-5-5", name: "opencode/claude-sonnet-5-5", provider: "opencode", compatible_providers: ["opencode"], allow_worker: true, source: "cli_config" },
+  { id: "google/gemini-4-hydrogen", name: "google/gemini-4-hydrogen", provider: "opencode", compatible_providers: ["opencode"], allow_worker: true, source: "cli_config" },
+  { id: "upstage/solar-mini4:free", name: "upstage/solar-mini4:free", provider: "hermes", compatible_providers: ["hermes"], allow_worker: true, source: "cli_config" },
+];
 
 function escapeHtml(text) {
   return String(text ?? "")
@@ -97,6 +151,8 @@ function switchTab(tabName) {
   }
   if (tabName === "catalog") {
     loadCatalog();
+  } else if (tabName === "registry") {
+    loadRegistry();
   } else if (tabName === "mcp") {
     loadExternalMcps();
   } else if (tabName === "settings") {
@@ -106,8 +162,12 @@ function switchTab(tabName) {
 
 function renderWorkingDirectory(info) {
   if (!info || !info.working_directory) return;
+  currentWorkingDirInfo = info;
   const fullPath = info.working_directory;
   const relPath = info.relative_path || ".";
+  const parentProj = info.parent_project || (fullPath.split(/[\\/]/).filter(Boolean).pop() || "Workspace");
+  const gitBranch = info.git_branch || "no-git";
+
   const sidebarEl = document.getElementById("sidebar-workdir-path");
   const topbarEl = document.getElementById("topbar-workdir-path");
   const settingsInput = document.getElementById("settings-workdir-input");
@@ -117,7 +177,58 @@ function renderWorkingDirectory(info) {
   if (settingsInput && document.activeElement !== settingsInput) {
     settingsInput.value = fullPath;
   }
-  document.title = `WebUI Control AI · Orchestra [${relPath === "." ? fullPath : relPath}]`;
+
+  const relayProjEl = document.getElementById("relay-parent-project");
+  const relayRelEl = document.getElementById("relay-workdir-rel");
+  const relayBranchEl = document.getElementById("relay-git-branch");
+  const relayFullEl = document.getElementById("relay-workdir-full");
+  if (relayProjEl) relayProjEl.textContent = parentProj;
+  if (relayRelEl) relayRelEl.textContent = relPath;
+  if (relayBranchEl) relayBranchEl.textContent = gitBranch;
+  if (relayFullEl) {
+    relayFullEl.textContent = fullPath;
+    relayFullEl.title = fullPath;
+  }
+
+  document.title = `WebUI Control AI · Orchestra [${relPath === "." ? parentProj : relPath}]`;
+}
+
+function buildContextChip(label, value, { title = "", warn = false } = {}) {
+  const chip = el("span", `ctx-chip${warn ? " is-fallback" : ""}`);
+  if (title) chip.title = title;
+  chip.appendChild(document.createTextNode(`${label}: `));
+  chip.appendChild(el("code", "", value));
+  return chip;
+}
+
+function renderActiveJobContextBar(job) {
+  const bar = document.getElementById("active-job-context-bar");
+  if (!bar) return;
+  bar.replaceChildren();
+  if (!job) {
+    bar.classList.add("hidden");
+    return;
+  }
+  const proj = job.parent_project || currentWorkingDirInfo?.parent_project || "WebUI_Control_AI";
+  const relDir = job.relative_workdir || currentWorkingDirInfo?.relative_path || ".";
+  const fullDir = job.working_directory || currentWorkingDirInfo?.working_directory || "";
+  const branch = job.git_branch || currentWorkingDirInfo?.git_branch || "";
+
+  bar.appendChild(buildContextChip("Project", proj, { title: fullDir }));
+  bar.appendChild(buildContextChip("Dir", relDir, { title: fullDir }));
+  if (branch) bar.appendChild(buildContextChip("Branch", branch));
+  if (fullDir) bar.appendChild(buildContextChip("Path", fullDir, { title: fullDir }));
+  if (job.workdir_recorded === false) {
+    bar.appendChild(el("span", "ctx-chip is-fallback", "ใช้ Workspace ปัจจุบัน (Fallback)"));
+  }
+  if (job.parent_job_id) {
+    const pBtn = el("button", "btn btn-ghost btn-sm ctx-chip-btn", `Parent Job: ${job.parent_job_id}`);
+    pBtn.type = "button";
+    pBtn.title = "เปิดดู Job ต้นทาง";
+    pBtn.addEventListener("click", () => loadJob(job.parent_job_id));
+    bar.appendChild(pBtn);
+  }
+  bar.classList.remove("hidden");
 }
 
 async function loadWorkingDirectory() {
@@ -150,10 +261,287 @@ function populateSelectOptions(selectEl, items, selectedValue, formatLabel) {
   }
 }
 
+function getCatalogProviders() {
+  return (agentCatalog.providers && agentCatalog.providers.length) ? agentCatalog.providers : FALLBACK_PROVIDERS;
+}
+
+function getCatalogModels({ includeArgon = false } = {}) {
+  const raw = (agentCatalog.models && agentCatalog.models.length) ? agentCatalog.models : FALLBACK_MODELS;
+  if (includeArgon) return raw;
+  return raw.filter((m) => m.allow_worker !== false && !String(m.id || "").toLowerCase().includes("argon"));
+}
+
+function getProviderById(providerId) {
+  const pid = String(providerId || "").trim().toLowerCase();
+  return getCatalogProviders().find((p) => String(p.id || "").trim().toLowerCase() === pid) || null;
+}
+
+function isModelCompatibleWithProvider(modelObj, providerId) {
+  if (!modelObj || !providerId) return false;
+  const pid = String(providerId).trim().toLowerCase();
+  const primary = String(modelObj.provider || "").trim().toLowerCase();
+  if (primary === pid) return true;
+  if (Array.isArray(modelObj.compatible_providers)) {
+    return modelObj.compatible_providers.some((cp) => String(cp || "").trim().toLowerCase() === pid);
+  }
+  return false;
+}
+
+function getCompatibleModels(providerId, { includeArgon = false } = {}) {
+  const pid = String(providerId || "").trim().toLowerCase();
+  const models = getCatalogModels({ includeArgon });
+  const providerObj = getProviderById(pid);
+  const provDefaultId = String(providerObj?.default_model || "").trim();
+  const matched = models.filter((m) => isModelCompatibleWithProvider(m, pid) || (provDefaultId && m.id === provDefaultId));
+  matched.sort((a, b) => {
+    if (a.id === provDefaultId && b.id !== provDefaultId) return -1;
+    if (b.id === provDefaultId && a.id !== provDefaultId) return 1;
+    return 0;
+  });
+  return matched;
+}
+
+function getRecommendedModelForProvider(providerId, { includeArgon = false } = {}) {
+  const compatible = getCompatibleModels(providerId, { includeArgon });
+  if (!compatible.length) return null;
+  const prov = getProviderById(providerId);
+  if (prov && prov.default_model && compatible.some((m) => m.id === prov.default_model)) {
+    return prov.default_model;
+  }
+  return compatible[0].id;
+}
+
+function formatModelSourceTag(modelObj) {
+  const src = String(modelObj?.source || "catalog").toLowerCase();
+  if (src === "live_cdp") return "Live WebUI";
+  if (src === "live_cli") return "Live CLI";
+  if (src === "cli_config") return "CLI Config";
+  if (src === "manifest") return "Manifest";
+  if (src === "custom") return "Custom";
+  return "Catalog";
+}
+
+function getVerifiedDiscoveryModels(providerId, discoveryInfo = lastDiscoveryInfo) {
+  if (!discoveryInfo || !Array.isArray(discoveryInfo.discovered_models)) return [];
+  const pid = String(providerId || "").trim().toLowerCase();
+  return discoveryInfo.discovered_models.filter((m) => {
+    const src = String(m?.source || "").toLowerCase();
+    if (!["live_cdp", "live_cli", "cli_config", "manifest"].includes(src)) return false;
+    return isModelCompatibleWithProvider(m, pid);
+  });
+}
+
+function evaluateProviderModelCompatibility(providerId, modelId, discoveryInfo = lastDiscoveryInfo) {
+  const prov = getProviderById(providerId);
+  const provLabel = prov ? `${prov.name}` : (providerId || "Unknown");
+  const compatible = getCompatibleModels(providerId);
+  const recommendedId = getRecommendedModelForProvider(providerId);
+  const recModelObj = compatible.find((m) => m.id === recommendedId) || null;
+  const recLabel = recModelObj ? `${recModelObj.name} (${recModelObj.id})` : (recommendedId || "-");
+
+  if (!compatible.length) {
+    return {
+      status: "no_models",
+      compatibleModels: [],
+      recommendedModelId: null,
+      message: `ยังไม่มีโมเดลที่ผูกกับ ${provLabel} ใน Models Catalog`,
+      suggestion: `แนะนำ: เพิ่มโมเดลสำหรับ '${providerId}' ที่ส่วน "3. Models Catalog" ด้านล่าง หรือเลือกเพิ่มใน Compatible Providers ของโมเดลที่มีอยู่`,
+    };
+  }
+
+  const cleanModelId = String(modelId || "").trim();
+  const matchedModel = compatible.find((m) => m.id === cleanModelId);
+  if (!cleanModelId) {
+    return {
+      status: "mismatch",
+      compatibleModels: compatible,
+      recommendedModelId: recommendedId,
+      message: `ยังไม่ได้ระบุโมเดลสำหรับ ${provLabel}`,
+      suggestion: `แนะนำให้ใช้โมเดลเริ่มต้น: ${recLabel}`,
+    };
+  }
+
+  if (!matchedModel) {
+    const modObj = getCatalogModels({ includeArgon: true }).find((m) => m.id === cleanModelId);
+    const modOwner = modObj?.provider ? ` (ผูกกับค่าย ${modObj.provider})` : "";
+    return {
+      status: "mismatch",
+      compatibleModels: compatible,
+      recommendedModelId: recommendedId,
+      message: `โมเดล '${cleanModelId}'${modOwner} ไม่รองรับบน ${provLabel}`,
+      suggestion: `อาจส่งคำสั่งแล้วใช้งานไม่ได้ แนะนำให้สลับเป็น ${recLabel} (${compatible.length} โมเดลที่รองรับ)`,
+    };
+  }
+
+  const verifiedList = getVerifiedDiscoveryModels(providerId, discoveryInfo);
+  if (verifiedList.length > 0) {
+    const verifiedIds = new Set(verifiedList.map((v) => v.id));
+    if (!verifiedIds.has(cleanModelId)) {
+      const latestRec = verifiedList[0];
+      return {
+        status: "stale",
+        isStale: true,
+        compatibleModels: compatible,
+        recommendedModelId: latestRec.id,
+        verifiedSource: latestRec.source,
+        message: `โมเดล '${cleanModelId}' อาจไม่อัปเดต (Unverified / Stale บน ${provLabel})`,
+        suggestion: `ตรวจพบโมเดลล่าสุดที่ยืนยันแล้ว: ${latestRec.name || latestRec.id} (${latestRec.id}) [${formatModelSourceTag(latestRec)}]`,
+      };
+    }
+  }
+
+  return {
+    status: "ok",
+    compatibleModels: compatible,
+    recommendedModelId: recommendedId,
+    message: `รองรับกับ ${provLabel} (${compatible.length} โมเดลพร้อมใช้)`,
+    suggestion: `โมเดลแนะนำ: ${recLabel}`,
+  };
+}
+
+function renderCompatHint(hintEl, evalRes, onFixClick = null) {
+  if (!hintEl) return;
+  hintEl.replaceChildren();
+  hintEl.className = `compat-hint ${
+    evalRes.status === "ok" ? "is-ok" : (evalRes.status === "mismatch" || evalRes.status === "stale" ? "is-warn" : "is-info")
+  }`;
+  const msgWrap = el("div", "compat-hint-text");
+  msgWrap.appendChild(el("strong", "", evalRes.message));
+  if (evalRes.suggestion) {
+    msgWrap.appendChild(document.createTextNode(` — ${evalRes.suggestion}`));
+  }
+  hintEl.appendChild(msgWrap);
+
+  if ((evalRes.status === "mismatch" || evalRes.status === "stale") && evalRes.recommendedModelId && typeof onFixClick === "function") {
+    const btnText = evalRes.status === "stale"
+      ? `สลับเป็นโมเดลล่าสุด (${evalRes.recommendedModelId})`
+      : `ใช้โมเดลแนะนำ (${evalRes.recommendedModelId})`;
+    const fixBtn = el("button", "btn btn-ghost btn-sm", btnText);
+    fixBtn.type = "button";
+    fixBtn.addEventListener("click", () => onFixClick(evalRes.recommendedModelId));
+    hintEl.appendChild(fixBtn);
+  }
+}
+
+function syncRoleFormModelOptions(preferredModelId = null, { autoPickOnChange = false } = {}) {
+  const provSel = document.getElementById("cat-role-provider");
+  const modSel = document.getElementById("cat-role-model");
+  const hintEl = document.getElementById("cat-role-compat-hint");
+  if (!provSel || !modSel) return;
+
+  const provId = provSel.value;
+  const compatible = getCompatibleModels(provId);
+  const recId = getRecommendedModelForProvider(provId);
+  let targetModel = autoPickOnChange ? (recId || "") : (preferredModelId !== null ? preferredModelId : modSel.value);
+  if (!targetModel && recId) targetModel = recId;
+
+  const compatEval = evaluateProviderModelCompatibility(provId, targetModel);
+  let optionsList = [...compatible];
+  if (compatEval.status === "mismatch" && targetModel) {
+    optionsList.unshift({
+      id: targetModel,
+      name: `${targetModel} [ไม่ตรงกับ Provider นี้]`,
+      source: "catalog",
+    });
+  } else if (!optionsList.length) {
+    optionsList = [{ id: "", name: "-- ยังไม่มีโมเดลสำหรับ Provider นี้ --" }];
+  }
+
+  populateSelectOptions(modSel, optionsList, targetModel, (m) => {
+    if (!m.id) return m.name;
+    const base = `${m.name || m.id} (${m.id}) · ${formatModelSourceTag(m)}`;
+    if (compatEval.status === "stale" && m.id === targetModel) {
+      return `${base} [Unverified]`;
+    }
+    return base;
+  });
+  renderCompatHint(hintEl, compatEval, (recModelId) => {
+    syncRoleFormModelOptions(recModelId, { autoPickOnChange: false });
+    showToast(`เปลี่ยนโมเดลเป็น '${recModelId}' ให้ตรงกับ ${provId} แล้ว`);
+  });
+}
+
+function syncProviderDefaultModelOptions(providerId = null, preferredModelId = null) {
+  const provIdEl = document.getElementById("cat-prov-id");
+  const provModelSel = document.getElementById("cat-prov-model");
+  const hintEl = document.getElementById("cat-prov-model-hint");
+  if (!provModelSel) return;
+
+  const pid = (providerId !== null ? providerId : (provIdEl?.value || "")).trim().toLowerCase();
+  const compatible = pid ? getCompatibleModels(pid) : [];
+  const allWorker = getCatalogModels();
+  const items = compatible.length ? compatible : allWorker;
+  const target = preferredModelId || (compatible.length ? compatible[0].id : (provModelSel.value || allWorker[0]?.id));
+  populateSelectOptions(provModelSel, items, target, (m) => `${m.name} (${m.id})`);
+
+  if (hintEl) {
+    const info = compatible.length
+      ? {
+          status: "ok",
+          message: `พบ ${compatible.length} โมเดลที่รองรับ '${pid}'`,
+          suggestion: "สามารถเพิ่มโมเดลใหม่ให้ Provider นี้ได้ที่ส่วนที่ 3 ด้านล่าง",
+        }
+      : {
+          status: "info",
+          message: pid ? `Provider '${pid}' ยังไม่มีโมเดลเฉพาะตัวใน Catalog` : "กำลังแสดงโมเดลทั้งหมดเป็นค่าเริ่มต้น",
+          suggestion: "หากเพิ่ม Custom Provider ใหม่ อย่าลืมเพิ่มโมเดลหรือกำหนด Compatible Providers ที่ส่วนที่ 3",
+        };
+    renderCompatHint(hintEl, info);
+  }
+}
+
+function syncDraftLegacyProviderDropdowns() {
+  ["B", "C", "D"].forEach((cid) => {
+    const legSel = document.getElementById(`provider-${cid.toLowerCase()}`);
+    const hit = draftRoster.find((p) => p.context_id === cid);
+    if (legSel && hit && hit.provider) {
+      legSel.value = hit.provider;
+    }
+  });
+}
+
+function updateRosterCompatBanner(bannerId, list, containerId, isDraft) {
+  const banner = document.getElementById(bannerId);
+  if (!banner) return;
+  const mismatched = list.filter((it) => evaluateProviderModelCompatibility(it.provider, it.model).status === "mismatch");
+  const missing = list.filter((it) => evaluateProviderModelCompatibility(it.provider, it.model).status === "no_models");
+
+  if (!mismatched.length && !missing.length) {
+    banner.replaceChildren();
+    banner.classList.add("hidden");
+    return;
+  }
+
+  banner.classList.remove("hidden");
+  banner.replaceChildren();
+  const txt = el("div", "compat-hint-text");
+  if (mismatched.length) {
+    const names = mismatched.map((m) => `${m.context_id} (${m.provider} != ${m.model})`).join(", ");
+    txt.appendChild(el("strong", "", `พบคู่ Provider-Model ที่ไม่ตรงกัน ${mismatched.length} รายการ: `));
+    txt.appendChild(document.createTextNode(`${names} — แนะนำให้ปรับเป็นโมเดลของค่ายนั้นเพื่อป้องกันความผิดพลาด`));
+    banner.appendChild(txt);
+    const fixAllBtn = el("button", "btn btn-ghost btn-sm", "ปรับทั้งหมดให้ตรง Provider");
+    fixAllBtn.type = "button";
+    fixAllBtn.addEventListener("click", () => {
+      mismatched.forEach((item) => {
+        const rec = getRecommendedModelForProvider(item.provider);
+        if (rec) item.model = rec;
+      });
+      renderRosterList(containerId, list, isDraft);
+      showToast("ปรับโมเดลใน Roster ให้ตรงกับ Provider เรียบร้อยแล้ว");
+    });
+    banner.appendChild(fixAllBtn);
+  } else {
+    const names = missing.map((m) => m.provider).join(", ");
+    txt.appendChild(el("strong", "", `Custom Provider (${names}) ยังไม่มีโมเดลใน Catalog: `));
+    txt.appendChild(document.createTextNode("ไปที่แท็บ Roles & Models เพื่อเพิ่มโมเดลหรือกำหนด Compatible Providers"));
+    banner.appendChild(txt);
+  }
+}
+
 function populateAllCatalogControls() {
-  const providers = agentCatalog.providers || [];
-  const models = agentCatalog.models || [];
-  const workerModels = models.filter((m) => m.allow_worker !== false && !String(m.id || "").toLowerCase().includes("argon"));
+  const providers = getCatalogProviders();
+  const models = getCatalogModels({ includeArgon: true });
   const presets = agentCatalog.team_presets || [];
 
   const modelTierSel = document.getElementById("model-tier");
@@ -170,11 +558,13 @@ function populateAllCatalogControls() {
     populateSelectOptions(presetSel, presets, presetSel.value || "brainstorm_practical", (p) => `Preset: ${p.name}`);
   }
 
-  // Studio selects
-  populateSelectOptions(document.getElementById("cat-role-provider"), providers, null, (p) => `${p.name} (${p.id})`);
-  populateSelectOptions(document.getElementById("cat-role-model"), workerModels.length ? workerModels : models, null, (m) => `${m.name} (${m.id})`);
-  populateSelectOptions(document.getElementById("cat-prov-model"), workerModels.length ? workerModels : models, null, (m) => `${m.name} (${m.id})`);
-  populateSelectOptions(document.getElementById("cat-model-provider"), providers, null, (p) => `${p.name} (${p.id})`);
+  // Studio selects with Provider -> Model filtering (preserve user's current selection)
+  const catRoleProvEl = document.getElementById("cat-role-provider");
+  populateSelectOptions(catRoleProvEl, providers, catRoleProvEl?.value || null, (p) => `${p.name} (${p.id})`);
+  syncRoleFormModelOptions(null, { autoPickOnChange: false });
+  syncProviderDefaultModelOptions(null, null);
+  const catModProvEl = document.getElementById("cat-model-provider");
+  populateSelectOptions(catModProvEl, providers, catModProvEl?.value || null, (p) => `${p.name} (${p.id})`);
 }
 
 function renderRosterList(containerId, list, isDraft = true) {
@@ -182,23 +572,11 @@ function renderRosterList(containerId, list, isDraft = true) {
   if (!container) return;
   container.replaceChildren();
 
-  const providers = agentCatalog.providers || [
-    { id: "claude", name: "Claude", kind: "webui" },
-    { id: "chatgpt", name: "ChatGPT", kind: "webui" },
-    { id: "gemini", name: "Gemini", kind: "webui" },
-    { id: "deepseek", name: "DeepSeek", kind: "webui" },
-    { id: "glm", name: "GLM", kind: "webui" },
-  ];
-  const models = (agentCatalog.models || [
-    { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash", allow_worker: true },
-    { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", allow_worker: true },
-    { id: "claude-sonnet-5.5", name: "Claude Sonnet 5.5", allow_worker: true },
-    { id: "gpt-5.4-thinking", name: "GPT-5.4 Thinking", allow_worker: true },
-    { id: "deepseek-r1", name: "DeepSeek R1", allow_worker: true },
-  ]).filter((m) => m.allow_worker !== false && !String(m.id || "").toLowerCase().includes("argon"));
+  const providers = getCatalogProviders();
 
   list.forEach((item, idx) => {
-    const row = el("div", "roster-row");
+    const compat = evaluateProviderModelCompatibility(item.provider, item.model);
+    const row = el("div", "roster-row" + (compat.status === "mismatch" ? " is-mismatch" : ""));
 
     const cidInput = document.createElement("input");
     cidInput.value = item.context_id || `R${idx + 1}`;
@@ -219,22 +597,60 @@ function renderRosterList(containerId, list, isDraft = true) {
     const provSel = document.createElement("select");
     provSel.title = "เลือก Provider (WebUI / CLI / Custom)";
     populateSelectOptions(provSel, providers, item.provider || "chatgpt", (p) => `${p.name || p.id}`);
+
+    const modSel = document.createElement("select");
+    modSel.title = "เลือก Model ที่รองรับกับ Provider นี้";
+
+    const fillRowModels = () => {
+      const ev = evaluateProviderModelCompatibility(item.provider, item.model);
+      let modelItems = [...ev.compatibleModels];
+      if (ev.status === "mismatch" && item.model) {
+        modelItems.unshift({ id: item.model, name: `${item.model} [ไม่ตรงกับ Provider]` });
+      } else if (!modelItems.length) {
+        modelItems = item.model
+          ? [{ id: item.model, name: `${item.model} (กำหนดเอง)` }]
+          : [{ id: "", name: "-- เพิ่มโมเดลใน Roles & Models --" }];
+      }
+      populateSelectOptions(modSel, modelItems, item.model || ev.recommendedModelId || "", (m) => (m.name || m.id));
+      row.classList.toggle("is-mismatch", ev.status === "mismatch");
+      modSel.title = ev.suggestion || "เลือก Model สำหรับบทบาทนี้";
+    };
+    fillRowModels();
+
     provSel.addEventListener("change", () => {
       item.provider = provSel.value;
+      const rec = getRecommendedModelForProvider(item.provider);
+      if (rec) {
+        item.model = rec;
+      }
+      fillRowModels();
       if (isDraft && ["B", "C", "D"].includes(item.context_id)) {
         const legacy = document.getElementById(`provider-${item.context_id.toLowerCase()}`);
         if (legacy) legacy.value = provSel.value;
       }
+      updateRosterCompatBanner(
+        isDraft ? "roster-compat-banner" : "active-roster-compat-banner",
+        list,
+        containerId,
+        isDraft
+      );
+      if (rec) {
+        const provObj = getProviderById(item.provider);
+        showToast(`คัดเฉพาะโมเดลของ ${provObj?.name || item.provider} (เลือก ${rec} ให้อัตโนมัติ)`);
+      } else {
+        showToast(`ยังไม่มีโมเดลสำหรับ '${item.provider}' — สามารถเพิ่มได้ที่แท็บ Roles & Models`);
+      }
     });
 
-    const modSel = document.createElement("select");
-    modSel.title = "เลือก Model เฉพาะสำหรับบทบาทนี้";
-    const modelItems = models.some((m) => m.id === item.model)
-      ? models
-      : [...models, { id: item.model, name: item.model }];
-    populateSelectOptions(modSel, modelItems, item.model || "gemini-3.8-flash", (m) => `${m.name || m.id}`);
     modSel.addEventListener("change", () => {
       item.model = modSel.value;
+      fillRowModels();
+      updateRosterCompatBanner(
+        isDraft ? "roster-compat-banner" : "active-roster-compat-banner",
+        list,
+        containerId,
+        isDraft
+      );
     });
 
     const taskInput = document.createElement("input");
@@ -263,6 +679,16 @@ function renderRosterList(containerId, list, isDraft = true) {
     row.appendChild(rmBtn);
     container.appendChild(row);
   });
+
+  if (isDraft) {
+    syncDraftLegacyProviderDropdowns();
+  }
+  updateRosterCompatBanner(
+    isDraft ? "roster-compat-banner" : "active-roster-compat-banner",
+    list,
+    containerId,
+    isDraft
+  );
 }
 
 function applyTeamPreset(presetId) {
@@ -273,22 +699,250 @@ function applyTeamPreset(presetId) {
   if (preset && Array.isArray(preset.role_ids) && preset.role_ids.length) {
     draftRoster = preset.role_ids.map((rid) => {
       const r = rolesById[rid];
+      const prov = r?.provider || "chatgpt";
+      const model = r?.model || getRecommendedModelForProvider(prov) || "gemini-3.8-flash";
       return {
         context_id: rid,
         role: r?.name || rid,
-        provider: r?.provider || "chatgpt",
-        model: r?.model || "gemini-3.8-flash",
+        provider: prov,
+        model,
         task: r?.task || `Analyze from the perspective of ${rid}.`,
       };
     });
   } else {
     draftRoster = [
       { context_id: "B", role: "Analyst", provider: "claude", model: "claude-sonnet-5.5", task: "Propose solution with clear evidence and file references." },
-      { context_id: "C", role: "Verifier", provider: "chatgpt", model: "gpt-5.4-thinking", task: "Verify assumptions, edge cases, and missing test coverage." },
+      { context_id: "C", role: "Verifier", provider: "chatgpt", model: "gpt-6.2", task: "Verify assumptions, edge cases, and missing test coverage." },
       { context_id: "D", role: "Reviewer", provider: "gemini", model: "gemini-4-hydrogen", task: "Challenge risks, complexity, and practical tradeoffs." },
     ];
   }
   renderRosterList("dynamic-roster-list", draftRoster, true);
+}
+
+function renderCatalogSyncMeta(summary = null) {
+  const pill = document.getElementById("catalog-sync-meta");
+  if (!pill) return;
+  const totalModels = (agentCatalog.models || []).length;
+  const cdpLive = Boolean(lastDiscoveryInfo?.cdp_available);
+  const syncedAt = summary?.synced_at_utc || agentCatalog.models_synced_at_utc || lastDiscoveryInfo?.synced_at_utc || "";
+  if (summary && Number.isFinite(summary.added_count)) {
+    pill.textContent = cdpLive
+      ? `CDP Live + Config (${totalModels} models · +${summary.added_count} new)`
+      : `Config Synced (${totalModels} models · +${summary.added_count} new)`;
+    pill.className = cdpLive ? "pill-tag green" : "pill-tag";
+    pill.title = syncedAt ? `Synced at ${syncedAt}` : "Synced from Config/Manifest";
+    return;
+  }
+  if (lastDiscoveryInfo) {
+    pill.textContent = cdpLive
+      ? `CDP Live Ready (${totalModels} models)`
+      : `Config Verified (${totalModels} models)`;
+    pill.className = cdpLive ? "pill-tag green" : "pill-tag";
+    pill.title = syncedAt ? `Checked at ${syncedAt}` : "Checked against Config/Manifest";
+  }
+}
+
+async function discoverModels({ provider = null, rerender = true } = {}) {
+  try {
+    const q = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+    const info = await api(`/api/catalog/models/discover${q}`);
+    if (info && info.ok) {
+      lastDiscoveryInfo = info;
+      if (rerender) {
+        renderCatalogSyncMeta();
+        syncRoleFormModelOptions(null, { autoPickOnChange: false });
+        renderCatalogStudio();
+      }
+    }
+    return info;
+  } catch (_) {
+    return null;
+  }
+}
+
+function mergeDiscoveryInfo(incoming, providerId = null) {
+  if (!incoming) return lastDiscoveryInfo;
+  if (!providerId || !lastDiscoveryInfo) {
+    lastDiscoveryInfo = incoming;
+    return lastDiscoveryInfo;
+  }
+  const pid = String(providerId).trim().toLowerCase();
+  const prevModels = Array.isArray(lastDiscoveryInfo.discovered_models) ? lastDiscoveryInfo.discovered_models : [];
+  const kept = prevModels.filter((m) => String(m?.provider || "").trim().toLowerCase() !== pid);
+  const nextModels = [...kept, ...(Array.isArray(incoming.discovered_models) ? incoming.discovered_models : [])];
+  lastDiscoveryInfo = {
+    ...lastDiscoveryInfo,
+    ...incoming,
+    provider_status: {
+      ...(lastDiscoveryInfo.provider_status || {}),
+      ...(incoming.provider_status || {}),
+    },
+    discovered_models: nextModels,
+  };
+  return lastDiscoveryInfo;
+}
+
+function renderCatalogSyncBanner(res, providerId = null) {
+  const banner = document.getElementById("catalog-sync-status-banner");
+  if (!banner) return;
+  banner.replaceChildren();
+  const added = res?.merge_summary?.added_count || 0;
+  const updated = res?.merge_summary?.updated_count || 0;
+  const pruned = res?.merge_summary?.pruned_count || 0;
+  const total = res?.merge_summary?.total_models || (agentCatalog.models || []).length;
+  const disc = res?.discovery || {};
+  const provStatus = disc.provider_status || {};
+  const authNeeded = Object.entries(provStatus)
+    .filter(([, st]) => st && (st.status === "auth_required" || st.cdp_status === "auth_required"))
+    .map(([pid]) => pid);
+  const cdpLive = Object.entries(provStatus)
+    .filter(([, st]) => st && (st.status === "live_cdp" || st.cdp_status === "live_cdp"))
+    .map(([pid]) => pid);
+  const cliLive = Object.entries(provStatus)
+    .filter(([, st]) => st && st.source === "live_cli" && st.status === "ok")
+    .map(([pid, st]) => `${pid}(${st.model_count || 0})`);
+  const notInstalled = Object.entries(provStatus)
+    .filter(([, st]) => st && st.status === "not_installed")
+    .map(([pid]) => pid);
+
+  let modeCls = "is-ok";
+  const prunedPart = pruned > 0 ? `, ลบเก่าออก ${pruned}` : "";
+  const headline = `ซิงค์${providerId ? ` '${providerId}'` : "ทั้งหมด"}สำเร็จ (+${added} ใหม่, อัปเดต ${updated}${prunedPart}, รวม ${total} โมเดล)`;
+  const notes = [];
+  if (cliLive.length) notes.push(`Live CLI: ${cliLive.join(", ")}`);
+  if (notInstalled.length) notes.push(`ยังไม่ติดตั้ง: ${notInstalled.join(", ")}`);
+  if (authNeeded.length) {
+    modeCls = "is-warn";
+    notes.push(`พบหน้า Login/Verification บน ${authNeeded.join(", ")} (ข้ามแบบ Read-Only อัตโนมัติ)`);
+  } else if (disc.cdp_available) {
+    notes.push(
+      cdpLive.length
+        ? `ดึง Live WebUI จาก CDP Tabs: ${cdpLive.join(", ")}`
+        : "เชื่อมต่อ CDP port 9222 แล้ว (ยังไม่มี WebUI tab ที่เปิดตรงกัน)"
+    );
+  } else {
+    if (!cliLive.length) modeCls = "is-info";
+    notes.push("WebUI ใช้ข้อมูลจาก Manifest (หากต้องการอ่านแท็บเว็บสด ให้เปิดผ่าน START_CDP_BROWSER.cmd พอร์ต 9222)");
+  }
+  const detail = notes.join(" · ");
+
+  banner.className = `compat-hint ${modeCls}`;
+  const wrap = el("div", "compat-hint-text");
+  wrap.appendChild(el("strong", "", headline));
+  wrap.appendChild(document.createTextNode(` — ${detail}`));
+  banner.appendChild(wrap);
+}
+
+async function syncLiveModels(providerId = null) {
+  const headerBtn = document.getElementById("sync-models-header-btn");
+  const roleBtn = document.getElementById("sync-role-models-btn");
+  const prevHeaderTxt = headerBtn ? headerBtn.textContent : "Sync Live Models";
+  const prevRoleTxt = roleBtn ? roleBtn.textContent : "Sync Live";
+  if (headerBtn) {
+    headerBtn.disabled = true;
+    headerBtn.textContent = "Syncing...";
+  }
+  if (roleBtn) {
+    roleBtn.disabled = true;
+    roleBtn.textContent = "Syncing...";
+  }
+  try {
+    const body = { include_cli_live: true, include_cdp: true, cdp_port: 9222 };
+    if (providerId) body.provider = providerId;
+    const res = await api("/api/catalog/models/sync", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (res.catalog) agentCatalog = res.catalog;
+    if (res.discovery) mergeDiscoveryInfo(res.discovery, providerId);
+    populateAllCatalogControls();
+    renderRosterList("dynamic-roster-list", draftRoster, true);
+    renderCatalogStudio();
+    renderCatalogSyncMeta(res.merge_summary || null);
+    renderCatalogSyncBanner(res, providerId);
+
+    const added = res.merge_summary?.added_count || 0;
+    const updated = res.merge_summary?.updated_count || 0;
+    const provStatus = res.discovery?.provider_status || {};
+    const authNeeded = Object.entries(provStatus)
+      .filter(([, st]) => st && (st.status === "auth_required" || st.cdp_status === "auth_required"))
+      .map(([pid]) => pid);
+    if (authNeeded.length) {
+      showToast(`Sync สำเร็จ (+${added}, อัปเดต ${updated}) · หมายเหตุ: ${authNeeded.join(", ")} ติดหน้า Login/Challenge (ข้ามอัตโนมัติ)`);
+    } else if (res.discovery && !res.discovery.cdp_available) {
+      showToast(`อัปเดตจาก Config & Manifest แล้ว (+${added} ใหม่, อัปเดต ${updated}) — เปิด CDP port 9222 เพื่อดึง Live WebUI เพิ่ม`);
+    } else {
+      showToast(`ซิงค์โมเดลล่าสุดสำเร็จ (+${added} ใหม่, อัปเดต ${updated} รายการ)!`);
+    }
+  } catch (err) {
+    const banner = document.getElementById("catalog-sync-status-banner");
+    if (banner) {
+      banner.replaceChildren();
+      banner.className = "compat-hint is-warn";
+      const wrap = el("div", "compat-hint-text");
+      wrap.appendChild(el("strong", "", "ซิงค์โมเดลไม่สำเร็จ: "));
+      wrap.appendChild(document.createTextNode(err.message));
+      banner.appendChild(wrap);
+    }
+    showToast(`ซิงค์โมเดลไม่สำเร็จ: ${err.message}`);
+  } finally {
+    if (headerBtn) {
+      headerBtn.disabled = false;
+      headerBtn.textContent = prevHeaderTxt;
+    }
+    if (roleBtn) {
+      roleBtn.disabled = false;
+      roleBtn.textContent = prevRoleTxt;
+    }
+  }
+}
+
+async function handleQuickCustomModelRole() {
+  const inputEl = document.getElementById("cat-role-custom-model-id");
+  const provSel = document.getElementById("cat-role-provider");
+  const detailsEl = document.getElementById("role-custom-model-details");
+  const customId = (inputEl?.value || "").trim();
+  const provId = (provSel?.value || "").trim().toLowerCase();
+  if (!customId) {
+    showToast("กรุณากรอก Model ID ที่ต้องการเพิ่ม");
+    return;
+  }
+  if (!/^[0-9a-zA-Z][0-9a-zA-Z_.:\-/]{0,63}$/.test(customId) || customId.includes("..")) {
+    showToast("Model ID ไม่ถูกต้อง (ใช้ตัวอักษร ตัวเลข _ . - : / และห้ามมี ..)");
+    return;
+  }
+  if (!provId) {
+    showToast("กรุณาเลือก Default Provider ก่อนเพิ่ม Custom Model");
+    return;
+  }
+  try {
+    const res = await api("/api/catalog", {
+      method: "POST",
+      body: JSON.stringify({
+        action: "upsert",
+        section: "models",
+        entry: {
+          id: customId,
+          name: customId,
+          provider: provId,
+          compatible_providers: [provId],
+          tier: "custom",
+          source: "custom",
+          allow_worker: true,
+        },
+      }),
+    });
+    if (res.catalog) agentCatalog = res.catalog;
+    populateAllCatalogControls();
+    syncRoleFormModelOptions(customId, { autoPickOnChange: false });
+    renderRosterList("dynamic-roster-list", draftRoster, true);
+    renderCatalogStudio();
+    if (inputEl) inputEl.value = "";
+    if (detailsEl) detailsEl.open = false;
+    showToast(`เพิ่มและเลือกโมเดล '${customId}' สำหรับ '${provId}' แล้ว`);
+  } catch (err) {
+    showToast(`เพิ่ม Custom Model ไม่สำเร็จ: ${err.message}`);
+  }
 }
 
 async function loadCatalog() {
@@ -307,6 +961,8 @@ async function loadCatalog() {
     renderRosterList("dynamic-roster-list", draftRoster, true);
   }
   renderCatalogStudio();
+  renderCatalogSyncMeta();
+  discoverModels({ rerender: true });
 }
 
 function renderCatalogStudio() {
@@ -314,19 +970,53 @@ function renderCatalogStudio() {
   if (rolesBox) {
     rolesBox.replaceChildren();
     (agentCatalog.roles || []).forEach((r) => {
-      const card = el("div", "catalog-item-card");
+      const compat = evaluateProviderModelCompatibility(r.provider, r.model);
+      const needsAttention = compat.status === "mismatch" || compat.status === "stale";
+      const card = el("div", "catalog-item-card" + (needsAttention ? " is-mismatch" : ""));
       const info = el("div", "");
       info.appendChild(el("strong", "", `[${r.id}] ${r.name}`));
       info.appendChild(el("div", "help-text", `Provider: ${r.provider} · Model: ${r.model}`));
+      if (needsAttention) {
+        info.appendChild(el("div", "compat-inline-warn", `${compat.message} · ${compat.suggestion}`));
+      }
       info.appendChild(el("div", "help-text", r.task || ""));
       const acts = el("div", "catalog-item-actions");
+      if (needsAttention && compat.recommendedModelId) {
+        const useLatestBtn = el("button", "btn btn-ghost btn-sm", "ใช้โมเดลล่าสุด");
+        useLatestBtn.type = "button";
+        useLatestBtn.addEventListener("click", async () => {
+          try {
+            const res = await api("/api/catalog", {
+              method: "POST",
+              body: JSON.stringify({
+                action: "upsert",
+                section: "roles",
+                entry: {
+                  id: r.id,
+                  name: r.name,
+                  provider: r.provider,
+                  model: compat.recommendedModelId,
+                  task: r.task || "",
+                },
+              }),
+            });
+            if (res.catalog) agentCatalog = res.catalog;
+            populateAllCatalogControls();
+            renderCatalogStudio();
+            showToast(`อัปเดตบทบาท '${r.id}' เป็นโมเดล '${compat.recommendedModelId}' แล้ว`);
+          } catch (err) {
+            showToast(`อัปเดตบทบาทไม่สำเร็จ: ${err.message}`);
+          }
+        });
+        acts.appendChild(useLatestBtn);
+      }
       const editBtn = el("button", "btn btn-ghost btn-sm", "แก้ไข");
       editBtn.type = "button";
       editBtn.addEventListener("click", () => {
         document.getElementById("cat-role-id").value = r.id;
         document.getElementById("cat-role-name").value = r.name;
         document.getElementById("cat-role-provider").value = r.provider;
-        document.getElementById("cat-role-model").value = r.model;
+        syncRoleFormModelOptions(r.model, { autoPickOnChange: false });
         document.getElementById("cat-role-task").value = r.task || "";
       });
       const delBtn = el("button", "btn btn-ghost btn-sm", "ลบ");
@@ -344,10 +1034,11 @@ function renderCatalogStudio() {
   if (provBox) {
     provBox.replaceChildren();
     (agentCatalog.providers || []).forEach((p) => {
+      const compatCount = getCompatibleModels(p.id).length;
       const card = el("div", "catalog-item-card");
       const info = el("div", "");
       info.appendChild(el("strong", "", `${p.name} (${p.id}) [${p.kind}]`));
-      info.appendChild(el("div", "help-text", `Default Model: ${p.default_model} · ${p.description || ""}`));
+      info.appendChild(el("div", "help-text", `Default Model: ${p.default_model} (${compatCount} compatible) · ${p.description || ""}`));
       const acts = el("div", "catalog-item-actions");
       const editBtn = el("button", "btn btn-ghost btn-sm", "แก้ไข");
       editBtn.type = "button";
@@ -355,7 +1046,7 @@ function renderCatalogStudio() {
         document.getElementById("cat-prov-id").value = p.id;
         document.getElementById("cat-prov-name").value = p.name;
         document.getElementById("cat-prov-kind").value = p.kind || "webui";
-        document.getElementById("cat-prov-model").value = p.default_model || "gemini-3.8-flash";
+        syncProviderDefaultModelOptions(p.id, p.default_model || "gemini-3.8-flash");
         document.getElementById("cat-prov-desc").value = p.description || "";
       });
       const delBtn = el("button", "btn btn-ghost btn-sm", "ลบ");
@@ -369,34 +1060,191 @@ function renderCatalogStudio() {
     });
   }
 
+  renderModelsCatalog();
+}
+
+function renderModelsCatalog() {
   const modBox = document.getElementById("catalog-models-list");
-  if (modBox) {
-    modBox.replaceChildren();
-    (agentCatalog.models || []).forEach((m) => {
-      const card = el("div", "catalog-item-card");
-      const info = el("div", "");
-      info.appendChild(el("strong", "", `${m.name} (${m.id})`));
-      const policyNote = m.allow_worker === false ? "🔒 Review & Merge Only" : `✓ Worker Allowed (${m.tier || "custom"})`;
-      info.appendChild(el("div", "help-text", `Provider: ${m.provider} · ${policyNote}`));
+  const pillsBox = document.getElementById("catalog-model-provider-pills");
+  const countBadge = document.getElementById("catalog-model-count");
+  if (!modBox) return;
+
+  const allModels = Array.isArray(agentCatalog.models) ? agentCatalog.models : [];
+  const providers = getCatalogProviders();
+  const providerMetaById = Object.fromEntries(providers.map((p) => [String(p.id || "").toLowerCase(), p]));
+
+  const countsByProv = {};
+  allModels.forEach((m) => {
+    const pid = String(m.provider || "custom").trim().toLowerCase();
+    countsByProv[pid] = (countsByProv[pid] || 0) + 1;
+  });
+
+  if (pillsBox) {
+    pillsBox.replaceChildren();
+    const orderedPids = [
+      ...providers.map((p) => String(p.id || "").toLowerCase()),
+      ...Object.keys(countsByProv).filter((pid) => !providerMetaById[pid]),
+    ];
+    const pillSpecs = [
+      { id: "all", label: `ทั้งหมด (${allModels.length})` },
+      ...orderedPids
+        .filter((pid) => (countsByProv[pid] || 0) > 0)
+        .map((pid) => {
+          const pName = providerMetaById[pid]?.name || pid;
+          return { id: pid, label: `${pName.replace(/\s*\((?:WebUI|Local)\)\s*$/i, "")} (${countsByProv[pid]})` };
+        }),
+    ];
+    pillSpecs.forEach((sp) => {
+      const btn = el("button", `provider-filter-pill${modelsFilterProvider === sp.id ? " is-active" : ""}`, sp.label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", modelsFilterProvider === sp.id ? "true" : "false");
+      btn.addEventListener("click", () => {
+        modelsFilterProvider = sp.id;
+        modelsExpandOverride = null;
+        renderModelsCatalog();
+      });
+      pillsBox.appendChild(btn);
+    });
+  }
+
+  const q = String(modelsFilterSearch || "").trim().toLowerCase();
+  const srcFilter = String(modelsFilterSource || "all").trim().toLowerCase();
+  const filtered = allModels.filter((m) => {
+    const pLow = String(m.provider || "custom").trim().toLowerCase();
+    const compatList = Array.isArray(m.compatible_providers) && m.compatible_providers.length
+      ? m.compatible_providers.map((c) => String(c || "").trim().toLowerCase())
+      : [pLow];
+    if (modelsFilterProvider !== "all" && pLow !== modelsFilterProvider && !compatList.includes(modelsFilterProvider)) {
+      return false;
+    }
+    const mSrc = String(m.source || "catalog").trim().toLowerCase();
+    if (srcFilter !== "all" && mSrc !== srcFilter) {
+      return false;
+    }
+    if (q) {
+      const hay = `${m.id || ""} ${m.name || ""} ${pLow} ${compatList.join(" ")}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (countBadge) {
+    countBadge.textContent = filtered.length === allModels.length
+      ? `${allModels.length} models`
+      : `แสดง ${filtered.length} / ${allModels.length} models`;
+  }
+
+  modBox.replaceChildren();
+  if (!filtered.length) {
+    modBox.appendChild(el("div", "empty-hint", "ไม่พบโมเดลที่ตรงกับตัวกรองปัจจุบัน ลองล้างคำค้นหาหรือเลือก \"ทั้งหมด\""));
+    return;
+  }
+
+  const groupsMap = new Map();
+  filtered.forEach((m) => {
+    const pLow = String(m.provider || "custom").trim().toLowerCase();
+    if (!groupsMap.has(pLow)) groupsMap.set(pLow, []);
+    groupsMap.get(pLow).push(m);
+  });
+
+  const orderedGroupKeys = [
+    ...providers.map((p) => String(p.id || "").toLowerCase()).filter((pid) => groupsMap.has(pid)),
+    ...Array.from(groupsMap.keys()).filter((pid) => !providerMetaById[pid]),
+  ];
+
+  const isFilteredView = modelsFilterProvider !== "all" || Boolean(q) || srcFilter !== "all";
+
+  orderedGroupKeys.forEach((pid) => {
+    const items = groupsMap.get(pid) || [];
+    const pMeta = providerMetaById[pid];
+    const pTitle = pMeta ? `${pMeta.name} (${pid})` : pid;
+    const pKind = pMeta?.kind || "custom";
+    const defaultId = String(pMeta?.default_model || "").trim();
+
+    const details = document.createElement("details");
+    details.className = "model-provider-group";
+    if (modelsExpandOverride === "expand") {
+      details.open = true;
+    } else if (modelsExpandOverride === "collapse") {
+      details.open = false;
+    } else {
+      details.open = isFilteredView || items.length <= 12;
+    }
+
+    const summary = document.createElement("summary");
+    summary.className = "model-group-summary";
+    const titleSpan = el("span", "model-group-title");
+    titleSpan.appendChild(el("strong", "", pTitle));
+    titleSpan.appendChild(el("span", "model-meta-pill", pKind.toUpperCase()));
+    if (defaultId) {
+      titleSpan.appendChild(el("span", "model-meta-pill is-default", `Default: ${defaultId}`));
+    }
+    summary.appendChild(titleSpan);
+    summary.appendChild(el("span", "pill-tag", `${items.length} โมเดล`));
+    details.appendChild(summary);
+
+    const grid = el("div", "model-group-grid");
+    items.forEach((m) => {
+      const card = el("div", "model-compact-card");
+      const head = el("div", "model-card-head");
+
+      const titleWrap = el("div", "model-card-title-wrap");
+      titleWrap.appendChild(el("span", "model-card-name", m.name || m.id));
+      if (String(m.name || "").trim().toLowerCase() !== String(m.id || "").trim().toLowerCase()) {
+        titleWrap.appendChild(el("code", "model-card-id-code", m.id));
+      }
+
       const acts = el("div", "catalog-item-actions");
       const editBtn = el("button", "btn btn-ghost btn-sm", "แก้ไข");
       editBtn.type = "button";
       editBtn.addEventListener("click", () => {
+        const formDrawer = document.getElementById("catalog-model-form-details");
+        if (formDrawer) formDrawer.open = true;
         document.getElementById("cat-model-id").value = m.id;
         document.getElementById("cat-model-name").value = m.name;
         document.getElementById("cat-model-provider").value = m.provider;
         document.getElementById("cat-model-tier").value = m.tier || "custom";
+        const compatEl = document.getElementById("cat-model-compat");
+        if (compatEl) {
+          compatEl.value = Array.isArray(m.compatible_providers) ? m.compatible_providers.join(", ") : m.provider;
+        }
+        if (formDrawer && typeof formDrawer.scrollIntoView === "function") {
+          formDrawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
       });
       const delBtn = el("button", "btn btn-ghost btn-sm", "ลบ");
       delBtn.type = "button";
       delBtn.addEventListener("click", () => deleteCatalogEntry("models", m.id));
       acts.appendChild(editBtn);
       acts.appendChild(delBtn);
-      card.appendChild(info);
-      card.appendChild(acts);
-      modBox.appendChild(card);
+
+      head.appendChild(titleWrap);
+      head.appendChild(acts);
+      card.appendChild(head);
+
+      const badges = el("div", "model-card-badges");
+      const srcLow = String(m.source || "catalog").toLowerCase();
+      const srcCls = srcLow === "live_cli" || srcLow === "live_cdp" ? " is-live" : "";
+      badges.appendChild(el("span", `model-meta-pill${srcCls}`, formatModelSourceTag(m)));
+      if (defaultId && m.id === defaultId) {
+        badges.appendChild(el("span", "model-meta-pill is-default", "Default"));
+      }
+      if (m.allow_worker === false) {
+        badges.appendChild(el("span", "model-meta-pill is-review-only", "Review & Merge Only"));
+      }
+      const extraCompat = Array.isArray(m.compatible_providers)
+        ? m.compatible_providers.filter((cp) => String(cp || "").toLowerCase() !== pid)
+        : [];
+      if (extraCompat.length > 0) {
+        badges.appendChild(el("span", "model-meta-pill", `+${extraCompat.join(", ")}`));
+      }
+      card.appendChild(badges);
+      grid.appendChild(card);
     });
-  }
+
+    details.appendChild(grid);
+    modBox.appendChild(details);
+  });
 }
 
 async function deleteCatalogEntry(section, id) {
@@ -580,9 +1428,15 @@ async function loadRecentJobs() {
       item.className = "recent-item";
       const roundNum = Number(j.round);
       const roundBadge = Number.isFinite(roundNum) && roundNum > 1 ? ` · R${roundNum}` : "";
-      const partCount = Number.isFinite(Number(j.participant_count)) ? Number(j.participant_count) : 3;
+      const partCount = Number.isFinite(Number(j.role_count))
+        ? Number(j.role_count)
+        : (Number.isFinite(Number(j.participant_count)) ? Number(j.participant_count) : 3);
+      const ctxLabel = j.parent_project
+        ? `${j.parent_project} / ${j.relative_workdir || "."}`
+        : (j.relative_workdir || ".");
       item.innerHTML = `
         <div class="recent-item-title">${escapeHtml(j.case_id)}${escapeHtml(roundBadge)}</div>
+        <div class="recent-item-ctx" title="${escapeHtml(j.working_directory || ctxLabel)}">${escapeHtml(ctxLabel)}</div>
         <div class="recent-item-meta">
           <span>${escapeHtml((j.job_id || "").slice(0, 8))}... (${partCount} roles)</span>
           <span>${escapeHtml(j.status)}</span>
@@ -635,6 +1489,8 @@ function renderJob(job) {
     activeModelEl.textContent = `${modelId} [${meta.label}]`;
     activeModelEl.className = `badge model-badge ${meta.cls}`;
   }
+
+  renderActiveJobContextBar(job);
 
   const statusEl = document.getElementById("active-job-status");
   statusEl.textContent = job.status;
@@ -1034,7 +1890,7 @@ async function loadExternalMcps() {
     const data = await api("/api/mcp/external");
     const servers = data.servers || [];
     if (servers.length === 0) {
-      container.innerHTML = '<span class="empty-hint">No external MCP servers registered yet. Click "Load Lnwjud Preset" above to add Lnwjud.</span>';
+      container.innerHTML = '<span class="empty-hint">No external MCP servers registered yet. Click "Load Filesystem Example" or "Load Cross-Context Example" above to prefill a standard MCP server.</span>';
       return;
     }
     container.innerHTML = "";
@@ -1203,6 +2059,7 @@ async function handleSaveSettings(ev) {
       body: JSON.stringify(payload),
     });
     renderWorkingDirectory(updated);
+    loadWorkspaceContext();
     if (banner) banner.textContent = `✓ Saved settings to SQLite DB at ${updated.updated_at_utc}`;
     showToast("Settings saved to DB!");
   } catch (err) {
@@ -1270,6 +2127,8 @@ async function loadSupervisorJobs(isInitial = false) {
     const data = await api("/api/supervisor/jobs?limit=50");
     const jobs = data.jobs || [];
     supervisorJobsCache = jobs;
+    const countBadge = document.getElementById("supervisor-count-badge");
+    if (countBadge) countBadge.textContent = `${jobs.length} job${jobs.length === 1 ? "" : "s"}`;
     refreshSourceJobSelect();
 
     if (jobs.length === 0) {
@@ -1301,9 +2160,13 @@ async function loadSupervisorJobs(isInitial = false) {
       const metaRow = el("div", "sup-row-meta");
       const modelInfo = j.model_provider_id || j.model_resolved || "default-model";
       const modelSpan = el("span", "sup-meta-item", `Model: ${modelInfo}`);
+      const projLabel = j.parent_project || j.project_id || "-";
+      const dirLabel = j.relative_workdir || ".";
+      const projSpan = el("span", "sup-meta-item", `Project: ${projLabel} · ${dirLabel}`);
       const batchSpan = el("span", "sup-meta-item", `Batch: ${j.batch_id || "-"} (#${j.batch_ordinal})`);
       const gateSpan = el("span", "sup-meta-item", `Gate: ${j.gate_verdict || j.current_state}`);
       metaRow.appendChild(modelSpan);
+      metaRow.appendChild(projSpan);
       metaRow.appendChild(batchSpan);
       metaRow.appendChild(gateSpan);
 
@@ -1391,6 +2254,22 @@ function renderSupervisorDetail(job) {
   hHeader.appendChild(actWrap);
   humanCard.appendChild(hHeader);
 
+  // Parent Project & Working Directory Context Strip
+  const supCtxBar = el("div", "job-context-bar");
+  const supProj = job.parent_project || job.project_id || currentWorkingDirInfo?.parent_project || "-";
+  const supRel = job.relative_workdir || ".";
+  const supFull = job.working_directory || "";
+  supCtxBar.appendChild(buildContextChip("Project", supProj, { title: supFull }));
+  supCtxBar.appendChild(buildContextChip("Dir", supRel, { title: supFull }));
+  if (supFull) supCtxBar.appendChild(buildContextChip("Path", supFull, { title: supFull }));
+  if (job.parent_job_id) {
+    const pSupBtn = el("button", "btn btn-ghost btn-sm ctx-chip-btn", `Parent Job: ${job.parent_job_id}`);
+    pSupBtn.type = "button";
+    pSupBtn.addEventListener("click", () => selectSupervisorJob(job.parent_job_id));
+    supCtxBar.appendChild(pSupBtn);
+  }
+  humanCard.appendChild(supCtxBar);
+
   // Visual 4-Step Tracker
   humanCard.appendChild(buildStepTracker(job));
 
@@ -1440,6 +2319,8 @@ function renderSupervisorDetail(job) {
 
   addField("Job ID", job.job_id);
   addField("Batch ID", `${job.batch_id} (ordinal ${job.batch_ordinal})`);
+  addField("Parent Project", job.parent_project || job.project_id || "-");
+  addField("Working Directory", job.working_directory || job.relative_workdir || "-");
   addField("Project ID", job.project_id);
   addField("Current State (FSM)", job.current_state);
   addField("Status Badge", job.status_badge);
@@ -1597,6 +2478,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const hit = draftRoster.find((p) => p.context_id === cid);
         if (hit) {
           hit.provider = legSel.value;
+          const rec = getRecommendedModelForProvider(hit.provider);
+          if (rec) hit.model = rec;
           renderRosterList("dynamic-roster-list", draftRoster, true);
         }
       });
@@ -1647,16 +2530,27 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("refresh-registry-btn").addEventListener("click", loadRegistry);
   document.getElementById("add-asset-form").addEventListener("submit", handleAddAsset);
 
-  // MCP Integrations bindings
-  const lnwjudBtn = document.getElementById("load-lnwjud-preset-btn");
-  if (lnwjudBtn) {
-    lnwjudBtn.addEventListener("click", () => {
-      document.getElementById("mcp-server-name").value = "lnwjud";
+  // MCP Integrations bindings (standard presets)
+  const fsPresetBtn = document.getElementById("load-filesystem-preset-btn");
+  if (fsPresetBtn) {
+    fsPresetBtn.addEventListener("click", () => {
+      document.getElementById("mcp-server-name").value = "filesystem";
       document.getElementById("mcp-server-command").value = "npx";
-      document.getElementById("mcp-server-args").value = "--no-install @engasnm111/lnwjud@1.0.0";
-      document.getElementById("mcp-server-desc").value = "Lnwjud External MCP Server (@engasnm111/lnwjud@1.0.0)";
+      document.getElementById("mcp-server-args").value = "--no-install @modelcontextprotocol/server-filesystem@2025.3.28 .";
+      document.getElementById("mcp-server-desc").value = "Official MCP Filesystem Server (pinned @2025.3.28, workspace-scoped)";
       document.getElementById("mcp-server-enabled").value = "false";
-      showToast("Loaded Lnwjud preset! Click 'Save MCP Server' to register.");
+      showToast("Loaded Official Filesystem MCP example! Click 'Save MCP Server' to register.");
+    });
+  }
+  const ccPresetBtn = document.getElementById("load-crosscontext-preset-btn");
+  if (ccPresetBtn) {
+    ccPresetBtn.addEventListener("click", () => {
+      document.getElementById("mcp-server-name").value = "cross-context";
+      document.getElementById("mcp-server-command").value = "py";
+      document.getElementById("mcp-server-args").value = "-3.14 -m extensions.cross_context.cross_context_mcp";
+      document.getElementById("mcp-server-desc").value = "Built-in Cross-Context Task Exchange MCP Server (stdio)";
+      document.getElementById("mcp-server-enabled").value = "false";
+      showToast("Loaded Cross-Context MCP example! Click 'Save MCP Server' to register.");
     });
   }
   const refreshMcpBtn = document.getElementById("refresh-mcp-btn");
@@ -1773,13 +2667,60 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Catalog Studio bindings
+  const catRoleProvSel = document.getElementById("cat-role-provider");
+  if (catRoleProvSel) {
+    catRoleProvSel.addEventListener("change", () => syncRoleFormModelOptions(null, { autoPickOnChange: true }));
+  }
+  const catRoleModSel = document.getElementById("cat-role-model");
+  if (catRoleModSel) {
+    catRoleModSel.addEventListener("change", () => syncRoleFormModelOptions(catRoleModSel.value, { autoPickOnChange: false }));
+  }
+  const catProvIdInput = document.getElementById("cat-prov-id");
+  if (catProvIdInput) {
+    catProvIdInput.addEventListener("input", () => syncProviderDefaultModelOptions(catProvIdInput.value, null));
+  }
+
   const refCatBtn = document.getElementById("refresh-catalog-btn");
   if (refCatBtn) refCatBtn.addEventListener("click", loadCatalog);
+
+  const syncHdrBtn = document.getElementById("sync-models-header-btn");
+  if (syncHdrBtn) syncHdrBtn.addEventListener("click", () => syncLiveModels(null));
+
+  const syncRoleBtn = document.getElementById("sync-role-models-btn");
+  if (syncRoleBtn) {
+    syncRoleBtn.addEventListener("click", () => {
+      const pid = document.getElementById("cat-role-provider")?.value || null;
+      syncLiveModels(pid);
+    });
+  }
+
+  const addCustomRoleModelBtn = document.getElementById("cat-role-add-custom-model-btn");
+  if (addCustomRoleModelBtn) addCustomRoleModelBtn.addEventListener("click", handleQuickCustomModelRole);
+
+  const changeWorkdirBtn = document.getElementById("relay-change-workdir-btn");
+  if (changeWorkdirBtn) {
+    changeWorkdirBtn.addEventListener("click", () => {
+      switchTab("settings");
+      const wdInput = document.getElementById("settings-workdir-input");
+      if (wdInput) wdInput.focus();
+    });
+  }
 
   const catRoleForm = document.getElementById("catalog-role-form");
   if (catRoleForm) {
     catRoleForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const roleProv = document.getElementById("cat-role-provider").value;
+      const roleModel = document.getElementById("cat-role-model").value;
+      const compat = evaluateProviderModelCompatibility(roleProv, roleModel);
+      if (compat.status === "no_models") {
+        showToast(`กรุณาเพิ่มโมเดลสำหรับ '${roleProv}' ใน Models Catalog ก่อนบันทึก Role`);
+        return;
+      }
+      if (compat.status === "mismatch") {
+        showToast(`โมเดล '${roleModel}' ไม่รองรับกับ '${roleProv}' — แนะนำ '${compat.recommendedModelId}'`);
+        return;
+      }
       try {
         const res = await api("/api/catalog", {
           method: "POST",
@@ -1789,8 +2730,8 @@ document.addEventListener("DOMContentLoaded", () => {
             entry: {
               id: document.getElementById("cat-role-id").value.trim(),
               name: document.getElementById("cat-role-name").value.trim(),
-              provider: document.getElementById("cat-role-provider").value,
-              model: document.getElementById("cat-role-model").value,
+              provider: roleProv,
+              model: roleModel,
               task: document.getElementById("cat-role-task").value.trim(),
             },
           }),
@@ -1838,6 +2779,12 @@ document.addEventListener("DOMContentLoaded", () => {
   if (catModForm) {
     catModForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
+      const primaryProv = document.getElementById("cat-model-provider").value;
+      const compatRaw = (document.getElementById("cat-model-compat")?.value || "").trim();
+      const extraCompat = compatRaw
+        ? compatRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+        : [];
+      const compatibleProviders = [primaryProv, ...extraCompat.filter((p) => p !== primaryProv)];
       try {
         const res = await api("/api/catalog", {
           method: "POST",
@@ -1847,7 +2794,8 @@ document.addEventListener("DOMContentLoaded", () => {
             entry: {
               id: document.getElementById("cat-model-id").value.trim(),
               name: document.getElementById("cat-model-name").value.trim(),
-              provider: document.getElementById("cat-model-provider").value,
+              provider: primaryProv,
+              compatible_providers: compatibleProviders,
               tier: document.getElementById("cat-model-tier").value,
               allow_worker: true,
             },
@@ -1855,11 +2803,45 @@ document.addEventListener("DOMContentLoaded", () => {
         });
         if (res.catalog) agentCatalog = res.catalog;
         populateAllCatalogControls();
+        renderRosterList("dynamic-roster-list", draftRoster, true);
         renderCatalogStudio();
+        const formDrawer = document.getElementById("catalog-model-form-details");
+        if (formDrawer) formDrawer.open = false;
         showToast("บันทึก Model ใหม่ลง Catalog เรียบร้อย!");
       } catch (err) {
         showToast(`บันทึก Model ไม่สำเร็จ: ${err.message}`);
       }
+    });
+  }
+
+  const modSearchInput = document.getElementById("catalog-model-search");
+  if (modSearchInput) {
+    modSearchInput.addEventListener("input", () => {
+      modelsFilterSearch = modSearchInput.value;
+      modelsExpandOverride = null;
+      renderModelsCatalog();
+    });
+  }
+  const modSourceSel = document.getElementById("catalog-model-source-filter");
+  if (modSourceSel) {
+    modSourceSel.addEventListener("change", () => {
+      modelsFilterSource = modSourceSel.value || "all";
+      modelsExpandOverride = null;
+      renderModelsCatalog();
+    });
+  }
+  const modExpandBtn = document.getElementById("catalog-models-expand-all-btn");
+  if (modExpandBtn) {
+    modExpandBtn.addEventListener("click", () => {
+      modelsExpandOverride = "expand";
+      renderModelsCatalog();
+    });
+  }
+  const modCollapseBtn = document.getElementById("catalog-models-collapse-all-btn");
+  if (modCollapseBtn) {
+    modCollapseBtn.addEventListener("click", () => {
+      modelsExpandOverride = "collapse";
+      renderModelsCatalog();
     });
   }
 

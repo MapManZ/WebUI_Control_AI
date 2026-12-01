@@ -14,7 +14,12 @@
       "delivery_modes": ["cdp", "mcp", "packet_copy_paste"],
       "model_selection": {
         "dropdown": "button[data-testid='model-switcher-dropdown']",
-        "default_model": "gpt-4o"
+        "default_model": "gpt-6.2",
+        "available_models": {
+          "gpt-6.2": "gpt-6.2",
+          "gpt-6": "gpt-6",
+          "gpt-5.6-sol": "gpt-5.6-sol"
+        }
       }
     },
     "claude": {
@@ -29,7 +34,21 @@
       "delivery_modes": ["cdp", "mcp", "packet_copy_paste"],
       "model_selection": {
         "dropdown": "button[data-testid='model-selector']",
-        "default_model": "claude-3-7-sonnet"
+        "default_model": "claude-sonnet-5.5",
+        "available_models": {
+          "claude-sonnet-5.5": "claude-sonnet-5.5",
+          "claude-opus-5.5": "claude-opus-5.5",
+          "claude-fable-5.2": "claude-fable-5.2",
+          "claude-haiku-5.5": "claude-haiku-5.5",
+          "claude-fable-5.1": "claude-fable-5.1",
+          "claude-fable-5": "claude-fable-5",
+          "claude-opus-5": "claude-opus-5",
+          "claude-sonnet-5": "claude-sonnet-5",
+          "claude-opus-4.8": "claude-opus-4.8",
+          "claude-opus-4.7": "claude-opus-4.7",
+          "claude-opus-4.6": "claude-opus-4.6",
+          "claude-sonnet-4.6": "claude-sonnet-4.6"
+        }
       }
     },
     "gemini": {
@@ -44,7 +63,13 @@
       "delivery_modes": ["cdp", "mcp", "packet_copy_paste"],
       "model_selection": {
         "dropdown": "button[aria-label='Model selector']",
-        "default_model": "gemini-2.5-pro"
+        "default_model": "gemini-4-hydrogen",
+        "available_models": {
+          "gemini-4-hydrogen": "gemini-4-hydrogen",
+          "gemini-4-neon": "gemini-4-neon",
+          "gemini-4-carbon": "gemini-4-carbon",
+          "gemini-auto": "gemini-auto"
+        }
       }
     },
     "glm": {
