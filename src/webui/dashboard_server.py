@@ -9,10 +9,10 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
-import hmac
 import json
 import math
 import os
+import stat
 import re
 import secrets
 import sqlite3
@@ -99,20 +99,54 @@ def _relativize_path(path_str: Any, runtime_root: Path) -> Any:
         return path_str
 
 
-def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
-    """Load or generate the reviewer token for X-Orchestra-Reviewer-Token validation."""
-    env_token = os.environ.get("ORCHESTRA_REVIEWER_TOKEN")
-    if env_token:
-        return env_token.strip()
-    kp = Path(key_path) if key_path else (REPO_ROOT / ".runtime" / "keys" / "reviewer.key")
-    if kp.is_file():
-        content = kp.read_text(encoding="utf-8").strip()
-        if content:
-            return content
-    kp.parent.mkdir(parents=True, exist_ok=True)
-    token = secrets.token_urlsafe(32)
-    kp.write_text(token, encoding="utf-8")
+def _credential_path_info(path: Path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode) or
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise ValueError("Credential storage must not use links or reparse points")
+    return info
+
+
+def _load_dashboard_credential(env_name: str, path: Path) -> str:
+    """Load an explicit credential or create a local one without overwriting it.
+
+    Link/mode checks are defense in depth; Windows DACL and distinct identities
+    still need independent provisioning and verification.
+    """
+    configured = os.environ.get(env_name)
+    if configured is not None:
+        if not valid_secret(configured):
+            raise ValueError("Invalid configured dashboard credential")
+        return configured
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not stat.S_ISDIR(_credential_path_info(path.parent).st_mode):
+        raise ValueError("Invalid credential storage directory")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(secrets.token_urlsafe(32))
+    info = _credential_path_info(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Credential storage must be a single regular file")
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("Credential file permissions are too broad")
+    if not 43 <= info.st_size <= 130:
+        raise ValueError("Invalid stored dashboard credential")
+    token = path.read_text(encoding="ascii").strip()
+    if not valid_secret(token):
+        raise ValueError("Invalid stored dashboard credential")
     return token
+
+
+def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
+    """Load the independent reviewer credential; invalid values fail closed."""
+    kp = Path(key_path) if key_path else (REPO_ROOT / ".runtime" / "keys" / "reviewer.key")
+    return _load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", kp)
 
 
 _UNSET = object()
@@ -1390,21 +1424,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # Strict CSRF enforcement on state-changing endpoints
         csrf_header = self.headers.get("X-Orchestra-CSRF", "").strip()
         server_csrf = getattr(self, "server_csrf_token", "")
-        if not csrf_header or not server_csrf or not hmac.compare_digest(csrf_header, server_csrf):
+        if not check_secret(server_csrf, csrf_header):
             return 403, {"error": "Forbidden: Missing or invalid X-Orchestra-CSRF token"}
 
         return None
 
     def _is_valid_reviewer(self) -> bool:
         token_header = self.headers.get("X-Orchestra-Reviewer-Token", "").strip()
-        expected_token = getattr(self, "reviewer_token", "") or os.environ.get("ORCHESTRA_REVIEWER_TOKEN", "")
-        if not expected_token:
-            kp = REPO_ROOT / ".runtime" / "keys" / "reviewer.key"
-            if kp.is_file():
-                expected_token = kp.read_text(encoding="utf-8").strip()
-        if token_header and expected_token and hmac.compare_digest(token_header, expected_token):
-            return True
-        return False
+        return check_secret(getattr(self, "reviewer_token", ""), token_header)
 
     def _read_json_body(self) -> Dict[str, Any]:
         length_header = self.headers.get("Content-Length")
@@ -2068,22 +2095,16 @@ class DashboardServer:
 
         self.csrf_token = secrets.token_urlsafe(32)
         key_file = (self.storage_dir.parent / "keys" / "reviewer.key") if self.storage_dir else None
-        self.reviewer_token = load_or_create_reviewer_token(key_file)
-
-        # Independent credential: never expose through health, HTML or tool output.
-        operator_path = self.storage_dir.parent / "keys" / "operator.key"
-        operator_path.parent.mkdir(parents=True, exist_ok=True)
-        operator_token = os.environ.get("ORCHESTRA_DASHBOARD_OPERATOR_TOKEN")
-        if operator_token is None:
-            try:
-                with operator_path.open("x", encoding="ascii") as key:
-                    key.write(secrets.token_urlsafe(32))
-            except FileExistsError:
-                pass
-            operator_token = operator_path.read_text(encoding="ascii").strip()
-        if not valid_secret(operator_token) or operator_token == self.reviewer_token:
+        # Independent credentials: never expose through health, HTML or tool output.
+        try:
+            self.reviewer_token = load_or_create_reviewer_token(key_file)
+            operator_path = self.storage_dir.parent / "keys" / "operator.key"
+            operator_token = _load_dashboard_credential("ORCHESTRA_DASHBOARD_OPERATOR_TOKEN", operator_path)
+            if operator_token == self.reviewer_token:
+                raise ValueError("Dashboard requires an independent valid operator credential")
+        except (OSError, ValueError):
             self.store.close()
-            raise ValueError("Dashboard requires an independent valid operator credential")
+            raise
         self.operator_token = operator_token
         op_tok = self.operator_token
         csrf_tok = self.csrf_token

@@ -229,6 +229,9 @@ function createRelayServer({
   let extConn = null;
   let extReqSeq = 0;
   const extPending = new Map();
+  // One owner per tab; retain ownership until any in-flight action settles.
+  const pageOwners = new Map();
+  const MAX_PAGE_OWNERS = 128;
 
   function sendToExtension(action, payload, timeoutMs = 15000) {
     if (!extConn) {
@@ -488,6 +491,15 @@ function createRelayServer({
     if (pageMatch) {
       let clientConn = null;
       let boundTarget = null;
+      let closed = false;
+      let busy = false;
+      let uncertain = false;
+      const owner = {};
+      const releaseOwner = () => {
+        if (closed && !busy && !uncertain && pageOwners.get(tabId) === owner) {
+          pageOwners.delete(tabId);
+        }
+      };
       clientConn = attachWsDecoder(
         socket,
         async (text) => {
@@ -497,8 +509,12 @@ function createRelayServer({
           } catch (_) {
             return;
           }
-          if (!msg || msg.id === undefined) return;
+          if (!msg || msg.id === undefined || closed) return;
+          let entered = false;
           try {
+            if (busy || uncertain || (pageOwners.has(tabId) && pageOwners.get(tabId) !== owner)) {
+              throw new Error("Browser tab already has an active owner or unresolved action");
+            }
             if (typeof msg.expectedUrl !== "string" || msg.expectedUrl.length > 4096 ||
                 (boundTarget !== null && boundTarget !== msg.expectedUrl)) {
               throw new Error("Missing or changed browser target binding");
@@ -511,7 +527,12 @@ function createRelayServer({
             if (!msg.params || typeof msg.params !== "object" || Array.isArray(msg.params) ||
                 Object.keys(msg.params).length !== 2 || typeof msg.params.name !== "string" ||
                 !Object.hasOwn(msg.params, "args")) throw new Error("Invalid restricted browser action");
+            if (!pageOwners.has(tabId) && pageOwners.size >= MAX_PAGE_OWNERS) {
+              throw new Error("Browser tab ownership budget exceeded");
+            }
             boundTarget = msg.expectedUrl;
+            pageOwners.set(tabId, owner);
+            busy = entered = true;
             const out = await sendToExtension("cdp_command", {
               tabId,
               expectedUrl: boundTarget,
@@ -525,15 +546,25 @@ function createRelayServer({
               })
             );
           } catch (err) {
+            // A timed out/disconnected bridge cannot attest that a browser
+            // mutation finished. Quarantine this tab until operator restart.
+            if (entered && /timed out|disconnected|not connected/i.test(String(err && err.message))) {
+              uncertain = true;
+            }
             clientConn.sendText(
               JSON.stringify({
                 id: msg.id,
                 error: { message: (err && err.message) || "CDP relay error" },
               })
             );
+          } finally {
+            if (entered) {
+              busy = false;
+              releaseOwner();
+            }
           }
         },
-        () => {}
+        () => { closed = true; releaseOwner(); }
       );
       return;
     }

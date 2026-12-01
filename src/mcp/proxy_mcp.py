@@ -7,6 +7,7 @@ Zero external pip dependencies (Python 3.14 standard library only).
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext, contextmanager
 import ctypes
 import hashlib
 import secrets
@@ -33,7 +34,6 @@ from src.orchestra.action_policy import ActionPolicy
 from src.qa.runner import SAFE_ENV_KEYS, redact
 from src.sandbox.win_job_object import JobObject
 from src.sandbox.workdir_guard import validate_workdir
-from src.workers.cli_harness_worker import kill_process_tree
 
 DEFAULT_EXTERNAL_MCP_PATH = REPO_ROOT / ".runtime" / "mcp_configs" / "external.json"
 SERVER_NAME_RE = re.compile(r"^[0-9a-zA-Z_-]{2,64}$")
@@ -44,6 +44,15 @@ MAX_EXTERNAL_INPUT_BYTES = 2 * 1024 * 1024
 MAX_EXTERNAL_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_EXTERNAL_CONCURRENT = 8
 _EXTERNAL_SLOTS = threading.BoundedSemaphore(MAX_EXTERNAL_CONCURRENT)
+
+# A trusted Python bootstrap waits for one release byte before starting the
+# registered executable. It inherits the owned Windows Job Object; the target
+# never starts before the bootstrap is assigned. No shell or caller source.
+_WINDOWS_JOB_BOOTSTRAP = (
+    "import os, subprocess, sys;"
+    "gate=os.read(0,1);"
+    "sys.exit(subprocess.Popen(sys.argv[1:],shell=False).wait() if gate==b'G' else 125)"
+)
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -500,6 +509,8 @@ def _stdio_rpc_exchange(
     cwd: Optional[str] = None,
     timeout: float = 5.0,
     deferred: Optional[tuple[dict, Callable[[list], None]]] = None,
+    dispatch_scope: Optional[Callable] = None,
+    check_running: Optional[Callable[[], None]] = None,
 ) -> List[Dict[str, Any]]:
     """Bounded stdio exchange; optionally authorize a deferred request in the same process."""
     resolved_cmd = _resolve_command(command) or command
@@ -528,6 +539,9 @@ def _stdio_rpc_exchange(
     io_failed = threading.Event()
     release_writer = threading.Event()
     authorized = threading.Event()
+    sent = threading.Event()
+    writer_errors = []
+    scope = dispatch_scope or nullcontext
     lock = threading.Lock()
     chunks = {"stdout": bytearray(), "stderr": bytearray()}
 
@@ -554,8 +568,15 @@ def _stdio_rpc_exchange(
                 if deferred:
                     release_writer.wait()
                     if authorized.is_set():
-                        pipe.write(deferred_payload)
-                        pipe.flush()
+                        # The writer owns the authorization lock during the
+                        # actual pipe transmission. The main loop bounds I/O.
+                        with scope():
+                            pipe.write(deferred_payload)
+                            pipe.flush()
+                            sent.set()
+        except PermissionError as exc:
+            writer_errors.append(exc)
+            io_failed.set()
         except BrokenPipeError:
             pass
         except (OSError, ValueError):
@@ -563,11 +584,24 @@ def _stdio_rpc_exchange(
 
     assigned = False
     try:
-        proc = subprocess.Popen(
-            [resolved_cmd, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, cwd=cwd or str(REPO_ROOT), env=proc_env,
-        )
-        assigned = job.assign_pid(proc.pid) if job.available else False
+        with scope():
+            if dispatch_scope is not None and os.name == "nt" and not job.available:
+                raise PermissionError("Owned process job unavailable")
+            guarded_windows = dispatch_scope is not None and os.name == "nt"
+            launch = [resolved_cmd, *args]
+            if guarded_windows:
+                launch = [sys.executable, "-I", "-S", "-c", _WINDOWS_JOB_BOOTSTRAP, *launch]
+            proc = subprocess.Popen(
+                launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, cwd=cwd or str(REPO_ROOT), env=proc_env,
+                **({"start_new_session": True} if os.name != "nt" else {}),
+            )
+            assigned = job.assign_pid(proc.pid) if job.available else False
+            if guarded_windows:
+                if not assigned:
+                    raise PermissionError("Owned process job assignment failed")
+                proc.stdin.write(b"G")
+                proc.stdin.flush()
         threads = [
             threading.Thread(target=read_pipe, args=(proc.stdout, "stdout"), daemon=True),
             threading.Thread(target=read_pipe, args=(proc.stderr, "stderr"), daemon=True),
@@ -578,10 +612,16 @@ def _stdio_rpc_exchange(
         deadline = time.monotonic() + timeout
         gate_responses = []
         parsed_until = 0
+        next_policy_check = 0.0
         while proc.poll() is None or any(thread.is_alive() for thread in threads):
+            if check_running is not None and time.monotonic() >= next_policy_check:
+                check_running()
+                next_policy_check = time.monotonic() + 0.1
             if exceeded.is_set():
                 raise RuntimeError("External MCP output budget exceeded")
             if io_failed.is_set():
+                if writer_errors:
+                    raise writer_errors[0]
                 raise RuntimeError("External MCP pipe failed")
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"External MCP server timed out after {timeout}s")
@@ -613,15 +653,34 @@ def _stdio_rpc_exchange(
         if exceeded.is_set():
             raise RuntimeError("External MCP output budget exceeded")
         if io_failed.is_set():
+            if writer_errors:
+                raise writer_errors[0]
             raise RuntimeError("External MCP pipe failed")
+        if deferred and not sent.is_set():
+            raise PermissionError("External invocation not transmitted")
+        if check_running is not None:
+            check_running()
     finally:
         release_writer.set()
         try:
-            if proc is not None and proc.poll() is None:
+            if proc is not None:
                 if assigned:
-                    job.terminate()
-                else:
-                    kill_process_tree(proc.pid)
+                    # Terminate by owned job handle, including descendants
+                    # even if the original process already exited.
+                    if not job.wait_empty(0):
+                        job.terminate()
+                    if not job.wait_empty(2):
+                        raise RuntimeError("External process job cleanup unverified")
+                elif proc.poll() is None:
+                    # Never target an unrelated PID on this Windows path.
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
+                        import signal
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -776,6 +835,8 @@ def call_external_mcp_tool(
     cwd: Optional[str] = None,
     approved_contract: Optional[Dict[str, Any]] = None,
     recheck_approval: Optional[Callable[[], None]] = None,
+    dispatch_scope: Optional[Callable] = None,
+    check_running: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Forward one tool invocation, optionally gating it on the same-process catalog."""
     command = str(server_config.get("command", "")).strip()
@@ -835,6 +896,8 @@ def call_external_mcp_tool(
         cwd=effective_cwd,
         timeout=timeout,
         deferred=deferred,
+        dispatch_scope=dispatch_scope,
+        check_running=check_running,
     )
     matches = [r for r in responses if type(r.get("id")) is int and r["id"] == call_id]
     call_resp = matches[0] if len(matches) == 1 else None
@@ -1038,10 +1101,16 @@ class ExternalMCPProxy:
                         if not any(_canonical_digest(t) == _canonical_digest(approved)
                                    for t in self.policy.approved_tools(current)):
                             raise PermissionError("External tool approval revoked during handshake")
-                        self.action_policy.check_current(receipt)
+                    @contextmanager
+                    def authorized_scope():
+                        with self.action_policy.dispatch_scope(receipt):
+                            recheck()
+                            yield
 
                     forwarded = call_external_mcp_tool(srv, remote_tool, remote_args, cwd=self.default_cwd,
-                                                       approved_contract=approved, recheck_approval=recheck)
+                        approved_contract=approved, recheck_approval=recheck,
+                        dispatch_scope=authorized_scope,
+                        check_running=lambda: self.action_policy.check_running(receipt))
                     return {"jsonrpc": "2.0", "id": msg_id, "result": forwarded}
                 raise ValueError(f"Unknown proxy tool: {tool_name}")
             except Exception as exc:

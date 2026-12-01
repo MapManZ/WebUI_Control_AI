@@ -48,11 +48,23 @@ binds the registry identity, registration revision and launch binding,
 approved tool contract and exact inner arguments. It is consumed before
 subprocess creation. The same subprocess must return the reviewed catalog;
 registration, capability approval, grant expiration and policy epoch are
-rechecked before the deferred tools/call is released. A failed or interrupted
-attempt requires a fresh grant. Stop/resume invalidates outstanding grants,
-but does not cancel an already dispatched action; a race remains between
-the last recheck and transmission. Approved subprocess startup itself still
-has host OS permissions. Server results remain untrusted data.
+rechecked before the deferred tools/call is released. On Windows, grant-gated
+proxy calls launch a trusted Python bootstrap, assign it to an owned Job
+Object, then release it to start the registered executable. Assignment failure
+does not release the bootstrap. The policy ledger serializes bootstrap
+release and actual deferred pipe transmission with stop/resume; approval
+registry writes do not share this transaction. Blocking pipe I/O is bounded
+by the exchange timeout/cleanup; a contending stop can fail with a busy
+ledger and must not be interpreted as committed.
+The exchange checks the runtime policy epoch while running. On revocation
+it aborts and terminates the owned Windows job, verifies zero active
+processes, and returns an error; it does not undo already performed actions.
+Grant expiration prevents new dispatch, not completion of an authorized
+action. Resume never revives a revoked epoch. A failed or interrupted
+attempt requires a fresh grant. These are process-lifetime controls, not OS
+identity or filesystem isolation. Trusted-local probe paths are separate;
+Windows job-tree verification does not establish POSIX containment.
+Server results remain untrusted data.
 
 ## Authenticated CDP extension relay
 
@@ -87,6 +99,13 @@ responses. The public loopback version endpoint exposes only status. A missing
 credential is not a reason to switch automatically to unauthenticated native CDP.
 The worker environment excludes the bridge credential. Browser commands bind
 to the selected tab URL; the extension rechecks it before execution.
+Each tab has an exclusive relay client owner while that client's socket
+remains open. Concurrent operations and other clients for the same tab are
+denied. Ownership is retained until an in-flight action settles, even if
+the client disconnects. A timed-out/disconnected extension action can
+quarantine the tab until the trusted operator verifies the browser state and
+restarts the relay. This does not undo a submitted action or bind a browser
+document identity atomically.
 
 Rotate both credentials and restart the relay if a credential is suspected
 exposed. Update the extension options and worker environment together. Real
@@ -136,8 +155,10 @@ Trusted local native CDP workflows remain separate.
     py -3.14 -m src.orchestra.authorize_action --runtime .runtime resume
 
 Stop prevents future grant-gated MCP dispatch and invalidates outstanding grants
-in the matching runtime. Resume requires newly issued grants. These commands
-do not kill an already dispatched operation. Supervisor cancel_job now
+in the matching runtime. Resume requires newly issued grants. Grant-gated
+external proxy exchanges now observe epoch revocation and terminate their
+owned Windows process job. Already dispatched CLI/Node worker operations
+are not covered by that active cancellation path. Supervisor cancel_job
 refuses to report CANCELLED for an active lease or unresolved reconciliation
 state until process cleanup can be verified. The lease is retained and a
 CANCELLATION_DEFERRED audit event is recorded; queued cancellation remains
@@ -168,6 +189,15 @@ URLs. Dashboard Bridge requires the explicitly provisioned operator credential
 in its trusted local environment. Reviewer authentication remains additional;
 mutating requests still require CSRF protection. Basic authentication is
 intended only for loopback HTTP; do not expose or tunnel the service.
+Both operator and reviewer credentials must be independently provisioned
+valid URL-safe tokens; invalid configured or persisted tokens fail startup
+rather than silently falling back or being overwritten. File storage rejects
+direct links/reparse points and multiple hard links; POSIX files must not
+grant group/other access. New files are created exclusively. Windows DACL,
+ancestor-path/TOCTOU risks and OS identity separation require independent
+verification; these checks do not establish an OS security boundary.
+Rotate both tokens from a trusted stopped service environment and restart
+the dashboard/clients with the matching credentials.
 
 ## Restricted extension relay actions
 

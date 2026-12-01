@@ -438,3 +438,29 @@ release gates. See SECURITY_SETUP.md for breaking migration details.
   atomic dispatch/revocation, verified active process cancellation, complete
   per-action authorization/principal binding, browser navigation and live
   acceptance. No full suite or CI assertion; no production release claim.
+
+## 2026-12-02 — P0 proxy lifetime, relay ownership, dashboard credentials
+
+- P0-B: serialize grant-gated proxy bootstrap release and deferred pipe
+  transmission with SQLite stop/resume. Runtime epoch monitor denies old
+  actions after stop/resume. Registry updates remain outside that lock;
+  CLI/CDP dispatch and principal coverage are still incomplete.
+- P0-C: Windows trusted bootstrap waits for owned Job Object assignment
+  before launching registered executable; failed assignment denies launch.
+  Real synthetic stdio stop test verifies parent/descendant termination
+  and no replay. QueryInformationJobObject verifies zero active processes.
+  Does not undo actions, cover trusted-local paths or cancel active CLI/CDP.
+- P0-D: one relay owner per tab, one in-flight action, retain ownership
+  after client disconnect until completion; quarantine uncertain bridge
+  actions with a bounded ownership budget. Not document identity binding.
+- P0-E: strict independent operator/reviewer tokens, fail-closed invalid
+  configuration/storage, exclusive file creation, link/multiple-link
+  rejection, no handler fallback. Windows ACLs/OS identity not established.
+- Final disjoint regression groups: 37/37 dashboard/auth/relay ownership;
+  48/48 external policy/prompt/boundary/job object/fixtures; 40/40
+  dispatch/lifecycle/adversarial/WebUI; 3/3 loopback browser transport.
+  Total 128/128 selected tests, no skips. No production services or real
+  provider accounts tested. Full suite/CI not attested.
+- Windows Sandbox DISM feature query still returns 740; no elevation or
+  isolated VM available. P0-A/B/C/D/E remain open at their original
+  acceptance gates. No production release.

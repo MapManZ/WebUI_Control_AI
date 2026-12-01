@@ -49,7 +49,22 @@ if IS_WINDOWS:
             ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", wintypes.LARGE_INTEGER),
+            ("TotalKernelTime", wintypes.LARGE_INTEGER),
+            ("ThisPeriodTotalUserTime", wintypes.LARGE_INTEGER),
+            ("ThisPeriodTotalKernelTime", wintypes.LARGE_INTEGER),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.QueryInformationJobObject.restype = wintypes.BOOL
+    _k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                               wintypes.DWORD, wintypes.LPVOID]
     _k32.CreateJobObjectW.restype = wintypes.HANDLE
     _k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
     _k32.SetInformationJobObject.restype = wintypes.BOOL
@@ -143,6 +158,22 @@ class JobObject:
         if not self.available or self.handle is None:
             return False
         return bool(_k32.TerminateJobObject(self.handle, exit_code))
+
+    def wait_empty(self, timeout: float = 2.0) -> bool:
+        """Verify zero active processes in this owned Windows job."""
+        if not self.available or self.handle is None:
+            return False
+        deadline = time.monotonic() + timeout
+        while True:
+            info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            if not _k32.QueryInformationJobObject(self.handle, 1, ctypes.byref(info),
+                                                  ctypes.sizeof(info), None):
+                return False
+            if info.ActiveProcesses == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.025)
 
     def close(self) -> None:
         if self.handle is not None:

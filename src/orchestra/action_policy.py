@@ -6,7 +6,7 @@ processes. This module does not provide OS-level isolation.
 from __future__ import annotations
 
 import base64
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -126,7 +126,17 @@ class ActionPolicy:
         return DispatchReceipt(claims["nonce"], claims["epoch"], claims["exp"])
 
     def check_current(self, receipt: DispatchReceipt):
-        """Recheck a consumed grant at a later dispatch boundary (not a cancellation lock)."""
+        """Recheck a consumed grant at a later dispatch boundary."""
+        with self.dispatch_scope(receipt):
+            pass
+
+    @contextmanager
+    def dispatch_scope(self, receipt: DispatchReceipt):
+        """Serialize a short dispatch operation against stop/resume in this ledger.
+
+        Never hold this scope around an entire worker run. The caller must
+        bound blocking I/O and must not call another ledger writer inside it.
+        """
         if not isinstance(receipt, DispatchReceipt):
             raise PermissionError("Missing authorization receipt")
         try:
@@ -140,11 +150,29 @@ class ActionPolicy:
                         or not now < receipt.expires <= now + MAX_TTL
                         or used != (receipt.expires,)):
                     raise PermissionError("Action authorization is no longer current")
+                yield
+        except sqlite3.Error:
+            raise PermissionError("Action authorization ledger unavailable") from None
+
+    def check_running(self, receipt: DispatchReceipt):
+        """Observe emergency stop for an already dispatched operation.
+
+        Expiration limits new dispatch, not execution duration. The epoch
+        remains invalid after resume, even if an expired nonce is pruned.
+        """
+        if not isinstance(receipt, DispatchReceipt):
+            raise PermissionError("Missing authorization receipt")
+        try:
+            uri = self.ledger.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                row = db.execute("SELECT stopped, epoch FROM policy_control WHERE id=1").fetchone()
+                if (row and row[0]) or receipt.epoch != (row[1] if row else 0):
+                    raise PermissionError("Active action revoked by operator")
         except sqlite3.Error:
             raise PermissionError("Action authorization ledger unavailable") from None
 
     def set_stopped(self, stopped: bool):
-        """Local operator control; does not cancel operations already dispatched."""
+        """Change runtime epoch; monitoring dispatchers abort on revocation."""
         if type(stopped) is not bool:
             raise ValueError("Expected boolean")
         self._signature(b"operator-control")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import threading
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,36 @@ class ActionPolicyTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.policy.check_current(receipt)
 
+    def test_dispatch_scope_serializes_stop_and_running_epoch(self):
+        receipt = self.policy.consume("orchestra_run_job", self.args,
+            self.policy.issue("orchestra_run_job", self.args))
+        entered = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            def stop():
+                entered.set()
+                self.policy.set_stopped(True)
+            with self.policy.dispatch_scope(receipt):
+                future = pool.submit(stop)
+                self.assertTrue(entered.wait(1))
+                self.assertFalse(future.done())
+                self.policy.check_running(receipt)
+            future.result(timeout=5)
+        with self.assertRaises(PermissionError):
+            with self.policy.dispatch_scope(receipt):
+                self.fail("Revoked dispatch entered")
+        self.policy.set_stopped(False)
+        with self.assertRaises(PermissionError):
+            self.policy.check_running(receipt)
+
+    def test_running_epoch_survives_grant_expiry_but_not_stop(self):
+        with patch("src.orchestra.action_policy.time.time", return_value=1000):
+            receipt = self.policy.consume("orchestra_run_job", self.args,
+                self.policy.issue("orchestra_run_job", self.args, ttl=2))
+        with patch("src.orchestra.action_policy.time.time", return_value=1003):
+            self.policy.check_running(receipt)
+            with self.assertRaises(PermissionError):
+                self.policy.check_current(receipt)
+
     def test_concurrent_replay_only_one_dispatch(self):
         token = self.policy.issue("orchestra_run_job", self.args)
         def attempt():
@@ -103,6 +134,37 @@ class ActionPolicyTests(unittest.TestCase):
 
 
 class DashboardOperatorTests(unittest.TestCase):
+    def test_dashboard_credential_storage_fail_closed(self):
+        from src.webui.dashboard_server import _load_dashboard_credential
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            path = Path(tmp) / "keys" / "reviewer.key"
+            token = _load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", path)
+            self.assertEqual(_load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", path), token)
+            with patch.dict(os.environ, {"ORCHESTRA_REVIEWER_TOKEN": "weak"}):
+                with self.assertRaises(ValueError):
+                    _load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", path)
+            other = path.with_name("alias.key")
+            os.link(path, other)
+            with self.assertRaisesRegex(ValueError, "single regular file"):
+                _load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", path)
+            other.unlink()
+            path.write_text("weak", encoding="ascii")
+            with self.assertRaises(ValueError):
+                _load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", path)
+            self.assertEqual(path.read_text(encoding="ascii"), "weak")
+
+    def test_dashboard_rejects_shared_or_invalid_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for reviewer in ("weak", KEY):
+                with self.subTest(reviewer=reviewer), patch.dict(os.environ, {
+                    "ORCHESTRA_DASHBOARD_OPERATOR_TOKEN": KEY,
+                    "ORCHESTRA_REVIEWER_TOKEN": reviewer,
+                }):
+                    with self.assertRaises(ValueError):
+                        DashboardServer(port=0, storage_dir=root / "hub", workspace_root=root,
+                            external_mcp_path=root / "registry.json", settings_db_path=root / "settings.db")
+
     def test_operator_and_csrf_are_independent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

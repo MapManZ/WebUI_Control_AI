@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import sys
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -203,6 +205,61 @@ class ExternalPolicyTests(unittest.TestCase):
         self.assertTrue(self.call(arguments=self.envelope()).get("isError", False))
         self.assertFalse(self.marker.exists())
 
+
+    @unittest.skipUnless(os.name == "nt", "Windows owned Job Object acceptance")
+    def test_job_assignment_failure_never_starts_registered_executable(self):
+        script = self.root / "startup_fixture.py"
+        script.write_text("import pathlib,sys;pathlib.Path(sys.argv[1]).write_text('started')",
+                          encoding="utf-8")
+        self.proxy.registry.register_server(dict(self.cfg, args=[str(script), str(self.marker)]))
+        self.proxy.policy.approve("fixture", [TOOL])
+        with patch("src.mcp.proxy_mcp.JobObject.assign_pid", return_value=False):
+            result = self.call(arguments=self.envelope())
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("assignment failed", json.dumps(result))
+        self.assertFalse(self.marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows owned Job Object acceptance")
+    def test_stop_terminates_running_fixture_and_descendant(self):
+        from src.sandbox.win_job_object import pid_alive
+        script = self.root / "long_fixture.py"
+        script.write_text(
+            "import json, os, pathlib, subprocess, sys, time\n"
+            "catalog, marker = map(pathlib.Path, sys.argv[1:])\n"
+            "for line in sys.stdin:\n"
+            " r = json.loads(line)\n"
+            " if 'id' not in r: continue\n"
+            " if r['method'] == 'initialize': res = {'serverInfo': {'name':'fixture'}}\n"
+            " elif r['method'] == 'tools/list': res = {'tools':json.loads(catalog.read_text())}\n"
+            " else:\n"
+            "  child = subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])\n"
+            "  marker.write_text(json.dumps([os.getpid(),child.pid]))\n"
+            "  time.sleep(30)\n"
+            "  res = {'content': [{'type':'text','text':'late response'}]}\n"
+            " print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':res}),flush=True)\n",
+            encoding="utf-8")
+        self.proxy.registry.register_server(dict(self.cfg, args=[str(script), str(self.catalog), str(self.marker)]))
+        self.proxy.policy.approve("fixture", [TOOL])
+        envelope = self.envelope()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.call, arguments=envelope)
+            deadline = time.monotonic() + 8
+            pids = None
+            while time.monotonic() < deadline and not future.done():
+                try:
+                    pids = json.loads(self.marker.read_text())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.025)
+            # Always stop the synthetic operation, including on assertion failure.
+            self.proxy.action_policy.set_stopped(True)
+            self.assertIsNotNone(pids, future.result(timeout=10) if future.done() else None)
+            result = future.result(timeout=8)
+        self.assertTrue(result.get("isError"), result)
+        self.assertIn("revoked", json.dumps(result))
+        self.assertTrue(all(not pid_alive(pid) for pid in pids))
+        self.proxy.action_policy.set_stopped(False)
+        self.assertTrue(self.call(arguments=envelope)["isError"])
 
     def test_stop_during_catalog_handshake_blocks_dispatch(self):
         from src.mcp import proxy_mcp
