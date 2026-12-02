@@ -31,6 +31,7 @@ function parseArgs(argsList) {
     if (!key.startsWith("--")) fail("Invalid option: " + key);
     if (
       key === "--approve-send" ||
+      key === "--require-relay" ||
       key === "--fixture" ||
       key === "--allow-plain-text" ||
       key === "--auto-open-tab" ||
@@ -101,7 +102,7 @@ async function selectGlmModelSteps(cdpClient, steps, dropdownSelector) {
   const history = [];
   let lastResult = null;
   for (const step of steps) {
-    const res = await cdpClient.eval(
+    const res = await cdpClient.evalAction("glm_select", { modelId: step.id },
       "(() => {" +
         "const GLM_SELECT_STEP = true;" +
         "const targetId = " + JSON.stringify(step.id) + ";" +
@@ -169,7 +170,7 @@ async function selectGlmModelSteps(cdpClient, steps, dropdownSelector) {
       "})()"
     );
     await sleep(220);
-    const verify = await cdpClient.eval(
+    const verify = await cdpClient.evalAction("glm_verify", { modelId: step.id },
       "(() => {" +
         "const GLM_VERIFY_STEP = true;" +
         "const targetId = " + JSON.stringify(step.id) + ";" +
@@ -229,7 +230,7 @@ async function selectGlmModelSteps(cdpClient, steps, dropdownSelector) {
 }
 
 async function ensureDeepSeekDeepThink(cdpClient, wantDeepThink, toggleSelector) {
-  const res = await cdpClient.eval(
+  const res = await cdpClient.evalAction("deepseek_inspect", { want: wantDeepThink },
     "(() => {" +
       "const DEEPSEEK_DEEPTHINK_INSPECT = true;" +
       "const want = " + JSON.stringify(wantDeepThink) + ";" +
@@ -278,7 +279,7 @@ async function ensureDeepSeekDeepThink(cdpClient, wantDeepThink, toggleSelector)
   let enabled = Boolean(res.immediateAfter);
   if (res.clicked) {
     await sleep(220);
-    const verify = await cdpClient.eval(
+    const verify = await cdpClient.evalAction("deepseek_verify", {},
       "(() => {" +
         "const DEEPSEEK_DEEPTHINK_VERIFY = true;" +
         "const sel = " + JSON.stringify(toggleSelector || "div.ds-toggle-button") + ";" +
@@ -327,21 +328,57 @@ function urlCheck(raw, fixture) {
   return u.href;
 }
 
+// The discovery endpoint is a data source, not authority to contact another CDP.
+function checkedDebuggerUrl(raw, port) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "ws:" || !["127.0.0.1", "localhost"].includes(u.hostname) ||
+        Number(u.port) !== port || u.username || u.password || u.search || u.hash ||
+        !/^\/devtools\/page\/[A-Za-z0-9_-]+$/.test(u.pathname)) {
+      throw new Error("Invalid debugger endpoint");
+    }
+    u.hostname = "127.0.0.1";
+    return u.href;
+  } catch (_) {
+    fail("Debugger endpoint does not match the approved loopback CDP port", "BROWSER_UNAVAILABLE");
+  }
+}
+
+function matchesTargetUrl(raw, expected) {
+  try {
+    const a = new URL(raw);
+    const b = new URL(expected);
+    if (a.origin !== b.origin || a.username || a.password || a.hash) return false;
+    const normalized = (path) => path.replace(/\/+$/, "") || "/";
+    return (normalized(b.pathname) === "/" || normalized(a.pathname) === normalized(b.pathname)) &&
+      (!b.search || a.search === b.search);
+  } catch (_) {
+    return false;
+  }
+}
+
 class CDP {
-  constructor(url) {
+  constructor(url, workerToken = "", targetUrl = "") {
     this.url = url;
+    this.workerToken = workerToken;
+    this.targetUrl = targetUrl;
     this.ws = null;
     this.seq = 0;
     this.pending = new Map();
   }
 
   async open() {
-    this.ws = new WebSocket(this.url);
+    this.ws = this.workerToken ? new WebSocket(this.url, ["orchestra-cdp-v2", "auth." + this.workerToken]) : new WebSocket(this.url);
     const w = this.ws;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 5000);
       w.addEventListener("open", () => {
         clearTimeout(timer);
+        if (this.workerToken && w.protocol !== "orchestra-cdp-v2") {
+          w.close();
+          reject(new Error("Authenticated CDP protocol required"));
+          return;
+        }
         resolve();
       }, { once: true });
       w.addEventListener("error", (e) => {
@@ -386,8 +423,19 @@ class CDP {
         reject(new Error("CDP command timeout: " + method));
       }, 8000);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const message = { id, method, params };
+      if (this.workerToken) message.expectedUrl = this.targetUrl;
+      this.ws.send(JSON.stringify(message));
     });
+  }
+
+  async evalAction(name, args, expression) {
+    if (this.workerToken) {
+      const res = await this.send("Orchestra.action", { name, args });
+      if (res.exceptionDetails) fail("Restricted browser action failed", "SELECTOR_FAILED");
+      return res.result?.value;
+    }
+    return this.eval(expression);
   }
 
   async eval(expression) {
@@ -456,10 +504,14 @@ async function run(rawArgs) {
 
   const expectedUrl = urlCheck(target.url, fixture);
   const candidateUrls = [expectedUrl];
-  for (const alt of target.fallback_urls || pcfg?.fallback_urls || []) {
-    try {
-      candidateUrls.push(urlCheck(alt, fixture));
-    } catch (_) {}
+  const explicitTarget = new URL(expectedUrl);
+  // An explicit conversation cannot delegate authority to provider-wide fallback URLs.
+  if (explicitTarget.pathname === "/" && !explicitTarget.search) {
+    for (const alt of target.fallback_urls || pcfg?.fallback_urls || []) {
+      try {
+        candidateUrls.push(urlCheck(alt, fixture));
+      } catch (_) {}
+    }
   }
   const sel = target.selectors || {};
   for (const k of ["input", "send", "assistant"]) {
@@ -477,7 +529,7 @@ async function run(rawArgs) {
 
   const port = Number(args["--cdp-port"] || 9222);
   const deadline = Number(args["--deadline-seconds"] || 60);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) fail("Invalid CDP port: " + port);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || [8765, 9121, 9122, 19322].includes(port)) fail("Invalid CDP port: " + port);
   if (!Number.isInteger(deadline) || deadline < 5 || deadline > 300) fail("Invalid deadline seconds");
 
   const promptFile = args["--prompt-file"];
@@ -488,12 +540,36 @@ async function run(rawArgs) {
     fail("Job ID missing or not correlated with prompt text");
   }
 
+  const authPort = Number(process.env.ORCHESTRA_CDP_AUTH_PORT || 9222);
+  const workerToken = port === authPort ? (process.env.ORCHESTRA_CDP_WORKER_TOKEN || "") : "";
+  if (args["--require-relay"] && !workerToken) {
+    fail("Authenticated relay endpoint required", "BROWSER_UNAVAILABLE");
+  }
+  const authHeaders = {};
+  if (workerToken) {
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(workerToken)) fail("Invalid CDP worker credential", "BROWSER_UNAVAILABLE");
+    const ctrlVersion = new AbortController();
+    const versionTimer = setTimeout(() => ctrlVersion.abort(), 2000);
+    try {
+      const response = await fetch("http://127.0.0.1:" + port + "/json/version",
+                                   { signal: ctrlVersion.signal, redirect: "error" });
+      const version = response.ok ? await response.json() : {};
+      if (version.mode !== "extension_relay" || version.authentication_required !== true ||
+          version.document_binding !== "cdp_unique_context_v1") {
+        fail("Authenticated relay endpoint required", "BROWSER_UNAVAILABLE");
+      }
+    } finally {
+      clearTimeout(versionTimer);
+    }
+    authHeaders["X-Orchestra-Worker-Token"] = workerToken;
+  }
+
   // Query CDP tabs
   const ctrl = new AbortController();
   const fetchTimer = setTimeout(() => ctrl.abort(), 4000);
   let tabs;
   try {
-    const resp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: ctrl.signal });
+    const resp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: ctrl.signal, redirect: "error", headers: authHeaders });
     if (!resp.ok) fail("CDP discovery HTTP " + resp.status, "BROWSER_UNAVAILABLE");
     tabs = await resp.json();
   } catch (err) {
@@ -505,12 +581,8 @@ async function run(rawArgs) {
   const matchExactTabs = (tabList) =>
     (Array.isArray(tabList) ? tabList : []).filter(
       (t) =>
-        t.type === "page" &&
-        t.webSocketDebuggerUrl &&
-        candidateUrls.some((u) => {
-          const base = u.split("?")[0].replace(/\/+$/, "");
-          return t.url === u || t.url.startsWith(base);
-        })
+        t && t.type === "page" && typeof t.webSocketDebuggerUrl === "string" &&
+        candidateUrls.some((u) => matchesTargetUrl(t.url, u))
     );
 
   let exactTabs = matchExactTabs(tabs);
@@ -521,7 +593,7 @@ async function run(rawArgs) {
       try {
         const openCtrl = new AbortController();
         const openTimer = setTimeout(() => openCtrl.abort(), 5000);
-        const openResp = await fetch(openEndpoint, { method, signal: openCtrl.signal });
+        const openResp = await fetch(openEndpoint, { method, signal: openCtrl.signal, redirect: "error", headers: authHeaders });
         clearTimeout(openTimer);
         if (openResp.ok) break;
       } catch (_) {}
@@ -531,7 +603,7 @@ async function run(rawArgs) {
       try {
         const reCtrl = new AbortController();
         const reTimer = setTimeout(() => reCtrl.abort(), 3000);
-        const reResp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: reCtrl.signal });
+        const reResp = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: reCtrl.signal, redirect: "error", headers: authHeaders });
         clearTimeout(reTimer);
         if (reResp.ok) {
           const updatedTabs = await reResp.json();
@@ -545,7 +617,10 @@ async function run(rawArgs) {
     fail("No open browser tab matching " + expectedUrl, "BROWSER_UNAVAILABLE");
   }
 
-  const cdpClient = new CDP(exactTabs[0].webSocketDebuggerUrl);
+  if (exactTabs.length !== 1) {
+    fail("Ambiguous browser target; specify a unique conversation URL", "BROWSER_UNAVAILABLE");
+  }
+  const cdpClient = new CDP(checkedDebuggerUrl(exactTabs[0].webSocketDebuggerUrl, port), workerToken, exactTabs[0].url);
   const startTime = Date.now();
   let modelMeta = {
     selected_model: null,
@@ -557,13 +632,13 @@ async function run(rawArgs) {
 
   try {
     await cdpClient.open();
-    await cdpClient.send("Page.bringToFront").catch(() => {});
+    await (cdpClient.workerToken ? cdpClient.send("Orchestra.action", { name: "bring_to_front", args: {} }) : cdpClient.send("Page.bringToFront")).catch(() => {});
     await sleep(150);
     let baseline = null;
 
     // Wait for composer readiness or detect login/auth wall safely without reading credentials
     for (let i = 0; i < 40; i++) {
-      baseline = await cdpClient.eval(
+      baseline = await cdpClient.evalAction("snapshot", {},
         "(() => {" +
           "const url = String(location.href || '');" +
           "const ready = Boolean(document.querySelector(" + JSON.stringify(sel.input) + "));" +
@@ -593,7 +668,11 @@ async function run(rawArgs) {
     }
 
     if (baseline && baseline.authWall && !baseline.ready) {
-      fail("Target WebUI requires authentication/login at " + (baseline.url || expectedUrl), "AUTHENTICATION_REQUIRED");
+      // Login redirects still fail closed before any composer action.
+      fail("Target WebUI requires authentication/login", "AUTHENTICATION_REQUIRED");
+    }
+    if (baseline && !candidateUrls.some((u) => matchesTargetUrl(baseline.url, u))) {
+      fail("Browser target changed after discovery", "BROWSER_UNAVAILABLE");
     }
     if (!baseline || !baseline.ready) {
       fail("WebUI composer input or send button not ready within timeout (" + sel.input + " / " + sel.send + ")", "SELECTOR_FAILED");
@@ -613,7 +692,7 @@ async function run(rawArgs) {
     }
 
     // Focus composer and clear any pre-existing draft text
-    const focused = await cdpClient.eval(
+    const focused = await cdpClient.evalAction("prepare_composer", {},
       "(() => {" +
         "const inp = document.querySelector(" + JSON.stringify(sel.input) + ");" +
         "if (!inp) return false;" +
@@ -634,10 +713,10 @@ async function run(rawArgs) {
     if (!focused) fail("Could not focus WebUI composer input", "SELECTOR_FAILED");
 
     // Insert text and synchronize controlled React/Svelte state
-    await cdpClient.send("Input.insertText", { text: prompt });
+    if (!cdpClient.workerToken) await cdpClient.send("Input.insertText", { text: prompt });
 
     const expectedSnippet = allowPlainText ? prompt.trim().slice(0, 16) : jobId;
-    const verified = await cdpClient.eval(
+    const verified = await cdpClient.evalAction("write_prompt", { prompt },
       "(() => {" +
         "const inp = document.querySelector(" + JSON.stringify(sel.input) + ");" +
         "const promptVal = " + JSON.stringify(prompt) + ";" +
@@ -658,7 +737,7 @@ async function run(rawArgs) {
     // Wait briefly for framework state to enable Send button, then click
     let clicked = false;
     for (let cTry = 0; cTry < 15; cTry++) {
-      clicked = await cdpClient.eval(
+      clicked = await cdpClient.evalAction("submit_prompt", { prompt },
         "(() => {" +
           "const btn = document.querySelector(" + JSON.stringify(sel.send) + ");" +
           "if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;" +
@@ -681,10 +760,10 @@ async function run(rawArgs) {
     let stableCount = 0;
     while (Date.now() - startTime < deadline * 1000) {
       await sleep(500);
-      const text = await cdpClient.eval(
+      const text = await cdpClient.evalAction("poll_reply", { count: baseline.count, userCount: Number(baseline.userCount || 0), lastMsgId: baseline.lastMsgId || "", lastUserText: baseline.lastUserText || "", sentLongEnough: Date.now() - sendDoneAt >= 2000 },
         "(() => {" +
           "const msgs = Array.from(document.querySelectorAll(" + JSON.stringify(sel.assistant) + ")).filter((el) => !el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));" +
-          "if (msgs.length > " + baseline.count + ") {" +
+          "if (msgs.length > " + Number(baseline.count || 0) + ") {" +
             "return msgs[msgs.length - 1].textContent;" +
           "}" +
           "if (msgs.length > 0) {" +
@@ -751,7 +830,7 @@ async function run(rawArgs) {
 
     let thinkingText = null;
     if (provider === "deepseek" && modelMeta.deepthink_enabled === true) {
-      const capturedThink = await cdpClient.eval(
+      const capturedThink = await cdpClient.evalAction("read_thinking", {},
         "(() => {" +
           "const DEEPSEEK_THINK_CAPTURE = true;" +
           "const ths = Array.from(document.querySelectorAll('.ds-think-content'));" +

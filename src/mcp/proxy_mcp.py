@@ -7,9 +7,14 @@ Zero external pip dependencies (Python 3.14 standard library only).
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext, contextmanager
 import ctypes
+import hashlib
+import secrets
+import hmac
 from ctypes import wintypes
 import json
+import math
 import os
 import re
 import shutil
@@ -17,22 +22,37 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.orchestra.action_policy import ActionPolicy
 from src.qa.runner import SAFE_ENV_KEYS, redact
+from src.sandbox.win_job_object import JobObject
 from src.sandbox.workdir_guard import validate_workdir
-from src.workers.cli_harness_worker import kill_process_tree
 
 DEFAULT_EXTERNAL_MCP_PATH = REPO_ROOT / ".runtime" / "mcp_configs" / "external.json"
 SERVER_NAME_RE = re.compile(r"^[0-9a-zA-Z_-]{2,64}$")
 FORBIDDEN_MARKERS = ("9121", "rea project", "summoningremake")
 REDACTED_SECRET = "***REDACTED***"
 MAX_STDIN_LINE_BYTES = 256 * 1024
+MAX_EXTERNAL_INPUT_BYTES = 2 * 1024 * 1024
+MAX_EXTERNAL_OUTPUT_BYTES = 2 * 1024 * 1024
+MAX_EXTERNAL_CONCURRENT = 8
+_EXTERNAL_SLOTS = threading.BoundedSemaphore(MAX_EXTERNAL_CONCURRENT)
+
+# A trusted Python bootstrap waits for one release byte before starting the
+# registered executable. It inherits the owned Windows Job Object; the target
+# never starts before the bootstrap is assigned. No shell or caller source.
+_WINDOWS_JOB_BOOTSTRAP = (
+    "import os, subprocess, sys;"
+    "gate=os.read(0,1);"
+    "sys.exit(subprocess.Popen(sys.argv[1:],shell=False).wait() if gate==b'G' else 125)"
+)
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -124,8 +144,123 @@ def _redact_proxy_obj(val: Any, extra_secrets: Optional[Iterable[str]] = None) -
     if isinstance(val, list):
         return [_redact_proxy_obj(item, extra_secrets) for item in val]
     if isinstance(val, dict):
-        return {k: _redact_proxy_obj(v, extra_secrets) for k, v in val.items()}
+        cleaned = {}
+        for k, v in val.items():
+            safe_key = _redact_proxy_text(k, extra_secrets)
+            if safe_key in cleaned:
+                raise ValueError("External response has conflicting redacted keys")
+            cleaned[safe_key] = _redact_proxy_obj(v, extra_secrets)
+        return cleaned
     return val
+
+
+def _sanitize_external_catalog(tools: Any, extra_secrets: List[str]) -> List[Dict[str, Any]]:
+    """Reject corrupted/secret-bearing tool schemas rather than advertise altered contracts."""
+    if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+        raise ValueError("Invalid external tool catalog")
+    catalog = []
+    seen = set()
+    for tool in tools:
+        name = tool.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name):
+            continue
+        if name in seen:
+            raise ValueError("Duplicate external tool name")
+        seen.add(name)
+        # Do not rewrite the identifier or schema: a changed contract must not be exposed.
+        contract = {k: v for k, v in tool.items() if k != "description"}
+        if _redact_proxy_obj(contract, extra_secrets) != contract:
+            continue
+        if not isinstance(tool.get("inputSchema"), dict):
+            continue
+        if tool["inputSchema"].get("type") != "object":
+            continue
+        entry = dict(tool)
+        entry["description"] = _redact_proxy_text(str(tool.get("description") or ""), extra_secrets)[:500]
+        catalog.append(entry)
+    return catalog
+
+
+def _canonical_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+        separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _server_binding(server: Dict[str, Any], cwd: str) -> str:
+    """Bind operator approval to the effective launch configuration."""
+    command = server["command"]
+    return _canonical_digest({
+        "name": server["name"], "command": command,
+        "resolved_command": _resolve_command(command),
+        "args": server.get("args", []), "env": server.get("env", {}),
+        "cwd": str(Path(server.get("working_directory") or cwd).resolve()),
+        "enabled": server.get("enabled", False),
+        "registration_revision": server.get("_registration_revision"),
+    })
+
+
+class ExternalToolPolicy:
+    """Local operator-owned manifest; registry and MCP API cannot grant approval."""
+
+    def __init__(self, registry: "ExternalMCPRegistry", cwd: str):
+        self.registry = registry
+        self.cwd = cwd
+        self.path = registry.file_path.with_name(registry.file_path.name + ".approvals.json")
+
+    def _read(self) -> dict:
+        if not self.path.exists():
+            return {}
+        if self.path.stat().st_size > 2 * 1024 * 1024:
+            raise ValueError("External tool approval file exceeds budget")
+        value = json.loads(self.path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("Invalid external tool approval file")
+        return value
+
+    def approve(self, name: str, tools: list) -> None:
+        """Explicit trusted operator action, never exposed through MCP or dashboard."""
+        server = self.registry.get_server(name)
+        if not server or not server.get("enabled"):
+            raise ValueError("Approval requires an enabled registered server")
+        if not isinstance(tools, list) or not tools or len(tools) > 128:
+            raise ValueError("Expected 1-128 explicitly reviewed tools")
+        checked = _sanitize_external_catalog(tools, _extract_secret_env_values(server.get("env")))
+        if len(checked) != len(tools):
+            raise ValueError("Invalid or secret-bearing reviewed tool contract")
+        for tool in checked:
+            if set(tool) - {"name", "description", "inputSchema", "outputSchema", "annotations"}:
+                raise ValueError("Unsupported reviewed tool metadata")
+        approvals = self._read()
+        approvals[name] = {"binding": _server_binding(server, self.cwd), "tools": checked}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                            prefix=".approval_", delete=False) as handle:
+                temp = Path(handle.name)
+                json.dump(approvals, handle, ensure_ascii=False, allow_nan=False, indent=2)
+            if temp.stat().st_size > 2 * 1024 * 1024:
+                raise ValueError("External tool approval file exceeds budget")
+            os.replace(temp, self.path)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+
+    def approved_tools(self, server: dict) -> list:
+        """Fail closed on missing/malformed/stale policy; never auto-approve discovery."""
+        try:
+            entry = self._read().get(server["name"])
+            if not server.get("enabled") or not isinstance(entry, dict):
+                return []
+            if not hmac.compare_digest(entry["binding"], _server_binding(server, self.cwd)):
+                return []
+            tools = entry["tools"]
+            checked = _sanitize_external_catalog(tools, _extract_secret_env_values(server.get("env")))
+            if checked != tools or len(checked) > 128:
+                return []
+            return checked
+        except (OSError, ValueError, TypeError, KeyError):
+            return []
 
 
 def decrypt_env(env: Dict[str, str]) -> Dict[str, str]:
@@ -191,6 +326,8 @@ def validate_server_entry(
     if not isinstance(raw, dict):
         raise ValueError(f"Server '{clean_name}' configuration must be a JSON object")
 
+    if type(raw.get("enabled", True)) is not bool:
+        raise ValueError("enabled must be boolean")
     command = str(raw.get("command", "")).strip()
     if not command or "\x00" in command:
         raise ValueError(f"Server '{clean_name}' requires a valid non-empty 'command'")
@@ -291,6 +428,8 @@ class ExternalMCPRegistry:
                         "description": cfg.get("description", ""),
                         "working_directory": cfg.get("working_directory", ""),
                     }
+                    if not redact_secrets:
+                        out[name]["_registration_revision"] = cfg.get("_registration_revision")
             return out
 
     def list_servers(self, redact_secrets: bool = True) -> List[Dict[str, Any]]:
@@ -310,6 +449,8 @@ class ExternalMCPRegistry:
             encrypted_env = encrypt_env(entry["env"], existing_env=existing_env)
             stored = {k: v for k, v in entry.items() if k != "name"}
             stored["env"] = encrypted_env
+            # Every explicit registry write invalidates old grants, even if values are restored.
+            stored["_registration_revision"] = secrets.token_hex(16)
             servers[name] = stored
             self._write_raw(doc)
             ret = dict(entry)
@@ -348,6 +489,7 @@ class ExternalMCPRegistry:
                 enc_env = encrypt_env(cfg.get("env", {}), existing_env=existing_env)
                 item = dict(cfg)
                 item["env"] = enc_env
+                item["_registration_revision"] = secrets.token_hex(16)
                 encrypted_map[name] = item
             self._write_raw({"mcpServers": encrypted_map})
             return self.read_map(redact_secrets=True)
@@ -375,8 +517,11 @@ def _stdio_rpc_exchange(
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[str] = None,
     timeout: float = 5.0,
+    deferred: Optional[tuple[dict, Callable[[list], None]]] = None,
+    dispatch_scope: Optional[Callable] = None,
+    check_running: Optional[Callable[[], None]] = None,
 ) -> List[Dict[str, Any]]:
-    """Send JSON-RPC 2.0 requests line-by-line to a stdio MCP server and collect responses."""
+    """Bounded stdio exchange; optionally authorize a deferred request in the same process."""
     resolved_cmd = _resolve_command(command) or command
     # A registered subprocess gets only base runtime variables and its explicit env.
     # This is credential minimization, not OS-level sandboxing.
@@ -386,31 +531,178 @@ def _stdio_rpc_exchange(
     if env:
         proc_env.update({str(k): str(v) for k, v in env.items()})
     proc_env.setdefault("PYTHONUTF8", "1")
+    proc_env.setdefault("PYTHONUNBUFFERED", "1")
 
-    stdin_payload = "".join(json.dumps(req, ensure_ascii=False) + "\n" for req in requests)
-    proc = subprocess.Popen(
-        [resolved_cmd, *args],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=cwd or str(REPO_ROOT),
-        env=proc_env,
-    )
-    try:
-        stdout, stderr = proc.communicate(input=stdin_payload, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_process_tree(proc.pid)
+    stdin_payload = "".join(json.dumps(req, ensure_ascii=False) + "\n" for req in requests).encode("utf-8")
+    deferred_payload = (json.dumps(deferred[0], ensure_ascii=False) + "\n").encode("utf-8") if deferred else b""
+    if len(stdin_payload) + len(deferred_payload) > MAX_EXTERNAL_INPUT_BYTES:
+        raise ValueError("External MCP input budget exceeded")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 3600:
+        raise ValueError("External MCP timeout must be finite and within (0, 3600] seconds")
+    if not _EXTERNAL_SLOTS.acquire(blocking=False):
+        raise RuntimeError("External MCP concurrency budget exceeded")
+    job = JobObject()
+    proc = None
+    threads = []
+    exceeded = threading.Event()
+    io_failed = threading.Event()
+    release_writer = threading.Event()
+    authorized = threading.Event()
+    sent = threading.Event()
+    writer_errors = []
+    scope = dispatch_scope or nullcontext
+    lock = threading.Lock()
+    chunks = {"stdout": bytearray(), "stderr": bytearray()}
+
+    def read_pipe(pipe, name):
         try:
-            proc.communicate(timeout=2)
-        except Exception:
+            with pipe:
+                while not exceeded.is_set():
+                    block = pipe.read1(8192)
+                    if not block:
+                        return
+                    with lock:
+                        if sum(len(buf) for buf in chunks.values()) + len(block) > MAX_EXTERNAL_OUTPUT_BYTES:
+                            exceeded.set()
+                            return
+                        chunks[name].extend(block)
+        except (OSError, ValueError):
+            io_failed.set()
+
+    def write_pipe(pipe):
+        try:
+            with pipe:
+                pipe.write(stdin_payload)
+                pipe.flush()
+                if deferred:
+                    release_writer.wait()
+                    if authorized.is_set():
+                        # The writer owns the authorization lock during the
+                        # actual pipe transmission. The main loop bounds I/O.
+                        with scope():
+                            pipe.write(deferred_payload)
+                            pipe.flush()
+                            sent.set()
+        except PermissionError as exc:
+            writer_errors.append(exc)
+            io_failed.set()
+        except BrokenPipeError:
             pass
-        raise TimeoutError(f"External MCP server timed out after {timeout}s")
+        except (OSError, ValueError):
+            io_failed.set()
+
+    assigned = False
+    try:
+        with scope():
+            if dispatch_scope is not None and os.name == "nt" and not job.available:
+                raise PermissionError("Owned process job unavailable")
+            guarded_windows = dispatch_scope is not None and os.name == "nt"
+            launch = [resolved_cmd, *args]
+            if guarded_windows:
+                launch = [sys.executable, "-I", "-S", "-c", _WINDOWS_JOB_BOOTSTRAP, *launch]
+            proc = subprocess.Popen(
+                launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, cwd=cwd or str(REPO_ROOT), env=proc_env,
+                **({"start_new_session": True} if os.name != "nt" else {}),
+            )
+            assigned = job.assign_pid(proc.pid) if job.available else False
+            if guarded_windows:
+                if not assigned:
+                    raise PermissionError("Owned process job assignment failed")
+                proc.stdin.write(b"G")
+                proc.stdin.flush()
+        threads = [
+            threading.Thread(target=read_pipe, args=(proc.stdout, "stdout"), daemon=True),
+            threading.Thread(target=read_pipe, args=(proc.stderr, "stderr"), daemon=True),
+            threading.Thread(target=write_pipe, args=(proc.stdin,), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + timeout
+        gate_responses = []
+        parsed_until = 0
+        next_policy_check = 0.0
+        while proc.poll() is None or any(thread.is_alive() for thread in threads):
+            if check_running is not None and time.monotonic() >= next_policy_check:
+                check_running()
+                next_policy_check = time.monotonic() + 0.1
+            if exceeded.is_set():
+                raise RuntimeError("External MCP output budget exceeded")
+            if io_failed.is_set():
+                if writer_errors:
+                    raise writer_errors[0]
+                raise RuntimeError("External MCP pipe failed")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"External MCP server timed out after {timeout}s")
+            if deferred and not authorized.is_set():
+                # Consume complete lines exactly once; never send tools/call until
+                # the approved catalog was observed from this very subprocess.
+                with lock:
+                    end = chunks["stdout"].rfind(b"\n", parsed_until) + 1
+                    batch = bytes(chunks["stdout"][parsed_until:end]) if end > parsed_until else b""
+                if batch:
+                    parsed_until = end
+                    for line in batch.splitlines():
+                        try:
+                            item = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if isinstance(item, dict) and item.get("jsonrpc") == "2.0":
+                            gate_responses.append(item)
+                    if any(item.get("id") == deferred[0]["id"] for item in gate_responses):
+                        raise RuntimeError("Unexpected response before authorized request")
+                    if all(any(type(item.get("id")) is int and item["id"] == ident
+                               for item in gate_responses) for ident in (1, 2)):
+                        deferred[1](gate_responses)
+                        authorized.set()
+                        release_writer.set()
+                if not authorized.is_set() and proc.poll() is not None:
+                    raise PermissionError("External tool contract unavailable")
+            exceeded.wait(0.02)
+        if exceeded.is_set():
+            raise RuntimeError("External MCP output budget exceeded")
+        if io_failed.is_set():
+            if writer_errors:
+                raise writer_errors[0]
+            raise RuntimeError("External MCP pipe failed")
+        if deferred and not sent.is_set():
+            raise PermissionError("External invocation not transmitted")
+        if check_running is not None:
+            check_running()
     finally:
-        if proc.poll() is None:
-            kill_process_tree(proc.pid)
+        release_writer.set()
+        try:
+            if proc is not None:
+                if assigned:
+                    # Terminate by owned job handle, including descendants
+                    # even if the original process already exited.
+                    if not job.wait_empty(0):
+                        job.terminate()
+                    if not job.wait_empty(2):
+                        raise RuntimeError("External process job cleanup unverified")
+                elif proc.poll() is None:
+                    # Never target an unrelated PID on this Windows path.
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
+                        import signal
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        finally:
+            job.close()
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=0.25)
+            _EXTERNAL_SLOTS.release()
+    stdout = chunks["stdout"].decode("utf-8", errors="replace")
+    stderr = chunks["stderr"].decode("utf-8", errors="replace")
 
     responses: List[Dict[str, Any]] = []
     for line in (stdout or "").splitlines():
@@ -454,8 +746,8 @@ def probe_external_mcp(
     except ValueError as exc:
         return {
             "name": name,
-            "command": command,
-            "args": args,
+            "command": _redact_proxy_text(command, extra_secrets),
+            "args": _redact_proxy_obj(args, extra_secrets),
             "enabled": enabled,
             "available": False,
             "executable_path": "",
@@ -482,7 +774,7 @@ def probe_external_mcp(
     }
 
     if not resolved_exe or not live_handshake:
-        return result
+        return _redact_proxy_obj(result, extra_secrets)
 
     requests = [
         {
@@ -510,9 +802,9 @@ def probe_external_mcp(
         init_resp = next((r for r in responses if r.get("id") == 1), None)
         tools_resp = next((r for r in responses if r.get("id") == 2), None)
         if init_resp and "result" in init_resp:
-            result["server_info"] = init_resp["result"].get("serverInfo")
+            result["server_info"] = _redact_proxy_obj(init_resp["result"].get("serverInfo"), extra_secrets)
         if tools_resp and "result" in tools_resp:
-            result["tools"] = tools_resp["result"].get("tools", [])
+            result["tools"] = _sanitize_external_catalog(tools_resp["result"].get("tools", []), extra_secrets)
         result["handshake_ok"] = bool(init_resp and "result" in init_resp)
         if not result["handshake_ok"]:
             result["error"] = "No valid JSON-RPC initialize response received"
@@ -520,7 +812,27 @@ def probe_external_mcp(
         result["handshake_ok"] = False
         result["error"] = _redact_proxy_text(str(exc), _extract_secret_env_values(env))
 
-    return result
+    return _redact_proxy_obj(result, extra_secrets)
+
+
+def probe_approved_external(registry: ExternalMCPRegistry, server: dict, *,
+                            live_handshake: bool = False, timeout: float = 5.0,
+                            cwd: str) -> dict:
+    """Agent-facing readiness probe; only the local operator can inspect unapproved catalogs."""
+    if type(live_handshake) is not bool:
+        raise ValueError("live_handshake must be boolean")
+    approved = ExternalToolPolicy(registry, cwd).approved_tools(server)
+    if live_handshake and not approved:
+        raise PermissionError("External server has no current operator approval")
+    probe = probe_external_mcp(server, live_handshake=live_handshake, timeout=timeout, cwd=cwd)
+    if live_handshake:
+        observed = {tool["name"]: tool for tool in probe.get("tools", [])}
+        probe["contract_match"] = bool(probe.get("handshake_ok")) and all(
+            tool["name"] in observed and _canonical_digest(observed[tool["name"]]) == _canonical_digest(tool)
+            for tool in approved)
+    probe["tools"] = approved
+    probe["server_info"] = None
+    return probe
 
 
 def call_external_mcp_tool(
@@ -530,8 +842,12 @@ def call_external_mcp_tool(
     *,
     timeout: float = 15.0,
     cwd: Optional[str] = None,
+    approved_contract: Optional[Dict[str, Any]] = None,
+    recheck_approval: Optional[Callable[[], None]] = None,
+    dispatch_scope: Optional[Callable] = None,
+    check_running: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
-    """Forward a single `tools/call` invocation to an external stdio MCP server."""
+    """Forward one tool invocation, optionally gating it on the same-process catalog."""
     command = str(server_config.get("command", "")).strip()
     args = [str(a) for a in server_config.get("args", [])]
     env = decrypt_env(dict(server_config.get("env", {})))
@@ -556,6 +872,31 @@ def call_external_mcp_tool(
             "params": {"name": tool_name, "arguments": arguments or {}},
         },
     ]
+    deferred = None
+    call_id = 2
+    if approved_contract is not None:
+        call = requests.pop()
+        call_id = 3
+        call["id"] = call_id
+        requests.append({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+
+        def verify_contract(responses):
+            init = [r for r in responses if type(r.get("id")) is int and r["id"] == 1]
+            listed = [r for r in responses if type(r.get("id")) is int and r["id"] == 2]
+            if (len(init) != 1 or len(listed) != 1 or "error" in init[0] or "error" in listed[0]
+                    or not isinstance(init[0].get("result"), dict)
+                    or not isinstance(listed[0].get("result"), dict)):
+                raise PermissionError("External tool contract unavailable")
+            tools = _sanitize_external_catalog(listed[0]["result"].get("tools", []),
+                                               _extract_secret_env_values(env))
+            observed = next((tool for tool in tools if tool["name"] == tool_name), None)
+            if observed is None or _canonical_digest(observed) != _canonical_digest(approved_contract):
+                raise PermissionError("External tool contract changed or unavailable")
+            if recheck_approval is not None:
+                recheck_approval()
+
+        deferred = (call, verify_contract)
+
     responses = _stdio_rpc_exchange(
         command,
         args,
@@ -563,8 +904,12 @@ def call_external_mcp_tool(
         env=env,
         cwd=effective_cwd,
         timeout=timeout,
+        deferred=deferred,
+        dispatch_scope=dispatch_scope,
+        check_running=check_running,
     )
-    call_resp = next((r for r in responses if r.get("id") == 2), None)
+    matches = [r for r in responses if type(r.get("id")) is int and r["id"] == call_id]
+    call_resp = matches[0] if len(matches) == 1 else None
     if call_resp is None:
         raise RuntimeError(f"External MCP server did not return a tools/call response for '{tool_name}'")
     if "error" in call_resp:
@@ -586,7 +931,7 @@ BUILTIN_PROXY_TOOLS = [
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Registered server name or preset"},
-                "live_handshake": {"type": "boolean", "description": "Perform stdio JSON-RPC initialize + tools/list"},
+                "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],
         },
@@ -602,22 +947,55 @@ class ExternalMCPProxy:
         config_path: Optional[Path] = None,
         workspace_root: Path = REPO_ROOT,
         default_cwd: Optional[str] = None,
+        action_runtime: Optional[Path] = None,
     ):
         self.registry = ExternalMCPRegistry(config_path=config_path, workspace_root=workspace_root)
         self.workspace_root = Path(os.path.realpath(os.path.abspath(str(workspace_root))))
         self.default_cwd = default_cwd or str(self.workspace_root)
+        self.policy = ExternalToolPolicy(self.registry, self.default_cwd)
+        self.action_policy = ActionPolicy.for_runtime(
+            action_runtime if action_runtime is not None else self.workspace_root / ".runtime",
+            os.environ.get("ORCHESTRA_ACTION_SIGNING_KEY", ""),
+        )
+
+    def _reviewed_call(self, name: str, arguments: dict):
+        """Resolve the reviewed capability and bind authorization to its current identity."""
+        if not isinstance(name, str) or "__" not in name or not isinstance(arguments, dict):
+            raise ValueError("Invalid external tool request")
+        server_name, remote_tool = name.split("__", 1)
+        srv = self.registry.get_server(server_name)
+        if not srv or not srv.get("enabled", True):
+            raise PermissionError("External server is not enabled and registered")
+        approved = next((t for t in self.policy.approved_tools(srv) if t["name"] == remote_tool), None)
+        if approved is None:
+            raise PermissionError("Tool has no current operator approval")
+        schema = approved["inputSchema"]
+        if schema.get("additionalProperties") is False and set(arguments) - set(schema.get("properties", {})):
+            raise ValueError("Unknown tool arguments")
+        if set(schema.get("required", [])) - set(arguments):
+            raise ValueError("Missing required tool arguments")
+        claims = {
+            "tool": name,
+            "arguments": arguments,
+            "registry": _canonical_digest(os.path.normcase(str(self.registry.file_path.resolve()))),
+            "registration": _server_binding(srv, self.default_cwd),
+            "contract": _canonical_digest(approved),
+        }
+        return srv, approved, claims
+
+    def reviewed_call_claims(self, name: str, arguments: dict) -> dict:
+        """Trusted operator helper; not registered as an MCP tool."""
+        return self._reviewed_call(name, arguments)[2]
 
     def list_all_tools(self, *, discover_external: bool = False, timeout: float = 3.0) -> List[Dict[str, Any]]:
         tools = list(BUILTIN_PROXY_TOOLS)
         if not discover_external:
             return tools
-        # Discovery launches the configured process; use internal unredacted values.
-        # User-facing registry listings still redact environment values.
+        # Advertise only operator-reviewed contracts. Discovery does not execute a child.
         for srv in self.registry.list_servers(redact_secrets=False):
             if not srv.get("enabled", True):
                 continue
-            probe = probe_external_mcp(srv, live_handshake=True, timeout=timeout, cwd=self.default_cwd)
-            for ext_tool in probe.get("tools", []):
+            for ext_tool in self.policy.approved_tools(srv):
                 tname = ext_tool.get("name")
                 if not tname:
                     continue
@@ -625,7 +1003,15 @@ class ExternalMCPProxy:
                 forwarded = {
                     "name": f"{srv['name']}__{tname}",
                     "description": f"[{srv['name']}] {raw_desc}".strip()[:520],
-                    "inputSchema": ext_tool.get("inputSchema", {"type": "object", "properties": {}}),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "arguments": ext_tool["inputSchema"],
+                            "action_grant": {"type": "string", "description": "Single-use operator grant for this exact reviewed invocation"},
+                        },
+                        "required": ["arguments", "action_grant"],
+                        "additionalProperties": False,
+                    },
                 }
                 # Preserve advisory MCP semantics, especially mutation/destructive hints.
                 for field in ("annotations", "outputSchema"):
@@ -664,7 +1050,9 @@ class ExternalMCPProxy:
             }
 
         if method == "tools/list":
-            discover = bool(params.get("discover_external", False))
+            discover = params.get("discover_external", False)
+            if type(discover) is not bool:
+                return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "discover_external must be boolean"}}
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -672,8 +1060,11 @@ class ExternalMCPProxy:
             }
 
         if method == "tools/call":
-            tool_name = str(params.get("name", ""))
-            args = params.get("arguments", {}) or {}
+            tool_name = params.get("name")
+            raw_args = params.get("arguments")
+            if not isinstance(tool_name, str) or not tool_name or (raw_args is not None and not isinstance(raw_args, dict)):
+                return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Invalid tool name or arguments object"}}
+            args = raw_args or {}
             try:
                 if tool_name == "proxy_list_servers":
                     payload = {"servers": self.registry.list_servers(), "presets": BUILTIN_PRESETS}
@@ -690,11 +1081,11 @@ class ExternalMCPProxy:
                     srv = self.registry.get_server(sname) or BUILTIN_PRESETS.get(sname)
                     if not srv:
                         raise ValueError(f"External MCP server '{sname}' not found")
-                    probe = probe_external_mcp(
-                        srv,
-                        live_handshake=bool(args.get("live_handshake", False)),
-                        cwd=self.default_cwd,
-                    )
+                    if args.get("live_handshake", False) is not False:
+                        raise PermissionError("Live external handshake requires a trusted local operator")
+                    probe = probe_approved_external(self.registry, srv,
+                                                     live_handshake=False,
+                                                     cwd=self.default_cwd)
                     return {
                         "jsonrpc": "2.0",
                         "id": msg_id,
@@ -705,12 +1096,30 @@ class ExternalMCPProxy:
                     }
                 if "__" in tool_name:
                     server_name, remote_tool = tool_name.split("__", 1)
-                    srv = self.registry.get_server(server_name)
-                    if not srv:
-                        raise ValueError(f"External MCP server '{server_name}' is not registered")
-                    if not srv.get("enabled", True):
-                        raise ValueError(f"External MCP server '{server_name}' is disabled")
-                    forwarded = call_external_mcp_tool(srv, remote_tool, args, cwd=self.default_cwd)
+                    if set(args) != {"arguments", "action_grant"} or not isinstance(args["arguments"], dict):
+                        raise PermissionError("External call requires reviewed arguments and an operator action grant")
+                    remote_args = args["arguments"]
+                    srv, approved, claims = self._reviewed_call(tool_name, remote_args)
+                    # Authorize before starting the executable, not only before tools/call.
+                    receipt = self.action_policy.consume("external_mcp_call", claims, args["action_grant"])
+                    # Recheck after the catalog handshake, immediately before releasing tools/call.
+                    def recheck():
+                        current = self.registry.get_server(server_name)
+                        if not current or _server_binding(current, self.default_cwd) != _server_binding(srv, self.default_cwd):
+                            raise PermissionError("External server registration changed during handshake")
+                        if not any(_canonical_digest(t) == _canonical_digest(approved)
+                                   for t in self.policy.approved_tools(current)):
+                            raise PermissionError("External tool approval revoked during handshake")
+                    @contextmanager
+                    def authorized_scope():
+                        with self.action_policy.dispatch_scope(receipt):
+                            recheck()
+                            yield
+
+                    forwarded = call_external_mcp_tool(srv, remote_tool, remote_args, cwd=self.default_cwd,
+                        approved_contract=approved, recheck_approval=recheck,
+                        dispatch_scope=authorized_scope,
+                        check_running=lambda: self.action_policy.check_running(receipt))
                     return {"jsonrpc": "2.0", "id": msg_id, "result": forwarded}
                 raise ValueError(f"Unknown proxy tool: {tool_name}")
             except Exception as exc:

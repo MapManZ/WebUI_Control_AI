@@ -232,6 +232,8 @@ class QARunner:
         disallow_secret_leak: bool = True,
         default_timeout: float | None = None,
         extra_env: dict | None = None,
+        dispatch_scope=None,
+        running_guard=None,
     ) -> QAReport:
         ts = lambda: self.now_fn().strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # noqa: E731
         report = QAReport(report_id=uuid.uuid4().hex, job_id=job_id, attempt_id=attempt_id,
@@ -243,8 +245,10 @@ class QARunner:
             report.not_verified.append("contract has no acceptance_checks")
         for i, raw in enumerate(checks):
             chk = normalize_check(raw, i)
+            if running_guard is not None:
+                running_guard()
             report.checks.append(self._run_one(chk, sandbox_dir, allowed, timeout, disallow_secret_leak, extra_env,
-                                               report))
+                                               report, dispatch_scope, running_guard))
         report.all_exit_zero = bool(report.checks) and all(
             (c.status == "PASSED" and c.exit_code == 0) or (not c.required and c.status == "NOT_VERIFIED")
             for c in report.checks
@@ -252,11 +256,12 @@ class QARunner:
         report.finished_at = ts()
         return report.seal()
 
-    def _run_one(self, chk, sandbox_dir, allowed, default_timeout, disallow_leak, extra_env, report) -> CheckResult:
+    def _run_one(self, chk, sandbox_dir, allowed, default_timeout, disallow_leak, extra_env, report,
+                 dispatch_scope=None, running_guard=None) -> CheckResult:
         res = CheckResult(chk["check_id"], chk["type"], redact(chk["command"] or (chk.get("url") or "")), chk["required"],
                           "FAILED", None)
         if chk["type"] == "browser":
-            return self._run_browser(chk, res, sandbox_dir, default_timeout, report)
+            return self._run_browser(chk, res, sandbox_dir, default_timeout, report, dispatch_scope, running_guard)
         if not chk["command"]:
             res.note = "empty command"
             return res
@@ -267,7 +272,9 @@ class QARunner:
             return res
         argv = self._argv(chk["command"])
         pr = run_bounded(argv, cwd=sandbox_dir, env=sanitized_env(os.path.abspath(sandbox_dir), extra_env),
-                         timeout=float(chk["timeout_seconds"] or default_timeout))
+                         timeout=float(chk["timeout_seconds"] or default_timeout),
+                         **({"dispatch_scope": dispatch_scope, "running_guard": running_guard}
+                            if dispatch_scope is not None else {}))
         res.exit_code = pr.exit_code
         res.duration_ms = pr.duration_ms
         res.timed_out = pr.timed_out
@@ -283,7 +290,8 @@ class QARunner:
         res.status = "PASSED" if (pr.exit_code == 0 and not pr.timed_out and not (leaked and disallow_leak)) else "FAILED"
         return res
 
-    def _run_browser(self, chk, res: CheckResult, sandbox_dir, timeout, report) -> CheckResult:
+    def _run_browser(self, chk, res: CheckResult, sandbox_dir, timeout, report,
+                     dispatch_scope=None, running_guard=None) -> CheckResult:
         res.command = chk.get("url") or chk.get("command") or "browser-check"
         if not self.browser_path:
             res.status = "NOT_VERIFIED"
@@ -298,9 +306,13 @@ class QARunner:
         profile = os.path.join(os.path.abspath(sandbox_dir), "..", f".browser-profile-{uuid.uuid4().hex[:8]}")
         argv = [self.browser_path, "--headless=new", "--disable-gpu", f"--user-data-dir={os.path.abspath(profile)}",
                 "--dump-dom", url]
-        pr = run_bounded(argv, cwd=sandbox_dir, env=sanitized_env(os.path.abspath(sandbox_dir)),
-                         timeout=float(chk["timeout_seconds"] or timeout))
-        shutil.rmtree(profile, ignore_errors=True)
+        try:
+            pr = run_bounded(argv, cwd=sandbox_dir, env=sanitized_env(os.path.abspath(sandbox_dir)),
+                             timeout=float(chk["timeout_seconds"] or timeout),
+                             **({"dispatch_scope": dispatch_scope, "running_guard": running_guard}
+                                if dispatch_scope is not None else {}))
+        finally:
+            shutil.rmtree(profile, ignore_errors=True)
         res.exit_code = pr.exit_code
         res.duration_ms = pr.duration_ms
         res.timed_out = pr.timed_out

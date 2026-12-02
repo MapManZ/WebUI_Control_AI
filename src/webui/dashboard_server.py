@@ -7,11 +7,12 @@ and 4 Local CLIs (Antigravity, OpenCode, Hermes, DeepSeek Harness).
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
-import hmac
 import json
 import math
 import os
+import stat
 import re
 import secrets
 import sqlite3
@@ -32,11 +33,12 @@ if str(REPO_ROOT) not in sys.path:
 from src.mcp.proxy_mcp import (
     BUILTIN_PRESETS,
     ExternalMCPRegistry,
-    probe_external_mcp,
+    probe_approved_external,
     redact_env,
     encrypt_env,
 )
 from src.qa.runner import redact
+from src.orchestra.action_policy import check_secret, valid_secret, control_plane_free_env
 from src.sandbox.path_guard import PathViolation, is_reparse_point, is_within, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import PROTECTED_REL_SUBPATHS, get_protected_roots, validate_workdir
 from src.webui.settings_store import DashboardSettingsStore
@@ -98,12 +100,57 @@ def _relativize_path(path_str: Any, runtime_root: Path) -> Any:
         return path_str
 
 
+def _credential_path_info(path: Path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode) or
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise ValueError("Credential storage must not use links or reparse points")
+    return info
+
+
+def _load_dashboard_credential(env_name: str, path: Path) -> str:
+    """Load an explicit credential or create a local one without overwriting it.
+
+    Link/mode checks are defense in depth; Windows DACL and distinct identities
+    still need independent provisioning and verification.
+    """
+    configured = os.environ.get(env_name)
+    if configured is not None:
+        if not valid_secret(configured):
+            raise ValueError("Invalid configured dashboard credential")
+        return configured
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not stat.S_ISDIR(_credential_path_info(path.parent).st_mode):
+        raise ValueError("Invalid credential storage directory")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(secrets.token_urlsafe(32))
+    info = _credential_path_info(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Credential storage must be a single regular file")
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("Credential file permissions are too broad")
+    if not 43 <= info.st_size <= 130:
+        raise ValueError("Invalid stored dashboard credential")
+    token = path.read_text(encoding="ascii").strip()
+    if not valid_secret(token):
+        raise ValueError("Invalid stored dashboard credential")
+    return token
+
+
 def _resolve_git_branch(workdir_path: Path) -> Optional[str]:
     """Read the current git branch safely inside workdir_path (returns None if not a git repo)."""
     try:
         res = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=str(workdir_path),
+            env=control_plane_free_env(),
             capture_output=True,
             text=True,
             timeout=2,
@@ -118,19 +165,9 @@ def _resolve_git_branch(workdir_path: Path) -> Optional[str]:
 
 
 def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
-    """Load or generate the reviewer token for X-Orchestra-Reviewer-Token validation."""
-    env_token = os.environ.get("ORCHESTRA_REVIEWER_TOKEN")
-    if env_token:
-        return env_token.strip()
+    """Load the independent reviewer credential; invalid values fail closed."""
     kp = Path(key_path) if key_path else (REPO_ROOT / ".runtime" / "keys" / "reviewer.key")
-    if kp.is_file():
-        content = kp.read_text(encoding="utf-8").strip()
-        if content:
-            return content
-    kp.parent.mkdir(parents=True, exist_ok=True)
-    token = secrets.token_urlsafe(32)
-    kp.write_text(token, encoding="utf-8")
-    return token
+    return _load_dashboard_credential("ORCHESTRA_REVIEWER_TOKEN", kp)
 
 
 _UNSET = object()
@@ -675,7 +712,18 @@ def _context_path_allowed(path: Path, workspace_root: Path, protected_roots: Lis
     if any(part.casefold() in _EXCLUDED_CONTEXT_DIRS or part.startswith(".")
            for part in parts):
         return False
-    if path.suffix.casefold() in {".key", ".pem", ".pfx", ".p12", ".kdbx"}:
+    if path.suffix.casefold() in {".key", ".pem", ".pfx", ".p12", ".kdbx", ".db", ".sqlite", ".sqlite3"}:
+        return False
+    if any(part.casefold() in {"secrets", "credentials", "keys", "tokens", "browser_profile",
+                              "cdp_browser_profile"} for part in parts):
+        return False
+    try:
+        info = path.lstat()
+        if is_reparse_point(path) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+            return False
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            return False
+    except OSError:
         return False
     return not any(is_within(path, root) for root in protected_roots)
 
@@ -729,24 +777,14 @@ def collect_workspace_context(
     git_summary = ""
     if include_git:
         parts: List[str] = []
-        try:
-            st = subprocess.run(
-                ["git", "status", "--short"],
-                cwd=str(ws_path),
-                capture_output=True,
-                text=True,
-                shell=False,
-                timeout=3,
-            )
-            if st.returncode == 0:
-                status_txt = redact((st.stdout or "").strip())
-                parts.append("Git Status:\n" + (status_txt or "(clean working tree)"))
-        except Exception:
-            pass
+        # git status can run repository-configured filters/fsmonitor.
+        # Only metadata queries are included in the context snapshot.
         try:
             lg = subprocess.run(
-                ["git", "log", "-n", "5", "--oneline"],
+                ["git", "--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false",
+                 "log", "-n", "5", "--oneline", "--no-show-signature"],
                 cwd=str(ws_path),
+                env=control_plane_free_env(),
                 capture_output=True,
                 text=True,
                 shell=False,
@@ -770,7 +808,12 @@ def collect_workspace_context(
                 raise PathViolation("PROTECTED_PATH", "Requested context path is protected")
             if not resolved.is_file():
                 raise PathViolation("NOT_A_FILE", f"Requested context path is not a file: {rel_norm}")
+            before = resolved.lstat()
             with resolved.open(encoding="utf-8", errors="replace") as stream:
+                opened = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                        or not os.path.samestat(before, opened)):
+                    raise PathViolation("CONTEXT_FILE_CHANGED", "Context file identity changed")
                 content = stream.read(max_file_chars)
             attached_files.append({
                 "path": rel_norm,
@@ -1461,21 +1504,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # Strict CSRF enforcement on state-changing endpoints
         csrf_header = self.headers.get("X-Orchestra-CSRF", "").strip()
         server_csrf = getattr(self, "server_csrf_token", "")
-        if not csrf_header or not server_csrf or not hmac.compare_digest(csrf_header, server_csrf):
+        if not check_secret(server_csrf, csrf_header):
             return 403, {"error": "Forbidden: Missing or invalid X-Orchestra-CSRF token"}
 
         return None
 
     def _is_valid_reviewer(self) -> bool:
         token_header = self.headers.get("X-Orchestra-Reviewer-Token", "").strip()
-        expected_token = getattr(self, "reviewer_token", "") or os.environ.get("ORCHESTRA_REVIEWER_TOKEN", "")
-        if not expected_token:
-            kp = REPO_ROOT / ".runtime" / "keys" / "reviewer.key"
-            if kp.is_file():
-                expected_token = kp.read_text(encoding="utf-8").strip()
-        if token_header and expected_token and hmac.compare_digest(token_header, expected_token):
-            return True
-        return False
+        return check_secret(getattr(self, "reviewer_token", ""), token_header)
 
     def _read_json_body(self) -> Dict[str, Any]:
         length_header = self.headers.get("Content-Length")
@@ -1527,11 +1563,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         return base_ctx or None
 
+    def _require_operator(self) -> bool:
+        value = self.headers.get("Authorization", "")
+        try:
+            scheme, encoded = value.split(" ", 1)
+            if scheme.lower() != "basic" or len(encoded) > 512:
+                raise ValueError()
+            user, token = base64.b64decode(encoded, validate=True).decode("ascii").split(":", 1)
+            if user == "operator" and check_secret(self.operator_token, token):
+                return True
+        except (ValueError, UnicodeError):
+            pass
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Orchestra local operator", charset="UTF-8"')
+        self.send_header("Content-Length", "0")
+        self._send_security_headers(no_store=True, is_json=True)
+        self.end_headers()
+        return False
+
     def do_GET(self) -> None:
         if not self._validate_host():
             self._send_json(403, {"error": "Forbidden: Invalid Host header"})
             return
 
+        if not self._require_operator():
+            return
         parsed = urlsplit(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -1734,6 +1790,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_POST(self) -> None:
+        if not self._validate_host():
+            self._send_json(403, {"error": "Forbidden: Invalid Host header"})
+            return
+        if not self._require_operator():
+            return
         sec_err = self._validate_csrf_and_security(is_post=True)
         if sec_err:
             self._send_json(sec_err[0], sec_err[1])
@@ -1946,13 +2007,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if not math.isfinite(raw_timeout):
                     raise ValueError("timeout must be a finite number")
                 timeout_val = max(1.0, min(3600.0, raw_timeout))
-                probe = probe_external_mcp(
-                    srv,
-                    live_handshake=bool(body.get("live_handshake", False)),
+                probe = probe_approved_external(
+                    self.store.external_mcp, srv,
+                    live_handshake=body.get("live_handshake", False),
                     timeout=timeout_val,
                     cwd=workdir,
                 )
                 self._send_json(200, {"ok": True, "probe": probe})
+            except PermissionError as e:
+                self._send_json(403, {"error": redact(str(e))})
             except Exception as e:
                 self._send_json(400, {"error": redact(str(e))})
             return
@@ -2038,8 +2101,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/catalog/models/sync":
             try:
                 body = self._read_json_body()
-                include_cli_live = bool(body.get("include_cli_live", True))
-                include_cdp = bool(body.get("include_cdp", True))
+                for key in ("include_cli_live", "include_cdp"):
+                    if key in body and type(body[key]) is not bool:
+                        raise ValueError(f"{key} must be a boolean")
+                include_cli_live = body.get("include_cli_live", False)
+                include_cdp = body.get("include_cdp", False)
                 raw_prov = body.get("provider")
                 prov_filter = None
                 if raw_prov is not None and str(raw_prov).strip():
@@ -2050,8 +2116,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 raw_port = body.get("cdp_port", 9222)
                 if isinstance(raw_port, bool) or not isinstance(raw_port, int):
                     raise ValueError("Invalid cdp_port: must be an integer between 1024 and 65535")
-                if not 1024 <= raw_port <= 65535 or raw_port == 9121:
+                if not 1024 <= raw_port <= 65535 or raw_port in {8765, 9121, 9122, 19322}:
                     raise ValueError(f"Disallowed cdp_port: {raw_port}")
+                # Live discovery executes code or changes browser UI outside
+                # the restricted relay. It is not a read-only HTTP operation.
+                if include_cli_live or include_cdp:
+                    self._send_json(403, {"error": "Live model discovery requires an isolated, authorized operator workflow"})
+                    return
                 role = "reviewer" if self._is_valid_reviewer() else "operator"
                 disc = discover_provider_models(
                     include_cli_live=include_cli_live,
@@ -2104,6 +2175,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint not found")
 
     def do_DELETE(self) -> None:
+        if not self._validate_host():
+            self._send_json(403, {"error": "Forbidden: Invalid Host header"})
+            return
+        if not self._require_operator():
+            return
         sec_err = self._validate_csrf_and_security(is_post=False)
         if sec_err:
             self._send_json(sec_err[0], sec_err[1])
@@ -2188,8 +2264,18 @@ class DashboardServer:
 
         self.csrf_token = secrets.token_urlsafe(32)
         key_file = (self.storage_dir.parent / "keys" / "reviewer.key") if self.storage_dir else None
-        self.reviewer_token = load_or_create_reviewer_token(key_file)
-
+        # Independent credentials: never expose through health, HTML or tool output.
+        try:
+            self.reviewer_token = load_or_create_reviewer_token(key_file)
+            operator_path = self.storage_dir.parent / "keys" / "operator.key"
+            operator_token = _load_dashboard_credential("ORCHESTRA_DASHBOARD_OPERATOR_TOKEN", operator_path)
+            if operator_token == self.reviewer_token:
+                raise ValueError("Dashboard requires an independent valid operator credential")
+        except (OSError, ValueError):
+            self.store.close()
+            raise
+        self.operator_token = operator_token
+        op_tok = self.operator_token
         csrf_tok = self.csrf_token
         rev_tok = self.reviewer_token
         sup_query = self.supervisor_query
@@ -2198,6 +2284,7 @@ class DashboardServer:
             store = self.store
             server_csrf_token = csrf_tok
             reviewer_token = rev_tok
+            operator_token = op_tok
             supervisor_query = sup_query
 
         self.httpd = ThreadingHTTPServer((self.host, self.requested_port), CustomHandler)

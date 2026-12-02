@@ -836,8 +836,8 @@ function renderCatalogSyncBanner(res, providerId = null) {
 async function syncLiveModels(providerId = null) {
   const headerBtn = document.getElementById("sync-models-header-btn");
   const roleBtn = document.getElementById("sync-role-models-btn");
-  const prevHeaderTxt = headerBtn ? headerBtn.textContent : "Sync Live Models";
-  const prevRoleTxt = roleBtn ? roleBtn.textContent : "Sync Live";
+  const prevHeaderTxt = headerBtn ? headerBtn.textContent : "Sync Config Models";
+  const prevRoleTxt = roleBtn ? roleBtn.textContent : "Sync Config";
   if (headerBtn) {
     headerBtn.disabled = true;
     headerBtn.textContent = "Syncing...";
@@ -847,7 +847,7 @@ async function syncLiveModels(providerId = null) {
     roleBtn.textContent = "Syncing...";
   }
   try {
-    const body = { include_cli_live: true, include_cdp: true, cdp_port: 9222 };
+    const body = { include_cli_live: false, include_cdp: false };
     if (providerId) body.provider = providerId;
     const res = await api("/api/catalog/models/sync", {
       method: "POST",
@@ -870,7 +870,7 @@ async function syncLiveModels(providerId = null) {
     if (authNeeded.length) {
       showToast(`Sync สำเร็จ (+${added}, อัปเดต ${updated}) · หมายเหตุ: ${authNeeded.join(", ")} ติดหน้า Login/Challenge (ข้ามอัตโนมัติ)`);
     } else if (res.discovery && !res.discovery.cdp_available) {
-      showToast(`อัปเดตจาก Config & Manifest แล้ว (+${added} ใหม่, อัปเดต ${updated}) — เปิด CDP port 9222 เพื่อดึง Live WebUI เพิ่ม`);
+      showToast(`Config/Manifest synced. Live discovery requires an isolated operator workflow.`);
     } else {
       showToast(`ซิงค์โมเดลล่าสุดสำเร็จ (+${added} ใหม่, อัปเดต ${updated} รายการ)!`);
     }

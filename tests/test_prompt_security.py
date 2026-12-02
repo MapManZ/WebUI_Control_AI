@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.mcp.proxy_mcp import ExternalMCPProxy, _stdio_rpc_exchange
+from src.mcp.proxy_mcp import ExternalMCPProxy, _stdio_rpc_exchange, probe_external_mcp, call_external_mcp_tool
 from src.qa.role_d_adapter import RoleDAdapter, build_review_request, verify_review
 from src.sandbox.path_guard import PathViolation
 from src.webui.dashboard_server import HubStore, collect_workspace_context
@@ -144,9 +144,18 @@ class PromptBoundaryTests(unittest.TestCase):
             "method": "tools/call",
             "params": {"name": "fail_ext__ping", "arguments": {}},
         })
+        # Unapproved callers must not start an executable. Exercise the low-level
+        # operator-only probe independently to retain coverage of actual redaction.
         probe_text = json.dumps(probe_resp)
         call_text = json.dumps(call_resp)
-        self.assertFalse(json.loads(probe_resp["result"]["content"][0]["text"])["handshake_ok"])
+        self.assertTrue(probe_resp["result"]["isError"])
+        srv = proxy.registry.get_server("fail_ext")
+        observed = probe_external_mcp(srv, live_handshake=True, cwd=str(self.root))
+        self.assertFalse(observed["handshake_ok"])
+        probe_text += json.dumps(observed)
+        with self.assertRaises(RuntimeError) as err:
+            call_external_mcp_tool(srv, "ping", {}, cwd=str(self.root))
+        call_text += str(err.exception)
         self.assertTrue(call_resp["result"]["isError"])
         for secret in ("sk-synthetic-secret-987654", "tok-custom-secret-value"):
             self.assertNotIn(secret, probe_text)
@@ -197,6 +206,12 @@ class PromptBoundaryTests(unittest.TestCase):
             "args": [str(script)],
             "enabled": True,
         })
+        # A live catalog is only available to the local operator for review.
+        observed = probe_external_mcp(proxy.registry.get_server("desc_ext"), live_handshake=True, cwd=str(self.root))
+        self.assertTrue(observed["handshake_ok"])
+        self.assertNotIn("sk-synthetic-desc-secret-123456", json.dumps(observed))
+        self.assertEqual(len(observed["tools"][0]["description"]), 500)
+        proxy.policy.approve("desc_ext", [{"name": "ping", "description": "Reviewed fixture", "inputSchema": {"type": "object"}}])
         tools = proxy.list_all_tools(discover_external=True)
         forwarded = next(t for t in tools if t["name"] == "desc_ext__ping")
         self.assertNotIn("sk-synthetic-desc-secret-123456", forwarded["description"])

@@ -49,7 +49,22 @@ if IS_WINDOWS:
             ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", wintypes.LARGE_INTEGER),
+            ("TotalKernelTime", wintypes.LARGE_INTEGER),
+            ("ThisPeriodTotalUserTime", wintypes.LARGE_INTEGER),
+            ("ThisPeriodTotalKernelTime", wintypes.LARGE_INTEGER),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
     _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.QueryInformationJobObject.restype = wintypes.BOOL
+    _k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID,
+                                               wintypes.DWORD, wintypes.LPVOID]
     _k32.CreateJobObjectW.restype = wintypes.HANDLE
     _k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
     _k32.SetInformationJobObject.restype = wintypes.BOOL
@@ -144,6 +159,22 @@ class JobObject:
             return False
         return bool(_k32.TerminateJobObject(self.handle, exit_code))
 
+    def wait_empty(self, timeout: float = 2.0) -> bool:
+        """Verify zero active processes in this owned Windows job."""
+        if not self.available or self.handle is None:
+            return False
+        deadline = time.monotonic() + timeout
+        while True:
+            info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+            if not _k32.QueryInformationJobObject(self.handle, 1, ctypes.byref(info),
+                                                  ctypes.sizeof(info), None):
+                return False
+            if info.ActiveProcesses == 0:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.025)
+
     def close(self) -> None:
         if self.handle is not None:
             _k32.CloseHandle(self.handle)  # KILL_ON_JOB_CLOSE reaps survivors
@@ -180,9 +211,31 @@ def run_bounded(
     stdin_text: str | None = None,
     cancel_event=None,
     max_output_chars: int = 2_000_000,
+    dispatch_scope=None,
+    running_guard=None,
 ) -> ProcessResult:
     """Run ``cmd`` inside a job object; on timeout/cancel the entire process tree is killed."""
     t0 = time.monotonic()
+    if dispatch_scope is not None:
+        from src.sandbox.owned_worker import OwnedWorker
+        if running_guard is None or stdin_text is not None:
+            raise PermissionError("Guarded QA requires a running guard and no stdin")
+        owned = OwnedWorker(cmd, cwd=cwd, env=env, scope=dispatch_scope)
+        timed_out = False
+        out = err = ""
+        try:
+            out, err = owned.communicate(timeout=timeout, running_guard=running_guard)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            out, err = exc.output, exc.stderr
+        finally:
+            owned.close()
+        return ProcessResult(
+            exit_code=owned.proc.returncode, stdout=_decode(out, max_output_chars),
+            stderr=_decode(err, max_output_chars), timed_out=timed_out, cancelled=False,
+            duration_ms=int((time.monotonic() - t0) * 1000), pid=owned.proc.pid,
+            job_object_used=True, tree_killed=owned.cleanup_verified,
+        )
     flags = 0
     kwargs: dict = {}
     if IS_WINDOWS:

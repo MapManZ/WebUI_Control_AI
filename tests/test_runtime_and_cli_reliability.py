@@ -135,6 +135,7 @@ class _MockCDPServer:
 
     def __init__(self, target_url: str, mode: str = "success", *, require_json_new: bool = False) -> None:
         self.target_url = target_url
+        self.debugger_url_override: Optional[str] = None
         self.mode = mode
         self.require_json_new = require_json_new
         self.tabs_open = not require_json_new
@@ -201,7 +202,7 @@ class _MockCDPServer:
                             "type": "page",
                             "title": "Mock Provider",
                             "url": self.target_url,
-                            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.port}/devtools/page/1",
+                            "webSocketDebuggerUrl": self.debugger_url_override or f"ws://127.0.0.1:{self.port}/devtools/page/1",
                         }
                     ]
                     if self.tabs_open
@@ -222,7 +223,7 @@ class _MockCDPServer:
                     "type": "page",
                     "title": "Mock Provider",
                     "url": self.target_url,
-                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.port}/devtools/page/1",
+                    "webSocketDebuggerUrl": self.debugger_url_override or f"ws://127.0.0.1:{self.port}/devtools/page/1",
                 }).encode("utf-8")
                 resp = (
                     f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -413,7 +414,16 @@ class TestP0PythonRuntimeSelection(unittest.TestCase):
         self.assertEqual(agy_srv["env"]["ORCHESTRA_PYTHON"], expected_py)
 
 
+def _signed_fixture_args(server, arguments):
+    return dict(arguments, action_grant=server._action_policy().issue("orchestra_run_job", arguments))
+
+
 class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
+    def setUp(self):
+        provider = patch.object(chw, "_read_hermes_configured_model", return_value="upstage/solar-mini4:free")
+        provider.start()
+        self.addCleanup(provider.stop)
+
     def _spawn_sleep_command(self, code: str) -> list[str]:
         return [sys.executable, "-c", code]
 
@@ -549,18 +559,20 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
     def test_read_only_mcp_job_passes_qa_gate_without_writing_files(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            server = OrchestraMCPServer(hub_store_dir=root / "hub")
+            with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
+                server = OrchestraMCPServer(hub_store_dir=root / "hub")
             sb_dir = REPO_ROOT / ".runtime" / "sandboxes" / f"test_ro_{int(time.time() * 1000)}"
             probe_ok = {"available": True, "executable": sys.executable, "version": "test-1.0", "is_cmd_wrapper": False}
-            mock_proc = MagicMock(pid=12345, returncode=0)
-            mock_proc.communicate.return_value = ("READY\n", "")
+            from src.sandbox.owned_worker import OwnedWorker
+            def synthetic_worker(cmd, **kw):
+                return OwnedWorker([sys.executable, "-c", "print('READY')"], **kw)
 
             try:
                 with patch.object(chw, "probe_harness", return_value=probe_ok), \
-                     patch.object(chw.subprocess, "Popen", return_value=mock_proc):
+                     patch.object(chw, "_read_hermes_configured_model", return_value="upstage/solar-mini4:free"), patch.object(chw, "OwnedWorker", side_effect=synthetic_worker):
                     out = server._call_tool(
                         "orchestra_run_job",
-                        {
+_signed_fixture_args(server,                         {
                             "worker_type": "hermes",
                             "job_id": "ro-hermes-ready-test",
                             "goal": "Reply with the single word READY",
@@ -568,7 +580,7 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
                             "expected_content_token": "READY",
                             "sandbox_dir": str(sb_dir),
                             "timeout_seconds": 30,
-                        },
+                        }),
                     )
             finally:
                 shutil.rmtree(sb_dir, ignore_errors=True)
@@ -798,14 +810,17 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     execution_log_dir=str(root / "ev_flash"),
                 )
                 sb_mcp = REPO_ROOT / ".runtime" / "sandboxes" / f"test_glm_mcp_{int(time.time() * 1000)}"
-                server_glm = OrchestraMCPServer(hub_store_dir=root / "hub_glm")
+                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
+                    server_glm = OrchestraMCPServer(hub_store_dir=root / "hub_glm")
                 from src.mcp import orchestra_mcp as mcp_mod
 
                 orig_cdp_cls_glm = mcp_mod.WebUICDPWorker
 
                 class _FixtureGlmWorker(orig_cdp_cls_glm):
                     def __init__(self_w, **kw):
-                        super().__init__(manifest_path=manifest_file, **kw)
+                        assert kw.pop("relay_only") is True
+                        # This trusted test double exercises legacy native transport only.
+                        super().__init__(manifest_path=manifest_file, relay_only=False, **kw)
 
                     def start(self_w, job_contract, sandbox_dir, attempt_id, **kw):
                         kw["fixture"] = True
@@ -815,7 +830,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     with patch.object(mcp_mod, "WebUICDPWorker", _FixtureGlmWorker):
                         out_mcp = server_glm._call_tool(
                             "orchestra_run_job",
-                            {
+_signed_fixture_args(server_glm,                             {
                                 "worker_type": "webui_cdp",
                                 "provider": "glm",
                                 "job_id": "glm-mcp-chain-1",
@@ -827,7 +842,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                                 "model": "5.3->5.2",
                                 "sandbox_dir": str(sb_mcp),
                                 "timeout_seconds": 15,
-                            },
+                            }),
                         )
                 finally:
                     shutil.rmtree(sb_mcp, ignore_errors=True)
@@ -861,7 +876,8 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                server = OrchestraMCPServer(hub_store_dir=root / "hub")
+                with patch.dict(os.environ, {"ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1", "ORCHESTRA_ACTION_SIGNING_KEY": "k"*43}):
+                    server = OrchestraMCPServer(hub_store_dir=root / "hub")
                 manifest_file = root / "manifest_ds.json"
                 manifest_file.write_text(
                     json.dumps({
@@ -890,7 +906,9 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
 
                 class _FixtureWebUIWorker(orig_cdp_cls):
                     def __init__(self_w, **kw):
-                        super().__init__(manifest_path=manifest_file, **kw)
+                        assert kw.pop("relay_only") is True
+                        # This trusted test double exercises legacy native transport only.
+                        super().__init__(manifest_path=manifest_file, relay_only=False, **kw)
 
                     def start(self_w, job_contract, sandbox_dir, attempt_id, **kw):
                         kw["fixture"] = True
@@ -900,7 +918,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     with patch.object(mcp_mod, "WebUICDPWorker", _FixtureWebUIWorker):
                         out_on = server._call_tool(
                             "orchestra_run_job",
-                            {
+_signed_fixture_args(server,                             {
                                 "worker_type": "webui_cdp",
                                 "provider": "deepseek",
                                 "job_id": "ds-deepthink-on-test",
@@ -912,11 +930,11 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                                 "deepthink": True,
                                 "sandbox_dir": str(sb_on),
                                 "timeout_seconds": 15,
-                            },
+                            }),
                         )
                         out_off = server._call_tool(
                             "orchestra_run_job",
-                            {
+_signed_fixture_args(server,                             {
                                 "worker_type": "webui_cdp",
                                 "provider": "deepseek",
                                 "job_id": "ds-deepthink-off-test",
@@ -928,7 +946,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                                 "deepthink": False,
                                 "sandbox_dir": str(sb_off),
                                 "timeout_seconds": 15,
-                            },
+                            }),
                         )
                 finally:
                     shutil.rmtree(sb_on, ignore_errors=True)
@@ -1013,6 +1031,11 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
         assert node_bin is not None
         relay_port = _unused_local_port()
         relay_script = REPO_ROOT / "src" / "workers" / "cdp_extension_relay.cjs"
+        relay_env = {"ORCHESTRA_CDP_EXTENSION_ID": "a"*32, "ORCHESTRA_CDP_BRIDGE_TOKEN": "b"*43,
+                     "ORCHESTRA_CDP_WORKER_TOKEN": "w"*43, "ORCHESTRA_CDP_AUTH_PORT": str(relay_port)}
+        env_patch = patch.dict(os.environ, relay_env)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         relay_proc = subprocess.Popen(
             [node_bin, str(relay_script), "--port", str(relay_port)],
             stdout=subprocess.PIPE,
@@ -1049,6 +1072,8 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Origin: chrome-extension://{relay_env['ORCHESTRA_CDP_EXTENSION_ID']}\r\n"
+                f"Sec-WebSocket-Protocol: orchestra-cdp-v2, auth.{relay_env['ORCHESTRA_CDP_BRIDGE_TOKEN']}\r\n"
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             ).encode("ascii")
             ext_sock.sendall(handshake_req)
@@ -1100,27 +1125,24 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                         elif action == "cdp_command":
                             method = pl.get("method", "")
                             params = pl.get("params") or {}
-                            if method == "Runtime.evaluate":
-                                expr = str(params.get("expression", ""))
-                                if "authWall" in expr:
-                                    res_obj: Dict[str, Any] = {
-                                        "result": {"value": {"url": target_url, "count": 0, "ready": True, "authWall": False}}
-                                    }
-                                elif "inp.focus()" in expr:
-                                    res_obj = {"result": {"value": True}}
-                                elif "txt.includes" in expr:
-                                    res_obj = {"result": {"value": bool(inserted)}}
-                                elif "btn.click()" in expr:
-                                    res_obj = {"result": {"value": True}}
-                                elif "msgs[msgs.length - 1].textContent" in expr:
-                                    res_obj = {"result": {"value": "READY"}}
-                                else:
-                                    res_obj = {"result": {"value": None}}
-                            elif method == "Input.insertText":
-                                inserted.append(str(params.get("text", "")))
+                            if method != "Orchestra.action":
+                                raise RuntimeError("Raw CDP not accepted")
+                            name, args = params.get("name"), params.get("args", {})
+                            if name == "snapshot":
+                                res_obj = {"result": {"value": {"url": target_url, "count": 0, "ready": True, "authWall": False}}}
+                            elif name == "prepare_composer":
+                                res_obj = {"result": {"value": True}}
+                            elif name == "write_prompt":
+                                inserted.append(args["prompt"])
+                                res_obj = {"result": {"value": True}}
+                            elif name == "submit_prompt":
+                                res_obj = {"result": {"value": bool(inserted) and inserted[-1] == args["prompt"]}}
+                            elif name == "poll_reply":
+                                res_obj = {"result": {"value": "READY"}}
+                            elif name == "bring_to_front":
                                 res_obj = {}
                             else:
-                                res_obj = {}
+                                raise RuntimeError("Unknown synthetic browser action")
                             data = {"result": res_obj}
                         else:
                             raise RuntimeError(f"Unsupported action {action}")
@@ -1157,7 +1179,7 @@ class TestP2WebUICDPAndFallback(unittest.TestCase):
                     }),
                     encoding="utf-8",
                 )
-                w = WebUICDPWorker(cdp_port=relay_port, manifest_path=manifest_file, approve_send=True)
+                w = WebUICDPWorker(cdp_port=relay_port, manifest_path=manifest_file, approve_send=True, relay_only=True)
                 res = w.start(
                     {
                         "job_id": "webui-relay-1",

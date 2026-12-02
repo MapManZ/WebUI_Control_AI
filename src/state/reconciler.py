@@ -96,4 +96,12 @@ class Reconciler:
         target = {"requeue": fsm.QUEUED, "block": fsm.BLOCKED, "fail": fsm.FAILED}.get(decision)
         if target is None:
             raise ValueError("decision must be requeue|block|fail")
-        return self.fsm.transition(job_id, target, actor=actor, payload={"resolution": decision})
+        with self.db.transaction():
+            row = self.db.get_state_row(job_id)
+            if row is None or row["current_state"] != fsm.PAUSED_NEEDS_RECONCILIATION:
+                raise fsm.GuardError("Resolution requires a paused job")
+            if target == fsm.QUEUED and row["active_attempt_id"]:
+                attempt = self.db.get_attempt(row["active_attempt_id"])
+                if attempt and attempt["worker_status"] == "PROCESS_CLEANUP_UNVERIFIED":
+                    raise fsm.GuardError("Process cleanup unverified; requeue is forbidden")
+            return self.fsm.transition(job_id, target, actor=actor, payload={"resolution": decision})

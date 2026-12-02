@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import uuid
 
 from src.handoff.verifier import parse_handoff
 from src.orchestra.supervisor import Supervisor
+from src.orchestra.action_policy import ActionPolicy
 from src.qa.runner import redact
 from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
 from src.sandbox.workdir_guard import get_protected_roots, validate_sandbox_dir
@@ -48,7 +50,6 @@ from src.workers.cli_harness_worker import (
 from src.workers.mock_worker import MockWorker
 from src.workers.webui_cdp_worker import (
     WebUICDPWorker,
-    probe_webui_targets,
 )
 from src.workers.webui_packet_worker import (
     DEFAULT_ROLES,
@@ -60,7 +61,7 @@ from src.workers.webui_packet_worker import (
     prompt_for,
     verify_and_import_response,
 )
-from src.mcp.proxy_mcp import BUILTIN_PRESETS, probe_external_mcp
+from src.mcp.proxy_mcp import BUILTIN_PRESETS, probe_approved_external
 from src.webui.dashboard_server import HubStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -81,7 +82,7 @@ def _validate_job_id(raw_job_id: Any) -> str:
 MCP_TOOLS = [
     {
         "name": "orchestra_doctor",
-        "description": "Probe health and availability of all 4 Local CLIs (Antigravity, OpenCode, Hermes, DSH) and 5 WebUIs (Claude, ChatGPT, Gemini, GLM, DeepSeek).",
+        "description": "Inspect supported CLI executable presence and WebUI configuration without launching processes or contacting browser endpoints.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -160,7 +161,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_probe_cli",
-        "description": "Probe a specific local CLI harness for executable presence, version, and readiness.",
+        "description": "Inspect a supported local CLI harness for executable presence only; no version execution.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -175,7 +176,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_run_job",
-        "description": "Dispatch a job to a local CLI harness, WebUI adapter, or mock worker inside a sandboxed directory.",
+        "description": "Submit a job to a local worker. Active CLI/CDP execution requires a trusted operator launch policy; otherwise request a DRAFT for operator review.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -220,6 +221,7 @@ MCP_TOOLS = [
                     "items": {"type": "string"},
                     "description": "Predecessor job IDs that must reach HANDOFF_VERIFIED",
                 },
+                "action_grant": {"type": "string", "description": "Single-use operator-signed grant for the exact active dispatch arguments"},
                 "require_human_approval": {
                     "type": "boolean",
                     "description": "When true, submit as DRAFT and wait for operator approval instead of programmatic approval",
@@ -234,7 +236,7 @@ MCP_TOOLS = [
                 },
                 "approve_send": {
                     "type": "boolean",
-                    "description": "Explicitly authorize sending prompt via browser CDP when worker_type is webui_cdp",
+                    "description": "Request sending via CDP, subject to trusted operator and worker authorization; does not itself grant permission.",
                 },
                 "cdp_port": {
                     "type": "integer",
@@ -298,8 +300,8 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Registered server name or standard preset (e.g. 'filesystem' or 'cross-context')"},
-                "live_handshake": {"type": "boolean", "description": "Attempt live stdio JSON-RPC initialize + tools/list"},
+                "name": {"type": "string", "description": "Registered server name or preset (e.g. 'filesystem' or 'cross-context')"},
+                "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],
         },
@@ -616,6 +618,9 @@ class OrchestraMCPServer:
         external_mcp_path: Optional[Path] = None,
         settings_db_path: Optional[Path] = None,
     ):
+        # This is an operator launch policy, never a caller-provided tool argument.
+        self._allow_active_execution = os.environ.get("ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION") == "1"
+        self._action_key = os.environ.get("ORCHESTRA_ACTION_SIGNING_KEY", "")
         self._hub_store_dir_arg = hub_store_dir
         self.hub_store = HubStore(
             hub_store_dir or DEFAULT_HUB_STORE,
@@ -633,6 +638,9 @@ class OrchestraMCPServer:
         if hub_dir.name == "webui_hub":
             return hub_dir.parent
         return hub_dir / "mcp_supervisor"
+
+    def _action_policy(self) -> ActionPolicy:
+        return ActionPolicy.for_runtime(self._resolve_sup_runtime(), self._action_key)
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict):
@@ -713,10 +721,10 @@ class OrchestraMCPServer:
         if name == "orchestra_doctor":
             harnesses = ("antigravity", "opencode", "hermes", "dsh", "codex")
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-                futures = {h: executor.submit(probe_harness, h) for h in harnesses}
+                futures = {h: executor.submit(probe_harness, h, live=False) for h in harnesses}
                 cli_probes = {h: futures[h].result() for h in harnesses}
-            manifest_path = REPO_ROOT / "config" / "browser_targets.example.json"
-            webui_probe = probe_webui_targets(manifest_path, cdp_port=9222)
+            webui_probe = {"probe_mode": "static", "cdp_available": None,
+                           "ready": None, "error": "Live browser discovery is operator-only"}
             return {
                 "status": "ok",
                 "clis": cli_probes,
@@ -865,11 +873,35 @@ class OrchestraMCPServer:
 
         if name == "orchestra_probe_cli":
             harness = args["harness_name"]
-            return probe_harness(harness)
+            if not isinstance(harness, str) or harness not in _SAFE_CLI_HARNESSES:
+                raise ValueError("Unknown CLI harness")
+            return probe_harness(harness, live=False)
 
         if name == "orchestra_run_job":
-            wtype = str(args["worker_type"]).strip().lower()
-            goal = str(args["goal"])
+            for key in ("require_human_approval", "approve_send", "auto_launch_browser", "auto_open_tab", "read_only", "allow_retry", "deepthink"):
+                if key in args and type(args[key]) is not bool:
+                    raise ValueError(f"{key} must be a boolean")
+            if not isinstance(args.get("worker_type"), str) or not isinstance(args.get("goal"), str):
+                raise ValueError("worker_type and goal must be strings")
+            wtype = args["worker_type"].strip().lower()
+            goal = args["goal"]
+            active = wtype in (*_SAFE_CLI_HARNESSES, "cli_harness", "webui_cdp")
+            args = dict(args)
+            grant = args.pop("action_grant", None)
+            dispatch_guard = dispatch_scope = running_guard = running_scope = None
+            if active and args.get("require_human_approval") is not True:
+                if not self._allow_active_execution:
+                    raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
+                action_policy = self._action_policy()
+                receipt = action_policy.consume("orchestra_run_job", args, grant)
+                def dispatch_guard():
+                    action_policy.check_current(receipt)
+                def dispatch_scope():
+                    return action_policy.dispatch_scope(receipt)
+                def running_guard():
+                    action_policy.check_running(receipt)
+                def running_scope():
+                    return action_policy.running_scope(receipt)
             raw_job_id = args.get("job_id")
             if raw_job_id is None:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -944,7 +976,7 @@ class OrchestraMCPServer:
                 raise ValueError("Invalid cdp_port: must be an integer between 1024 and 65535")
             else:
                 cdp_port = raw_cdp_port
-            if not 1024 <= cdp_port <= 65535 or cdp_port == 9121:
+            if not 1024 <= cdp_port <= 65535 or cdp_port in (8765, 9121, 9122, 19322):
                 raise ValueError(f"Disallowed cdp_port: {cdp_port}")
             auto_launch_browser = bool(args.get("auto_launch_browser", False))
             auto_open_tab = bool(args.get("auto_open_tab", True))
@@ -1019,6 +1051,8 @@ class OrchestraMCPServer:
                 "acceptance_checks": acceptance_checks,
                 "timeout_seconds": timeout,
                 "mock_behavior": args.get("mock_behavior", "pass"),
+                "worker_type": wtype,
+                "mcp_sandbox_binding": hashlib.sha256(os.path.normcase(str(sandbox_path.resolve())).encode("utf-8")).hexdigest(),
                 "approval_provenance": "pending_human_approval" if require_human_approval else "programmatic_mcp",
             }
             if read_only:
@@ -1056,6 +1090,7 @@ class OrchestraMCPServer:
                     approve_send=approve_send,
                     auto_launch_browser=auto_launch_browser,
                     auto_open_tab=auto_open_tab,
+                    relay_only=True,
                 )
             elif wtype == "webui_packet":
                 worker = WebUIPacketWorker()
@@ -1084,6 +1119,11 @@ class OrchestraMCPServer:
                     trace_prev = _load_runtime_execution_trace(sup.runtime_root, job_id, wr_prev_meta)
 
                     if cur_state == "REWORK_REQUIRED" and args.get("allow_retry") is True:
+                        from src.contracts.validator import compute_contract_sha256
+                        if compute_contract_sha256(contract_meta) != compute_contract_sha256(contract):
+                            raise PermissionError("Retry contract differs from approved contract; submit a new job")
+                        if require_human_approval or (active and not self._allow_active_execution):
+                            raise PermissionError("Retry requires operator execution authority")
                         resuming_rework = True
                     elif cur_state in ("LEASED", "PREFLIGHT_PASSED", "RUNNING", "QA_RUNNING", "REVIEWING"):
                         return {
@@ -1204,6 +1244,10 @@ class OrchestraMCPServer:
                     job_id,
                     worker,
                     source_root=str(sandbox_path) if has_staged else None,
+                    dispatch_guard=dispatch_guard,
+                    dispatch_scope=dispatch_scope,
+                    running_guard=running_guard,
+                    running_scope=running_scope,
                 )
 
                 wr_data: Dict[str, Any] = {}
@@ -1357,9 +1401,11 @@ class OrchestraMCPServer:
             if not srv:
                 raise ValueError(f"External MCP server '{sname}' not found")
             workdir = self.hub_store.settings.get_workdir()["working_directory"]
-            return probe_external_mcp(
-                srv,
-                live_handshake=bool(args.get("live_handshake", False)),
+            if args.get("live_handshake", False) is not False:
+                raise PermissionError("Live external handshake requires a trusted local operator")
+            return probe_approved_external(
+                self.hub_store.external_mcp, srv,
+                live_handshake=False,
                 cwd=workdir,
             )
 

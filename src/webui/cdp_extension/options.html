@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local CDP bridge setup</title>
+<h1>Local CDP bridge setup</h1>
+<p>Use only the bridge credential from your trusted local relay operator. Never enter a worker credential or share the token with an AI conversation.</p>
+<form id="config">
+  <label>Loopback port <input id="port" type="number" min="1024" max="65535" value="9222" required></label>
+  <label>Bridge token <input id="token" type="password" autocomplete="new-password" minlength="32" maxlength="128" required></label>
+  <button type="submit">Save</button>
+  <button id="clear" type="button">Remove credential</button>
+</form>
+<p id="status" role="status"></p>
+<script src="options.js"></script>
+</html>

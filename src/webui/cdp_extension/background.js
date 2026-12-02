@@ -1,5 +1,6 @@
 /* Zero-Restart MV3 Bridge Extension for WebUI Control AI. */
-const RELAY_WS_URL = "ws://127.0.0.1:9222/__extension_bridge";
+const AUTH_PROTOCOL = "orchestra-cdp-v2";
+const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const KEEPALIVE_ALARM = "webui_cdp_keepalive";
 const ALLOWED_WEBUI_HOSTS = new Set([
   "chatgpt.com",
@@ -9,18 +10,13 @@ const ALLOWED_WEBUI_HOSTS = new Set([
   "chatglm.cn",
   "chat.deepseek.com",
 ]);
-const ALLOWED_CDP_METHODS = new Set([
-  "Runtime.evaluate",
-  "Page.bringToFront",
-  "Input.insertText",
-  "Input.dispatchKeyEvent",
-  "Input.dispatchMouseEvent",
-]);
+if (typeof importScripts === "function") importScripts("browser_actions.js");
+const ALLOWED_CDP_METHODS = new Set(["Orchestra.action"]);
 
 function isAllowedWebUiUrl(rawUrl) {
   try {
     const u = new URL(String(rawUrl || "").trim());
-    if (u.protocol !== "https:") return false;
+    if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
     const hostname = (u.hostname || "").toLowerCase();
     return ALLOWED_WEBUI_HOSTS.has(hostname) || hostname.endsWith(".chatglm.cn");
   } catch (_) {
@@ -29,33 +25,105 @@ function isAllowedWebUiUrl(rawUrl) {
 }
 
 let ws = null;
+let connecting = false;
+let configGeneration = 0;
 let reconnectTimer = null;
 let reconnectDelayMs = 2000;
 const attachedTabs = new Set();
+const runtimeContexts = new Map();
+const documentBindings = new Map();
+const MAX_DOCUMENT_BINDINGS = 256;
+
+function invalidateTab(tabId) {
+  attachedTabs.delete(tabId);
+  runtimeContexts.delete(tabId);
+  const binding = documentBindings.get(tabId);
+  if (binding) binding.invalid = true;
+}
 
 chrome.debugger.onDetach.addListener((source) => {
-  if (source && typeof source.tabId === "number") {
-    attachedTabs.delete(source.tabId);
+  if (source && typeof source.tabId === "number" && !source.sessionId) {
+    invalidateTab(source.tabId);
   }
 });
+chrome.tabs.onRemoved.addListener(invalidateTab);
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  attachedTabs.delete(tabId);
+// Only root debuggee events, not child protocol sessions or arbitrary page
+// values. Numeric context ids alone are unsafe across renderer changes.
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (!source || source.sessionId || !runtimeContexts.has(source.tabId)) return;
+  const contexts = runtimeContexts.get(source.tabId);
+  if (method === "Runtime.executionContextCreated") {
+    const c = params && params.context;
+    if (c && c.auxData && c.auxData.isDefault === true &&
+        typeof c.auxData.frameId === "string" && typeof c.uniqueId === "string" && c.uniqueId) {
+      if (!contexts.has(c.auxData.frameId) && contexts.size >= 256) {
+        // A page creating excessive frames must not grow extension state forever.
+        runtimeContexts.delete(source.tabId);
+        const bound = documentBindings.get(source.tabId);
+        if (bound) bound.invalid = true;
+        return;
+      }
+      contexts.set(c.auxData.frameId, { id: c.id, uniqueId: c.uniqueId });
+    }
+  } else if (method === "Runtime.executionContextDestroyed") {
+    for (const [frameId, c] of contexts) {
+      if (c.uniqueId === params.executionContextUniqueId ||
+          c.id === params.executionContextId) contexts.delete(frameId);
+    }
+  } else if (method === "Runtime.executionContextsCleared") {
+    contexts.clear();
+  }
 });
 
 async function ensureAttached(tabId) {
   if (attachedTabs.has(tabId)) return;
+  // Never treat someone else's debugger attachment as our own session.
+  await chrome.debugger.attach({ tabId }, "1.3");
+  attachedTabs.add(tabId);
+  runtimeContexts.set(tabId, new Map());
   try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-    attachedTabs.add(tabId);
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {});
   } catch (err) {
-    const msg = String((err && err.message) || err || "");
-    if (msg.toLowerCase().includes("already attached")) {
-      attachedTabs.add(tabId);
-      return;
-    }
+    invalidateTab(tabId);
+    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
     throw err;
   }
+}
+
+async function bindDocument(tabId, bindingId, expectedUrl) {
+  if (typeof bindingId !== "string" || !/^[a-f0-9]{48}$/.test(bindingId)) {
+    throw new Error("Missing trusted relay document binding");
+  }
+  const previous = documentBindings.get(tabId);
+  if (!previous && documentBindings.size >= MAX_DOCUMENT_BINDINGS) {
+    throw new Error("Browser document binding budget exceeded");
+  }
+  if (previous && previous.bindingId === bindingId && previous.invalid) {
+    throw new Error("Browser document binding invalidated");
+  }
+  await ensureAttached(tabId);
+  const tree = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree", {});
+  const frame = tree && tree.frameTree && tree.frameTree.frame;
+  const contexts = runtimeContexts.get(tabId);
+  const context = frame && contexts && contexts.get(frame.id);
+  if (!frame || frame.url !== expectedUrl || !frame.loaderId || !context) {
+    if (previous && previous.bindingId === bindingId) previous.invalid = true;
+    throw new Error("Browser main document identity unavailable or changed");
+  }
+  if (previous && previous.bindingId === bindingId) {
+    if (previous.invalid || previous.uniqueId !== context.uniqueId ||
+        previous.frameId !== frame.id || previous.loaderId !== frame.loaderId ||
+        previous.url !== expectedUrl) {
+      previous.invalid = true;
+      throw new Error("Browser document changed within bound session");
+    }
+    return previous;
+  }
+  const bound = { bindingId, frameId: frame.id, loaderId: frame.loaderId,
+                  uniqueId: context.uniqueId, url: expectedUrl, invalid: false };
+  documentBindings.set(tabId, bound);
+  return bound;
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 4000) {
@@ -97,7 +165,8 @@ async function handleAction(action, payload) {
       url: targetUrl,
       active: Boolean(payload && payload.active),
     });
-    const finalTab = await waitForTabComplete(created.id, 4000).catch(() => created);
+    const finalTab = await waitForTabComplete(created.id, 4000);
+    if (!finalTab || !isAllowedWebUiUrl(finalTab.url)) throw new Error("Tab redirected outside WebUI allowlist");
     return {
       id: String(finalTab.id),
       type: "page",
@@ -123,41 +192,29 @@ async function handleAction(action, payload) {
     if (!tab || !isAllowedWebUiUrl(tab.url)) {
       throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
     }
-
-    try {
-      await ensureAttached(tabId);
-      const result = await chrome.debugger.sendCommand({ tabId }, method, params);
-      return { result: result || {} };
-    } catch (dbgErr) {
-      if (method === "Input.insertText" && typeof params.text === "string") {
-        const execRes = await chrome.scripting.executeScript({
-          target: { tabId },
-          world: "MAIN",
-          args: [params.text],
-          func: (txt) => {
-            const el = document.activeElement;
-            if (!el) return false;
-            if ("value" in el) {
-              el.value = (el.value || "") + txt;
-              el.dispatchEvent(new Event("input", { bubbles: true }));
-              el.dispatchEvent(new Event("change", { bubbles: true }));
-              return true;
-            }
-            if (el.isContentEditable) {
-              el.focus();
-              document.execCommand("insertText", false, txt);
-              el.dispatchEvent(new InputEvent("input", { bubbles: true, data: txt }));
-              return true;
-            }
-            return false;
-          },
-        });
-        if (execRes && execRes[0] && execRes[0].result) {
-          return { result: {} };
-        }
-      }
-      throw dbgErr;
+    if (typeof payload.expectedUrl !== "string" || payload.expectedUrl !== tab.url ||
+        (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+      throw new Error("Browser target binding missing or changed");
     }
+
+    if (!params || typeof params !== "object" || Array.isArray(params) ||
+        Object.keys(params).length !== 2 || typeof params.name !== "string" ||
+        !Object.hasOwn(params, "args")) throw new Error("Invalid restricted browser action");
+    const command = globalThis.OrchestraBrowserActions.build(params.name, params.args, tab.url);
+    const bound = await bindDocument(tabId, payload.bindingId, tab.url);
+    const current = await chrome.tabs.get(tabId);
+    if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url) ||
+        bound.invalid || !attachedTabs.has(tabId)) {
+      bound.invalid = true;
+      throw new Error("Browser target changed before CDP operation");
+    }
+    // CDP's system-unique context id prevents evaluation in a reused numeric
+    // context, even if navigation happens after the last URL/frame check.
+    const scoped = command.method === "Runtime.evaluate"
+      ? {...command.params, uniqueContextId: bound.uniqueId}
+      : command.params;
+    const result = await chrome.debugger.sendCommand({ tabId }, command.method, scoped);
+    return { result: result || {} };
   }
 
   throw new Error("Unknown bridge action: " + action);
@@ -172,61 +229,82 @@ function scheduleReconnect() {
   reconnectDelayMs = Math.min(5000, Math.round(reconnectDelayMs * 1.4));
 }
 
-function connectBridge() {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    return;
-  }
+async function connectBridge() {
+  if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return;
+  if (!chrome.storage?.local) return;
+  connecting = true;
+  const generation = configGeneration;
+  let socket;
   try {
-    ws = new WebSocket(RELAY_WS_URL);
+    const config = await chrome.storage.local.get(["bridgeToken", "relayPort"]);
+    const port = Number(config.relayPort || 9222);
+    if (generation !== configGeneration) return;
+    if (!TOKEN_RE.test(config.bridgeToken || "") || !Number.isInteger(port) ||
+        port < 1024 || port > 65535 || [8765, 9121, 9122, 19322].includes(port)) return;
+    socket = new WebSocket(`ws://127.0.0.1:${port}/__extension_bridge`,
+                           [AUTH_PROTOCOL, "auth." + config.bridgeToken]);
+    ws = socket;
   } catch (_) {
     scheduleReconnect();
     return;
+  } finally {
+    connecting = false;
   }
 
-  ws.addEventListener("open", () => {
+  socket.addEventListener("open", () => {
+    if (ws !== socket || socket.protocol !== AUTH_PROTOCOL) {
+      socket.close();
+      return;
+    }
     reconnectDelayMs = 2000;
-    try {
-      ws.send(JSON.stringify({ type: "hello", client: "mv3_extension" }));
-    } catch (_) {}
   });
 
-  ws.addEventListener("message", async (ev) => {
+  socket.addEventListener("message", async (ev) => {
+    if (ws !== socket || socket.protocol !== AUTH_PROTOCOL) return;
     let msg;
     try {
       msg = JSON.parse(String(ev.data || ""));
     } catch (_) {
       return;
     }
-    if (!msg || !msg.reqId) return;
+    if (!msg || typeof msg.reqId !== "string") return;
     try {
       const data = await handleAction(msg.action, msg.payload || {});
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ reqId: msg.reqId, ok: true, data }));
+      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ reqId: msg.reqId, ok: true, data }));
       }
     } catch (err) {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            reqId: msg.reqId,
-            ok: false,
-            error: (err && err.message) || String(err || "Unknown extension error"),
-          })
-        );
+      if (ws === socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ reqId: msg.reqId, ok: false,
+          error: (err && err.message) || "Extension action failed" }));
       }
     }
   });
 
-  ws.addEventListener("close", () => {
+  socket.addEventListener("close", () => {
+    if (ws !== socket) return;
     ws = null;
     scheduleReconnect();
   });
 
-  ws.addEventListener("error", () => {
-    try {
-      ws && ws.close();
-    } catch (_) {}
+  socket.addEventListener("error", () => {
+    try { socket.close(); } catch (_) {}
   });
 }
+
+if (chrome.storage?.local?.setAccessLevel) {
+  chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
+}
+chrome.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== "local" || (!changes.bridgeToken && !changes.relayPort)) return;
+  configGeneration += 1;
+  const previous = ws;
+  ws = null;
+  if (previous) previous.close();
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  scheduleReconnect();
+});
 
 function ensureKeepaliveAlarm() {
   chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.4 });

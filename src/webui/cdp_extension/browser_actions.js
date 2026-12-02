@@ -1,0 +1,359 @@
+/* Fixed browser actions for the authenticated extension. No caller-supplied source or selectors. */
+"use strict";
+(() => {
+const PROFILES = {
+  "chatgpt": {
+    "selectors": {
+      "input": "#prompt-textarea",
+      "send": "button[data-testid='send-button']",
+      "assistant": "div[data-message-author-role='assistant']"
+    },
+    "auth_selectors": "input[type='password']",
+    "auth_url_keywords": [
+      "login",
+      "signin",
+      "sign_in",
+      "auth",
+      "passport"
+    ],
+    "dropdown": "button[data-testid='model-switcher-dropdown']",
+    "toggle": ""
+  },
+  "claude": {
+    "selectors": {
+      "input": "div[contenteditable='true'].ProseMirror",
+      "send": "button[aria-label='Send Message']",
+      "assistant": "div[data-is-streaming='false'] .font-claude-message"
+    },
+    "auth_selectors": "input[type='password']",
+    "auth_url_keywords": [
+      "login",
+      "signin",
+      "sign_in",
+      "auth",
+      "passport"
+    ],
+    "dropdown": "button[data-testid='model-selector']",
+    "toggle": ""
+  },
+  "gemini": {
+    "selectors": {
+      "input": "div.ql-editor[contenteditable='true']",
+      "send": "button.send-button",
+      "assistant": "message-content.model-response-text"
+    },
+    "auth_selectors": "input[type='password']",
+    "auth_url_keywords": [
+      "login",
+      "signin",
+      "sign_in",
+      "auth",
+      "passport"
+    ],
+    "dropdown": "button[aria-label='Model selector']",
+    "toggle": ""
+  },
+  "glm": {
+    "selectors": {
+      "input": "textarea#chat-input, textarea, div[contenteditable='true']",
+      "send": "button#send-message-button, button.sendMessageButton, button[type='submit'], button.enter-icon",
+      "assistant": "div.chat-assistant, div.chat-message-assistant, div.markdown-body"
+    },
+    "auth_selectors": "input[type='password'], a[href*='login'], a[href*='sign_in'], button[class*='login']",
+    "auth_url_keywords": [
+      "login",
+      "signin",
+      "sign_in",
+      "auth",
+      "passport"
+    ],
+    "dropdown": "button.modelSelectorButton, button[aria-label='Select a model']",
+    "toggle": ""
+  },
+  "deepseek": {
+    "selectors": {
+      "input": "textarea#chat-input, textarea, div[contenteditable='true']",
+      "send": "div.ds-button--primary.ds-button--circle[role='button'], div.ds-button--primary[role='button'], button[type='submit']",
+      "assistant": "div.ds-markdown.ds-assistant-message-main-content, div.ds-markdown, div.markdown-body"
+    },
+    "auth_selectors": "input[type='password'], a[href*='login'], a[href*='sign_in'], button[class*='login']",
+    "auth_url_keywords": [
+      "login",
+      "signin",
+      "sign_in",
+      "auth"
+    ],
+    "dropdown": "div.ds-toggle-button",
+    "toggle": "div.ds-toggle-button"
+  }
+};
+const GLM_LABELS = {"x-preview-l":"GLM-5.3-Flash","glm-5.3":"GLM-5.3","glm-5.2":"GLM-5.2"};
+function profileFor(url) {
+  const u = new URL(url);
+  if (u.protocol !== "https:" || u.username || u.password || u.port || u.hash) throw new Error("Invalid restricted browser target");
+  const host = u.hostname;
+  const provider = host === "chatgpt.com" ? "chatgpt" :
+    host === "claude.ai" ? "claude" : host === "gemini.google.com" ? "gemini" :
+    host === "chat.deepseek.com" ? "deepseek" :
+    (host === "chat.z.ai" || host === "chatglm.cn" || host.endsWith(".chatglm.cn")) ? "glm" : null;
+  if (!provider) throw new Error("Unapproved browser profile");
+  return {provider, profile: PROFILES[provider]};
+}
+function exactKeys(args, keys) {
+  if (!args || typeof args !== "object" || Array.isArray(args) ||
+      Object.keys(args).length !== keys.length || keys.some(k => !Object.hasOwn(args,k))) throw new Error("Invalid restricted action arguments");
+}
+function boundedString(value, max) {
+  return typeof value === "string" && value.length <= max;
+}
+function build(name, args, expectedUrl) {
+  const {provider, profile} = profileFor(expectedUrl);
+  const empty = ["bring_to_front","snapshot","prepare_composer","deepseek_verify","read_thinking"];
+  if (empty.includes(name)) exactKeys(args, []);
+  else if (["glm_select","glm_verify"].includes(name)) {
+    exactKeys(args, ["modelId"]);
+    if (provider !== "glm" || typeof args.modelId !== "string" || !Object.hasOwn(GLM_LABELS,args.modelId)) throw new Error("Invalid approved model");
+  } else if (name === "deepseek_inspect") {
+    exactKeys(args, ["want"]);
+    if (args.want !== null && typeof args.want !== "boolean") throw new Error("Invalid DeepThink flag");
+  } else if (["write_prompt","submit_prompt"].includes(name)) {
+    exactKeys(args, ["prompt"]);
+    if (!boundedString(args.prompt, 65536) || !args.prompt.trim()) throw new Error("Invalid prompt length");
+  } else if (name === "poll_reply") {
+    exactKeys(args, ["count","userCount","lastMsgId","lastUserText","sentLongEnough"]);
+    if (![args.count,args.userCount].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 1000000) ||
+        !boundedString(args.lastMsgId,1024) || !boundedString(args.lastUserText,65536) || typeof args.sentLongEnough !== "boolean") throw new Error("Invalid reply baseline");
+  } else throw new Error("Unknown restricted browser action");
+  if ((name.startsWith("deepseek_") || name === "read_thinking") && provider !== "deepseek") throw new Error("Wrong provider for restricted action");
+  if (name === "bring_to_front") return {method:"Page.bringToFront", params:{}};
+  const sel = profile.selectors, authSelectors = profile.auth_selectors, authUrlKeywords = profile.auth_url_keywords;
+  const dropdownSelector = profile.dropdown, toggleSelector = profile.toggle;
+  const step = {id: args.modelId, label: GLM_LABELS[args.modelId]};
+  const wantDeepThink = args.want, prompt = args.prompt, baseline = args;
+  const composerGuard = "const inp=document.querySelector(" + JSON.stringify(sel.input) + ");" +
+    "if (!inp || !(inp.tagName==='TEXTAREA' || inp.isContentEditable) || inp.disabled || inp.readOnly || document.querySelector('input[type=password]')) return false;";
+  function expression() {
+    switch(name) {
+    case "glm_select": return (
+      "(() => {" +
+      "const GLM_SELECT_STEP = true;" +
+      "const targetId = " + JSON.stringify(step.id) + ";" +
+      "const targetLabel = " + JSON.stringify(step.label) + ";" +
+      "const sel = " + JSON.stringify(dropdownSelector || "button.modelSelectorButton, button[aria-label='Select a model'], div.model-selector") + ";" +
+      "const btn = document.querySelector(sel);" +
+      "if (!btn) return { found: false, verified: false, error: 'Model selector button not found' };" +
+      "const readActive = () => {" +
+      "let fiberSelected = null;" +
+      "const fKey = Object.keys(btn).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));" +
+      "if (fKey) {" +
+      "let cur = btn[fKey];" +
+      "for (let i = 0; i < 40 && cur; i++, cur = cur.return) {" +
+      "const p = cur.memoizedProps;" +
+      "if (p && Array.isArray(p.selectedModels) && p.selectedModels.length) { fiberSelected = String(p.selectedModels[0]); break; }" +
+      "if (p && typeof p.value === 'string' && Array.isArray(p.items)) { fiberSelected = p.value; break; }" +
+      "}" +
+      "}" +
+      "const btnText = (btn.textContent || '').trim();" +
+      "return { fiberSelected, btnText, btnId: btn.id || '' };" +
+      "};" +
+      "const before = readActive();" +
+      "let methodUsed = null;" +
+      "const fKey = Object.keys(btn).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));" +
+      "if (fKey) {" +
+      "let cur = btn[fKey];" +
+      "let onModelsFn = null;" +
+      "let onModelsProps = null;" +
+      "let onValueFn = null;" +
+      "for (let i = 0; i < 40 && cur; i++, cur = cur.return) {" +
+      "const p = cur.memoizedProps;" +
+      "if (!p) continue;" +
+      "if (!onModelsFn && typeof p.onSelectedModelsChange === 'function' && (Array.isArray(p.selectedModels) || p.core || p.items)) {" +
+      "onModelsFn = p.onSelectedModelsChange;" +
+      "onModelsProps = p;" +
+      "}" +
+      "if (!onValueFn && typeof p.onValueChange === 'function' && Array.isArray(p.items)) {" +
+      "onValueFn = p.onValueChange;" +
+      "}" +
+      "}" +
+      "if (onModelsFn) {" +
+      "if (onModelsProps && onModelsProps.core && onModelsProps.core.current) {" +
+      "try { onModelsProps.core.current.selectedModels = [targetId]; } catch (_) {}" +
+      "}" +
+      "onModelsFn([targetId], { source: 'user' });" +
+      "methodUsed = 'react_onSelectedModelsChange';" +
+      "} else if (onValueFn) {" +
+      "onValueFn(targetId);" +
+      "methodUsed = 'react_onValueChange';" +
+      "}" +
+      "}" +
+      "if (!methodUsed) {" +
+      "try { btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 })); } catch (_) {}" +
+      "btn.click();" +
+      "const items = Array.from(document.querySelectorAll('[role=\"menuitem\"], [role=\"option\"], [data-slot=\"dropdown-menu-item\"], li, button'));" +
+      "const targetLow = targetLabel.toLowerCase();" +
+      "const idLow = targetId.toLowerCase();" +
+      "let pick = items.find((el) => String(el.getAttribute('data-value') || '').toLowerCase() === idLow);" +
+      "if (!pick) pick = items.find((el) => (el.textContent || '').trim().toLowerCase() === targetLow);" +
+      "if (!pick) pick = items.find((el) => { const t = (el.textContent || '').trim().toLowerCase(); return t.startsWith(targetLow) && !t.includes('flash'); });" +
+      "if (!pick && targetLow.includes('flash')) pick = items.find((el) => (el.textContent || '').trim().toLowerCase().includes(targetLow));" +
+      "if (pick) { pick.click(); methodUsed = 'dom_menu_click'; }" +
+      "}" +
+      "return { found: true, methodUsed, before, targetId, targetLabel };" +
+      "})()"
+    );
+    case "glm_verify": return (
+      "(() => {" +
+      "const GLM_VERIFY_STEP = true;" +
+      "const targetId = " + JSON.stringify(step.id) + ";" +
+      "const targetLabel = " + JSON.stringify(step.label) + ";" +
+      "const sel = " + JSON.stringify(dropdownSelector || "button.modelSelectorButton, button[aria-label='Select a model'], div.model-selector") + ";" +
+      "const btn = document.querySelector(sel);" +
+      "if (!btn) return { found: false, verified: false };" +
+      "let fiberSelected = null;" +
+      "const fKey = Object.keys(btn).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));" +
+      "if (fKey) {" +
+      "let cur = btn[fKey];" +
+      "for (let i = 0; i < 40 && cur; i++, cur = cur.return) {" +
+      "const p = cur.memoizedProps;" +
+      "if (p && Array.isArray(p.selectedModels) && p.selectedModels.length) { fiberSelected = String(p.selectedModels[0]); break; }" +
+      "if (p && typeof p.value === 'string' && Array.isArray(p.items)) { fiberSelected = p.value; break; }" +
+      "}" +
+      "}" +
+      "const btnText = (btn.textContent || '').trim();" +
+      "const btnId = btn.id || '';" +
+      "const txtLow = btnText.toLowerCase();" +
+      "const lblLow = targetLabel.toLowerCase();" +
+      "const matchesText = txtLow === lblLow || (lblLow.includes('flash') ? txtLow.includes(lblLow) : (txtLow.includes(lblLow) && !txtLow.includes('flash')));" +
+      "const matchesFiber = fiberSelected === targetId;" +
+      "const matchesId = btnId.toLowerCase().includes(targetId.replace(/[.]/g, '_'));" +
+      "return { found: true, verified: Boolean(matchesFiber || matchesText || matchesId), fiberSelected, btnText, btnId };" +
+      "})()"
+    );
+    case "deepseek_inspect": return (
+      "(() => {" +
+      "const DEEPSEEK_DEEPTHINK_INSPECT = true;" +
+      "const want = " + JSON.stringify(wantDeepThink) + ";" +
+      "const sel = " + JSON.stringify(toggleSelector || "div.ds-toggle-button") + ";" +
+      "const candidates = Array.from(document.querySelectorAll(sel + ', button, [role=\"button\"]'));" +
+      "const btn = candidates.find((el) => {" +
+      "const t = (el.textContent || '').trim().toLowerCase();" +
+      "const al = (el.getAttribute('aria-label') || '').trim().toLowerCase();" +
+      "return t === 'deepthink' || al === 'deepthink' || (t.includes('deepthink') && t.length < 30);" +
+      "});" +
+      "if (!btn) return { found: false, enabled: null };" +
+      "const readState = (el) => Boolean(el.classList.contains('ds-toggle-button--selected') || el.getAttribute('aria-pressed') === 'true');" +
+      "const before = readState(btn);" +
+      "let clicked = false;" +
+      "if (want !== null && before !== want) {" +
+      "btn.click();" +
+      "clicked = true;" +
+      "}" +
+      "return { found: true, previous: before, clicked, immediateAfter: readState(btn) };" +
+      "})()"
+    );
+    case "deepseek_verify": return (
+      "(() => {" +
+      "const DEEPSEEK_DEEPTHINK_VERIFY = true;" +
+      "const sel = " + JSON.stringify(toggleSelector || "div.ds-toggle-button") + ";" +
+      "const candidates = Array.from(document.querySelectorAll(sel + ', button, [role=\"button\"]'));" +
+      "const btn = candidates.find((el) => {" +
+      "const t = (el.textContent || '').trim().toLowerCase();" +
+      "const al = (el.getAttribute('aria-label') || '').trim().toLowerCase();" +
+      "return t === 'deepthink' || al === 'deepthink' || (t.includes('deepthink') && t.length < 30);" +
+      "});" +
+      "if (!btn) return { found: false, enabled: null };" +
+      "return { found: true, enabled: Boolean(btn.classList.contains('ds-toggle-button--selected') || btn.getAttribute('aria-pressed') === 'true') };" +
+      "})()"
+    );
+    case "snapshot": return (
+      "(() => {" +
+      "const url = String(location.href || '');" +
+      "const ready = Boolean(document.querySelector(" + JSON.stringify(sel.input) + "));" +
+      "const authEl = " + JSON.stringify(authSelectors) + " ? Boolean(document.querySelector(" + JSON.stringify(authSelectors) + ")) : false;" +
+      "const urlLower = url.toLowerCase();" +
+      "const kws = " + JSON.stringify(authUrlKeywords) + ";" +
+      "const authUrl = kws.some((k) => urlLower.includes('/' + k) || urlLower.includes('?' + k) || urlLower.includes('#' + k));" +
+      "const msgs = Array.from(document.querySelectorAll(" + JSON.stringify(sel.assistant) + ")).filter((el) => !el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));" +
+      "const lastEl = msgs.length ? msgs[msgs.length - 1] : null;" +
+      "const lastWrap = lastEl && lastEl.closest ? lastEl.closest('[id^=\"message-\"]') : null;" +
+      "const lastMsgId = lastWrap ? (lastWrap.id || '').slice(0,1024) : '';" +
+      "const uMsgs = Array.from(document.querySelectorAll('.chat-user, [class*=\"user-message\"]'));" +
+      "const lastUserText = uMsgs.length ? (uMsgs[uMsgs.length - 1].textContent || '').trim().slice(0,65536) : '';" +
+      "return {" +
+      "url," +
+      "count: msgs.length," +
+      "lastMsgId," +
+      "userCount: uMsgs.length," +
+      "lastUserText," +
+      "ready," +
+      "authWall: (!ready && (authEl || authUrl))" +
+      "};" +
+      "})()"
+    );
+    case "prepare_composer":
+      return "(() => {" + composerGuard +
+        "if ((inp.value || inp.innerText || inp.textContent || '').trim()) return false;" +
+        "inp.focus(); return document.activeElement === inp; })()";
+    case "write_prompt":
+      return "(() => {" + composerGuard +
+        "if(document.activeElement !== inp) return false;" +
+        "const promptVal=" + JSON.stringify(prompt) + ";" +
+        "const existing=(inp.value || inp.innerText || inp.textContent || ''); if(existing.trim() && existing !== promptVal) return false;" +
+        "if (inp.tagName === 'TEXTAREA') {" +
+        "const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;" +
+        "if(inp._valueTracker) inp._valueTracker.setValue(''); setter.call(inp,promptVal);" +
+        "} else { inp.textContent=promptVal; }" +
+        "inp.dispatchEvent(new InputEvent('input',{bubbles:true,data:promptVal,inputType:'insertText'}));" +
+        "inp.dispatchEvent(new Event('change',{bubbles:true}));" +
+        "return (inp.value || inp.innerText || inp.textContent || '').replace(/\\r\\n/g,'\\n') === promptVal.replace(/\\r\\n/g,'\\n'); })()";
+    case "submit_prompt":
+      return "(() => {" + composerGuard +
+        "const expected=" + JSON.stringify(prompt) + ";" +
+        "if ((inp.value || inp.innerText || inp.textContent || '').replace(/\\r\\n/g,'\\n') !== expected.replace(/\\r\\n/g,'\\n')) return false;" +
+        "const btn=document.querySelector(" + JSON.stringify(sel.send) + ");" +
+        "if(!btn || btn.disabled || btn.getAttribute('aria-disabled')==='true' || (inp.form && btn.form !== inp.form)) return false;" +
+        "btn.click(); return true; })()";
+    case "poll_reply": return (
+      "(() => {" +
+      "const msgs = Array.from(document.querySelectorAll(" + JSON.stringify(sel.assistant) + ")).filter((el) => !el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));" +
+      "if (msgs.length > " + baseline.count + ") {" +
+      "return String(msgs[msgs.length - 1].textContent || '').slice(0,65537);" +
+      "}" +
+      "if (msgs.length > 0) {" +
+      "const lastEl = msgs[msgs.length - 1];" +
+      "const wrap = lastEl && lastEl.closest ? lastEl.closest('[id^=\"message-\"]') : null;" +
+      "const baseId = " + JSON.stringify(baseline.lastMsgId || "") + ";" +
+      "if (baseId && wrap && wrap.id && wrap.id !== baseId) {" +
+      "return String(msgs[msgs.length - 1].textContent || '').slice(0,65537);" +
+      "}" +
+      "const uMsgs = Array.from(document.querySelectorAll('.chat-user, [class*=\"user-message\"]'));" +
+      "const curUText = uMsgs.length ? (uMsgs[uMsgs.length - 1].textContent || '').trim() : '';" +
+      "if ((uMsgs.length > " + Number(baseline.userCount || 0) + " || (curUText && curUText !== " + JSON.stringify(baseline.lastUserText || "") + ")) && " + args.sentLongEnough + ") {" +
+      "const txt = (lastEl.textContent || '').trim();" +
+      "const low = txt.toLowerCase();" +
+      "if (low.includes('verification failed, please try again') || low.includes('verify you are human')) {" +
+      "return txt;" +
+      "}" +
+      "}" +
+      "}" +
+      "return null;" +
+      "})()"
+    );
+    case "read_thinking": return (
+      "(() => {" +
+      "const DEEPSEEK_THINK_CAPTURE = true;" +
+      "const ths = Array.from(document.querySelectorAll('.ds-think-content'));" +
+      "if (!ths.length) return null;" +
+      "return String(ths[ths.length - 1].textContent || '').trim().slice(0, 16384) || null;" +
+      "})()"
+    );
+    default: throw new Error("Unknown restricted browser action");
+    }
+  }
+  const code = "(() => { if(String(location.href)!==" + JSON.stringify(expectedUrl) +
+    ") throw new Error('Browser target changed'); return (" + expression() + "); })()";
+  return {method:"Runtime.evaluate", params:{expression:code, returnByValue:true, awaitPromise:true}};
+}
+globalThis.OrchestraBrowserActions = Object.freeze({build});
+if (typeof module !== "undefined" && module.exports) module.exports = globalThis.OrchestraBrowserActions;
+})();
