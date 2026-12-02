@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -38,10 +38,11 @@ from src.mcp.proxy_mcp import (
     encrypt_env,
 )
 from src.qa.runner import redact
-from src.orchestra.action_policy import check_secret, valid_secret
+from src.orchestra.action_policy import check_secret, valid_secret, control_plane_free_env
 from src.sandbox.path_guard import PathViolation, is_reparse_point, is_within, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import PROTECTED_REL_SUBPATHS, get_protected_roots, validate_workdir
 from src.webui.settings_store import DashboardSettingsStore
+from src.workers.webui_cdp_worker import discover_provider_models
 from src.workers.webui_packet_worker import (
     DEFAULT_ROLES,
     DEFAULT_TASKS,
@@ -141,6 +142,26 @@ def _load_dashboard_credential(env_name: str, path: Path) -> str:
     if not valid_secret(token):
         raise ValueError("Invalid stored dashboard credential")
     return token
+
+
+def _resolve_git_branch(workdir_path: Path) -> Optional[str]:
+    """Read the current git branch safely inside workdir_path (returns None if not a git repo)."""
+    try:
+        res = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(workdir_path),
+            env=control_plane_free_env(),
+            capture_output=True,
+            text=True,
+            timeout=2,
+            shell=False,
+        )
+        if res.returncode == 0:
+            branch = (res.stdout or "").strip()
+            return branch[:120] if branch else None
+    except Exception:
+        pass
+    return None
 
 
 def load_or_create_reviewer_token(key_path: Optional[Path] = None) -> str:
@@ -303,13 +324,25 @@ class SupervisorQueryService:
                 else:
                     created_at = c_dict.get("approved_at") or updated_at
 
+        ws_ref = str((contract.get("workspace_root_ref") if isinstance(contract, dict) else None) or ".").strip() or "."
+        project_id_str = str(c_dict.get("project_id", "") or "").strip()
+        parent_project = project_id_str or self.runtime_root.parent.name
+        raw_deps = contract.get("dependencies") if isinstance(contract, dict) else None
+        parent_job_id = str(raw_deps[0]).strip() if isinstance(raw_deps, list) and raw_deps and raw_deps[0] else None
+        sandbox_rel = _relativize_path(att_dict.get("sandbox_path"), self.runtime_root) if att_row is not None else None
+        rel_workdir = sandbox_rel or ws_ref
+
         return {
             "job_id": job_id,
             "goal": _redact_data(contract.get("goal", "")),
             "source_type": "supervisor_cli",
             "batch_id": str(c_dict.get("batch_id", "")),
             "batch_ordinal": int(c_dict.get("batch_ordinal", 1)),
-            "project_id": str(c_dict.get("project_id", "")),
+            "project_id": project_id_str,
+            "parent_project": parent_project,
+            "relative_workdir": rel_workdir,
+            "working_directory": rel_workdir,
+            "parent_job_id": parent_job_id,
             "worker_type": worker_type,
             "harness_name": harness_name,
             "model_requested": model_requested,
@@ -679,7 +712,18 @@ def _context_path_allowed(path: Path, workspace_root: Path, protected_roots: Lis
     if any(part.casefold() in _EXCLUDED_CONTEXT_DIRS or part.startswith(".")
            for part in parts):
         return False
-    if path.suffix.casefold() in {".key", ".pem", ".pfx", ".p12", ".kdbx"}:
+    if path.suffix.casefold() in {".key", ".pem", ".pfx", ".p12", ".kdbx", ".db", ".sqlite", ".sqlite3"}:
+        return False
+    if any(part.casefold() in {"secrets", "credentials", "keys", "tokens", "browser_profile",
+                              "cdp_browser_profile"} for part in parts):
+        return False
+    try:
+        info = path.lstat()
+        if is_reparse_point(path) or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+            return False
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            return False
+    except OSError:
         return False
     return not any(is_within(path, root) for root in protected_roots)
 
@@ -733,24 +777,14 @@ def collect_workspace_context(
     git_summary = ""
     if include_git:
         parts: List[str] = []
-        try:
-            st = subprocess.run(
-                ["git", "status", "--short"],
-                cwd=str(ws_path),
-                capture_output=True,
-                text=True,
-                shell=False,
-                timeout=3,
-            )
-            if st.returncode == 0:
-                status_txt = redact((st.stdout or "").strip())
-                parts.append("Git Status:\n" + (status_txt or "(clean working tree)"))
-        except Exception:
-            pass
+        # git status can run repository-configured filters/fsmonitor.
+        # Only metadata queries are included in the context snapshot.
         try:
             lg = subprocess.run(
-                ["git", "log", "-n", "5", "--oneline"],
+                ["git", "--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false",
+                 "log", "-n", "5", "--oneline", "--no-show-signature"],
                 cwd=str(ws_path),
+                env=control_plane_free_env(),
                 capture_output=True,
                 text=True,
                 shell=False,
@@ -774,7 +808,12 @@ def collect_workspace_context(
                 raise PathViolation("PROTECTED_PATH", "Requested context path is protected")
             if not resolved.is_file():
                 raise PathViolation("NOT_A_FILE", f"Requested context path is not a file: {rel_norm}")
+            before = resolved.lstat()
             with resolved.open(encoding="utf-8", errors="replace") as stream:
+                opened = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                        or not os.path.samestat(before, opened)):
+                    raise PathViolation("CONTEXT_FILE_CHANGED", "Context file identity changed")
                 content = stream.read(max_file_chars)
             attached_files.append({
                 "path": rel_norm,
@@ -913,10 +952,24 @@ class HubStore:
         participants: Optional[List[Dict[str, Any]]] = None,
         round_num: int = 1,
         parent_job_id: Optional[str] = None,
+        parent_project: Optional[str] = None,
+        working_directory: Optional[str] = None,
         existing_context: Optional[Dict[str, Any]] = None,
         response_mode: str = "strict_json",
     ) -> Dict[str, Any]:
         with self._lock:
+            wd_info = self.settings.get_workdir()
+            if working_directory:
+                wd_info = validate_workdir(working_directory, self.workspace_root)
+            resolved_workdir = wd_info["working_directory"]
+            resolved_rel = wd_info["relative_path"]
+            resolved_parent_project = (
+                str(parent_project).strip()[:96]
+                if parent_project and str(parent_project).strip()
+                else (Path(wd_info["workspace_root"]).name or "workspace")
+            )
+            git_branch = _resolve_git_branch(Path(resolved_workdir))
+
             redacted_ctx = _redact_data(existing_context) if isinstance(existing_context, dict) else None
             bundle = make_bundle(
                 case_id=case_id,
@@ -937,6 +990,11 @@ class HubStore:
                 "model": model or "gemini-3.8-flash",
                 "round": round_num,
                 "parent_job_id": parent_job_id,
+                "parent_project": resolved_parent_project,
+                "working_directory": resolved_workdir,
+                "relative_workdir": resolved_rel,
+                "git_branch": git_branch,
+                "workdir_recorded": True,
                 "response_mode": bundle.get("response_mode", "strict_json"),
                 "created_utc": iso_utc(utc_now()),
             }
@@ -1033,11 +1091,22 @@ class HubStore:
             prompts = {}
             synthesis_prompt = ""
 
+        workdir_recorded = bool(state.get("workdir_recorded"))
+        parent_project = str(state.get("parent_project") or "").strip() or (self.workspace_root.name or "workspace")
+        working_directory = state.get("working_directory")
+        relative_workdir = state.get("relative_workdir")
+        git_branch = state.get("git_branch")
+
         return {
             "job_id": bundle["job_id"],
             "case_id": bundle["case_id"],
             "round": round_num,
             "parent_job_id": parent_job_id,
+            "parent_project": parent_project,
+            "working_directory": working_directory,
+            "relative_workdir": relative_workdir,
+            "git_branch": git_branch,
+            "workdir_recorded": workdir_recorded,
             "scenario": scenario_text,
             "existing_context": existing_ctx,
             "response_mode": response_mode,
@@ -1076,6 +1145,10 @@ class HubStore:
                             "case_id": v["case_id"],
                             "round": v.get("round", 1),
                             "parent_job_id": v.get("parent_job_id"),
+                            "parent_project": v.get("parent_project"),
+                            "working_directory": v.get("working_directory"),
+                            "relative_workdir": v.get("relative_workdir"),
+                            "workdir_recorded": v.get("workdir_recorded", False),
                             "scenario_preview": (v.get("scenario") or "")[:140],
                             "role_count": len(v.get("slots", {})),
                             "created_utc": v["created_utc"],
@@ -1217,6 +1290,8 @@ class HubStore:
         prev_case = source_job_id
         prev_scenario = ""
         prev_participants = None
+        inherited_project: Optional[str] = None
+        inherited_workdir: Optional[str] = None
         summary_parts: List[str] = []
 
         found_in_hub = False
@@ -1226,6 +1301,8 @@ class HubStore:
             prev_round = int(src_view.get("round", 1))
             prev_case = str(src_view.get("case_id") or source_job_id)
             prev_scenario = str(src_view.get("scenario") or "")
+            inherited_project = src_view.get("parent_project")
+            inherited_workdir = src_view.get("working_directory")
             summary_parts.append(src_view.get("synthesis_prompt") or prev_scenario)
             if src_view.get("participants"):
                 prev_participants = src_view["participants"]
@@ -1248,6 +1325,7 @@ class HubStore:
                 raise FileNotFoundError(f"Source job '{source_job_id}' not found")
             sup_det = supervisor_query.get_job(source_job_id)
             prev_case = source_job_id
+            inherited_project = sup_det.get("parent_project") or sup_det.get("project_id")
             prev_scenario = str(sup_det.get("goal") or f"Continue work from {source_job_id}")
             summary_parts.append(f"Source Supervisor Job: {source_job_id} (State: {sup_det.get('current_state')}, Gate: {sup_det.get('gate_verdict')})")
             summary_parts.append(f"Original Goal: {prev_scenario}")
@@ -1284,6 +1362,8 @@ class HubStore:
             participants=effective_participants,
             round_num=next_round,
             parent_job_id=source_job_id,
+            parent_project=inherited_project,
+            working_directory=inherited_workdir,
             existing_context=merged_ctx,
             response_mode=response_mode,
         )
@@ -1348,7 +1428,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self._send_security_headers()
+        self._send_security_headers(no_store=True)
         self.end_headers()
         self.wfile.write(data)
 
@@ -1531,6 +1611,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "catalog": self.store.settings.get_agent_catalog()})
             return
 
+        # Discover Latest Models from CLI Harness Configs & WebUI Manifests (file-only, no subprocesses)
+        if path == "/api/catalog/models/discover":
+            try:
+                raw_prov = query.get("provider", [None])[0]
+                prov_filter = None
+                if raw_prov is not None and str(raw_prov).strip():
+                    cand_p = str(raw_prov).strip().lower()
+                    if not re.fullmatch(r"[a-z0-9_.\-]{1,64}", cand_p):
+                        raise ValueError("Invalid provider filter")
+                    prov_filter = cand_p
+                disc = discover_provider_models(include_cli_live=False, include_cdp=False, provider=prov_filter)
+                self._send_json(200, disc)
+            except Exception as e:
+                self._send_json(400, {"error": redact(str(e))})
+            return
+
         # Workspace Context Snapshot (PathGuard-enforced read-only)
         if path == "/api/workspace/context":
             try:
@@ -1562,7 +1658,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         # Active Working Directory
         if path == "/api/workdir":
-            self._send_json(200, {"ok": True, **self.store.settings.get_workdir()})
+            wd_info = self.store.settings.get_workdir()
+            self._send_json(200, {
+                "ok": True,
+                **wd_info,
+                "parent_project": Path(wd_info["workspace_root"]).name or "workspace",
+                "git_branch": _resolve_git_branch(Path(wd_info["working_directory"])),
+            })
             return
 
         # Dashboard Settings
@@ -1657,11 +1759,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_error(404, "File not found")
                 return
             csp_nonce = secrets.token_urlsafe(16)
+            asset_mtimes = [
+                int(p.stat().st_mtime)
+                for p in (STATIC_DIR / "dashboard.css", STATIC_DIR / "dashboard.js")
+                if p.is_file()
+            ]
+            asset_version = str(max(asset_mtimes)) if asset_mtimes else "1"
             raw_html = html_file.read_text(encoding="utf-8")
             rendered = (
                 raw_html
                 .replace("{{CSRF_TOKEN}}", getattr(self, "server_csrf_token", ""))
                 .replace("{{CSP_NONCE}}", csp_nonce)
+                .replace("{{ASSET_VERSION}}", asset_version)
             )
             data = rendered.encode("utf-8")
             self.send_response(200)
@@ -1879,7 +1988,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": redact(str(e))})
             return
 
-        # Probe External MCP Server (e.g. Lnwjud) - locked down to prevent arbitrary command execution
+        # Probe External MCP Server (e.g. filesystem) - locked down to prevent arbitrary command execution
         if path == "/api/mcp/external/probe":
             try:
                 body = self._read_json_body()
@@ -1988,6 +2097,62 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": redact(str(e))})
             return
 
+        # Sync Latest Models from CLI/Manifest + Optional Live CDP Tabs into Catalog
+        if path == "/api/catalog/models/sync":
+            try:
+                body = self._read_json_body()
+                for key in ("include_cli_live", "include_cdp"):
+                    if key in body and type(body[key]) is not bool:
+                        raise ValueError(f"{key} must be a boolean")
+                include_cli_live = body.get("include_cli_live", False)
+                include_cdp = body.get("include_cdp", False)
+                raw_prov = body.get("provider")
+                prov_filter = None
+                if raw_prov is not None and str(raw_prov).strip():
+                    cand_p = str(raw_prov).strip().lower()
+                    if not re.fullmatch(r"[a-z0-9_.\-]{1,64}", cand_p):
+                        raise ValueError("Invalid provider filter")
+                    prov_filter = cand_p
+                raw_port = body.get("cdp_port", 9222)
+                if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+                    raise ValueError("Invalid cdp_port: must be an integer between 1024 and 65535")
+                if not 1024 <= raw_port <= 65535 or raw_port in {8765, 9121, 9122, 19322}:
+                    raise ValueError(f"Disallowed cdp_port: {raw_port}")
+                # Live discovery executes code or changes browser UI outside
+                # the restricted relay. It is not a read-only HTTP operation.
+                if include_cli_live or include_cdp:
+                    self._send_json(403, {"error": "Live model discovery requires an isolated, authorized operator workflow"})
+                    return
+                role = "reviewer" if self._is_valid_reviewer() else "operator"
+                disc = discover_provider_models(
+                    include_cli_live=include_cli_live,
+                    include_cdp=include_cdp,
+                    cdp_port=raw_port,
+                    provider=prov_filter,
+                )
+                synced_providers = [
+                    pid
+                    for pid, st in (disc.get("provider_status") or {}).items()
+                    if isinstance(st, dict)
+                    and not pid.startswith("_")
+                    and (int(st.get("model_count") or 0) > 0 or st.get("status") == "not_installed")
+                ]
+                merged = self.store.settings.merge_discovered_models(
+                    disc["discovered_models"],
+                    synced_at_utc=disc["synced_at_utc"],
+                    role=role,
+                    synced_providers=synced_providers,
+                )
+                self._send_json(200, {
+                    "ok": True,
+                    "catalog": merged["catalog"],
+                    "merge_summary": merged["merge_summary"],
+                    "discovery": disc,
+                })
+            except Exception as e:
+                self._send_json(400, {"error": redact(str(e))})
+            return
+
         # Create/Update/Delete Agent Catalog (Roles, Providers, Models, Team Presets)
         if path == "/api/catalog":
             try:
@@ -2023,16 +2188,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
 
-        match_cat = re.fullmatch(r"/api/catalog/(roles|providers|models|team_presets)/([0-9a-zA-Z_.-]+)", path)
+        match_cat = re.fullmatch(r"/api/catalog/(roles|providers|models|team_presets)/(.+)", path)
         if match_cat:
-            section, item_id = match_cat.group(1), match_cat.group(2)
+            section = match_cat.group(1)
+            item_id = unquote(match_cat.group(2))
+            if ".." in item_id or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.\-/:]{0,63}", item_id):
+                self._send_json(400, {"error": "Invalid catalog entry id"})
+                return
             try:
                 role = "reviewer" if self._is_valid_reviewer() else "operator"
                 catalog = self.store.settings.remove_catalog_entry(section, item_id, role=role)
                 self._send_json(200, {"ok": True, "removed": item_id, "catalog": catalog})
-            except ValueError as e:
+            except (ValueError, KeyError) as e:
                 err_msg = str(e)
-                status = 404 if "not found" in err_msg.lower() else 400
+                status = 404 if isinstance(e, KeyError) or "not found" in err_msg.lower() else 400
                 self._send_json(status, {"error": redact(err_msg)})
             return
 

@@ -491,3 +491,12 @@ release gates. See SECURITY_SETUP.md for breaking migration details.
   dedicated browser acceptance and OS credential isolation. No P0 release.
 - Remote main 1fcd3d3 contains 14-file divergent feature/security change;
   fetched for inspection only, not merged. Integration remains gated.
+
+
+## 2026-12-02 - Integration with main 1fcd3d3
+
+- Integrated the divergent upstream commit into the security branch, resolving three content conflicts without discarding credential, signed grant or static-probe controls.
+- Retained upstream model catalog and workspace UI features but dashboard model sync is static-only; deny live CLI/native CDP HTTP requests. Strict booleans/reserved ports, hard-link and sensitive context paths, opened-file identity checks, and metadata-only Git context.
+- Requeue blocked by durable PROCESS_CLEANUP_UNVERIFIED audit; active cancellation/fence cannot bypass FSM lease checks. Hermes role policy and provider list enforced independently; no real account/model tested.
+- Final selected disjoint groups: 47/47 dashboard and merged security; 91/91 state/worker/authority/Supervisor; 72/72 external MCP/prompt/browser/path/job object/VM fixture; 8/8 CLI/browser integration. Total 218/218, no skips. Earlier failed runs corrected fixture compatibility and the test-runner mock that masked dynamic protected roots. No full-suite, CI, live provider or VM acceptance claim.
+- Windows Sandbox feature Enabled per operator screenshot, but guest result remains PENDING. Production OS isolation, principal/entry-point and browser per-action authorization, legacy process/reconciliation, dedicated browser acceptance and credential ACL/rotation remain gated. Do not merge/release main until acceptance.

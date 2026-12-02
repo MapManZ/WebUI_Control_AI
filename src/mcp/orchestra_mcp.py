@@ -288,7 +288,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_list_external_mcps",
-        "description": "List registered external MCP servers (including Lnwjud preset) from .runtime/mcp_configs/external.json.",
+        "description": "List registered external MCP servers and standard presets (filesystem, cross-context) from .runtime/mcp_configs/external.json.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -296,11 +296,11 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_probe_external_mcp",
-        "description": "Probe an external MCP server (e.g. lnwjud) for executable readiness and optional JSON-RPC handshake.",
+        "description": "Probe an external MCP server (e.g. 'filesystem' or 'cross-context') for executable readiness and optional JSON-RPC handshake.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Registered server name or preset (e.g. 'lnwjud')"},
+                "name": {"type": "string", "description": "Registered server name or preset (e.g. 'filesystem' or 'cross-context')"},
                 "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],

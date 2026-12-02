@@ -231,6 +231,17 @@ class FsmBehaviourTests(unittest.TestCase):
         self.assertEqual(self.env.state("B"), F.QUEUED)
         self.assertEqual(self.env.state("A"), F.PREFLIGHT_PASSED)
 
+    def test_fence_cannot_bypass_active_transition_or_cancel(self):
+        self.env.job("A")
+        lease = self.fsm.acquire_lease("A", "fixture", 60)
+        with self.assertRaises(GuardError):
+            self.fsm.transition("A", F.PREFLIGHT_PASSED, fence=True)
+        with self.assertRaises(GuardError):
+            self.fsm.transition("A", F.CANCELLED, lease_token=lease.token,
+                                lease_generation=lease.generation)
+        self.assertTrue(self.fsm.check_lease("A", lease.token, lease.generation)[0])
+        self.assertEqual(self.env.state("A"), F.LEASED)
+
     def test_contract_payload_immutable_by_trigger(self):
         self.env.job("A")
         with self.assertRaises(sqlite3.DatabaseError):

@@ -87,7 +87,7 @@ class OwnedProcessTests(unittest.TestCase):
             return OwnedWorker([sys.executable, "-c", SCRIPT, str(self.marker)], **kwargs)
 
         with patch("src.workers.cli_harness_worker.probe_harness", return_value=probe) as discovery, \
-                patch("src.workers.cli_harness_worker.OwnedWorker", side_effect=fixture_launch):
+                patch("src.workers.cli_harness_worker._read_hermes_configured_model", return_value="upstage/solar-mini4:free"), patch("src.workers.cli_harness_worker.OwnedWorker", side_effect=fixture_launch):
             self._stop(lambda: worker.start(
                 {"job_id": "SYNTHETIC", "goal": "synthetic test",
                  "allowed_write_paths": [], "timeout_seconds": 25,
@@ -174,3 +174,9 @@ class SupervisorRevocationTests(unittest.TestCase):
             outcome = sup.run_job_attempt("UNVERIFIED", worker, **self._guards("UNVERIFIED"))
         self.assertEqual(outcome.final_state, fsm.PAUSED_NEEDS_RECONCILIATION)
         self.assertEqual(outcome.failure_class, "AMBIGUOUS")
+        from src.state.reconciler import Reconciler
+        with self.assertRaisesRegex(fsm.GuardError, "cleanup unverified"):
+            Reconciler(sup.db, sup.fsm).resolve("UNVERIFIED", "requeue")
+        with self.assertRaisesRegex(fsm.GuardError, "cleanup unverified"):
+            sup.fsm.transition("UNVERIFIED", fsm.QUEUED)
+        self.assertEqual(sup.fsm.state("UNVERIFIED"), fsm.PAUSED_NEEDS_RECONCILIATION)

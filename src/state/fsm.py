@@ -328,6 +328,16 @@ class JobFSM:
                 raise GuardError(f"{job_id}: contract is not APPROVED")
             if to_state == QUEUED and crow["approval_state"] != "APPROVED":
                 raise GuardError(f"{job_id}: contract is not APPROVED")
+            if to_state == QUEUED and c.execute(
+                "SELECT 1 FROM audit_events WHERE job_id=? AND event_type='PROCESS_CLEANUP_UNVERIFIED' LIMIT 1",
+                (job_id,),
+            ).fetchone():
+                raise GuardError("Process cleanup unverified; requeue is forbidden")
+            if from_state in LEASE_HELD_STATES and to_state == CANCELLED:
+                raise GuardError("Active cancellation requires verified process cleanup")
+            if fence and not (to_state == PAUSED_NEEDS_RECONCILIATION or
+                              (to_state == CANCELLED and from_state not in LEASE_HELD_STATES)):
+                raise GuardError("Fence may only quarantine or cancel a non-active job")
             if from_state in LEASE_HELD_STATES and not fence:
                 ok, why = self.check_lease(job_id, token, generation)
                 if not ok:

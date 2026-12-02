@@ -6,7 +6,7 @@ Verifies:
   and bounds clamping (Content-Length, limit, ttl).
 - Finding 3.5: DPAPI encryption, storage in external.json and SQLite, secret redaction (***REDACTED***),
   and preservation of secrets when redacted values are sent back.
-- Finding 3.6: Version pinning and safe defaults for Lnwjud preset.
+- Finding 3.6: Version pinning and safe defaults for standard MCP presets (filesystem & cross-context).
 - Finding 3.12: Packet HMAC-SHA256 signature, tamper rejection, and HubStore conflict protection on submit_reply.
 - Finding 3.14: Elimination of shell=True in doctor.py and installer.py.
 """
@@ -125,32 +125,40 @@ class TestFinding35DPAPIAndSecretRedaction(unittest.TestCase):
                 store.close()
 
 
-class TestFinding36LnwjudPresetHardening(unittest.TestCase):
-    """Verify Lnwjud MCP preset version pinning and default disabled status."""
+class TestFinding36StandardMCPPresetHardening(unittest.TestCase):
+    """Verify standard MCP presets are pinned, disabled by default, and free of legacy lnwjud branding."""
 
-    def test_lnwjud_preset_is_pinned_and_disabled(self) -> None:
-        preset = BUILTIN_PRESETS.get("lnwjud")
-        self.assertIsNotNone(preset)
-        self.assertFalse(preset["enabled"])
-        self.assertIn("@engasnm111/lnwjud@1.0.0", preset["args"])
-        self.assertIn("--no-install", preset["args"])
-        self.assertNotIn("-y", preset["args"])
+    def test_standard_presets_are_pinned_and_disabled(self) -> None:
+        self.assertNotIn("lnwjud", BUILTIN_PRESETS)
 
-    def test_lnwjud_dashboard_ui_script_and_html_are_pinned(self) -> None:
-        # Verify dashboard.js does not contain unpinned lnwjud args and sets enabled=false
+        fs_preset = BUILTIN_PRESETS.get("filesystem")
+        self.assertIsNotNone(fs_preset)
+        self.assertFalse(fs_preset["enabled"])
+        self.assertIn("@modelcontextprotocol/server-filesystem@2025.3.28", fs_preset["args"])
+        self.assertIn("--no-install", fs_preset["args"])
+        self.assertNotIn("-y", fs_preset["args"])
+
+        cc_preset = BUILTIN_PRESETS.get("cross-context")
+        self.assertIsNotNone(cc_preset)
+        self.assertFalse(cc_preset["enabled"])
+        self.assertEqual(cc_preset["command"], "py")
+        self.assertEqual(cc_preset["args"], ["-3.14", "-m", "extensions.cross_context.cross_context_mcp"])
+
+    def test_standard_mcp_dashboard_ui_script_and_html_are_pinned(self) -> None:
+        # Verify dashboard.js pins filesystem MCP example, defaults enabled=false, and contains no lnwjud references
         js_file = REPO_ROOT / "src" / "webui" / "static" / "dashboard.js"
         self.assertTrue(js_file.is_file())
         js_content = js_file.read_text(encoding="utf-8")
-        self.assertNotIn("-y @engasnm111/lnwjud", js_content)
-        self.assertIn("--no-install @engasnm111/lnwjud@1.0.0", js_content)
+        self.assertNotIn("lnwjud", js_content.lower())
+        self.assertIn("--no-install @modelcontextprotocol/server-filesystem@2025.3.28", js_content)
         self.assertIn('document.getElementById("mcp-server-enabled").value = "false";', js_content)
 
-        # Verify dashboard.html also does not contain unpinned lnwjud args
+        # Verify dashboard.html also pins filesystem MCP example and contains no lnwjud references
         html_file = REPO_ROOT / "src" / "webui" / "static" / "dashboard.html"
         self.assertTrue(html_file.is_file())
         html_content = html_file.read_text(encoding="utf-8")
-        self.assertNotIn("-y @engasnm111/lnwjud", html_content)
-        self.assertIn("--no-install @engasnm111/lnwjud@1.0.0", html_content)
+        self.assertNotIn("lnwjud", html_content.lower())
+        self.assertIn("--no-install @modelcontextprotocol/server-filesystem@2025.3.28", html_content)
 
 
 class TestFinding312PacketHMACAndSubmitConflict(unittest.TestCase):

@@ -1302,7 +1302,7 @@ class CLIHarnessWorker(WorkerAdapter):
             model_id_map = (harness_cfg or {}).get("model_id_map") or {}
             map_keys_lower = {str(k).strip().lower() for k in model_id_map.keys()} if isinstance(model_id_map, dict) else set()
             if (
-                req_canon not in supported_lower
+                (harness_name != 'hermes' and req_canon not in supported_lower)
                 or model_provider_id.lower() not in supported_lower
                 or (map_keys_lower and req_canon not in map_keys_lower)
             ):

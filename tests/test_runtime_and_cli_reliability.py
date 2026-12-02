@@ -419,6 +419,11 @@ def _signed_fixture_args(server, arguments):
 
 
 class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
+    def setUp(self):
+        provider = patch.object(chw, "_read_hermes_configured_model", return_value="upstage/solar-mini4:free")
+        provider.start()
+        self.addCleanup(provider.stop)
+
     def _spawn_sleep_command(self, code: str) -> list[str]:
         return [sys.executable, "-c", code]
 
@@ -564,7 +569,7 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
 
             try:
                 with patch.object(chw, "probe_harness", return_value=probe_ok), \
-                     patch.object(chw, "OwnedWorker", side_effect=synthetic_worker):
+                     patch.object(chw, "_read_hermes_configured_model", return_value="upstage/solar-mini4:free"), patch.object(chw, "OwnedWorker", side_effect=synthetic_worker):
                     out = server._call_tool(
                         "orchestra_run_job",
 _signed_fixture_args(server,                         {

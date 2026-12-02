@@ -260,6 +260,7 @@ const tabsData = [
 
 const createdTabs = new Map();
 const attached = [];
+let debuggerEvent;
 const sandbox = {{
   URL, Set, Number, String, Boolean, Error, Promise, Math, Date, JSON, console,
   setTimeout, clearTimeout,
@@ -267,8 +268,17 @@ const sandbox = {{
   chrome: {{
     debugger: {{
       onDetach: {{ addListener: () => {{}} }},
+      onEvent: {{ addListener: (fn) => {{ debuggerEvent=fn; }} }},
       attach: async (target) => {{ attached.push(target.tabId); }},
-      sendCommand: async (_target, method) => ({{ okMethod: method }})
+      sendCommand: async (target, method, params) => {{
+        if (method === "Runtime.enable") {{
+          debuggerEvent(target,"Runtime.executionContextCreated",{{context:{{id:1, uniqueId:"ctx-fixture",auxData:{{isDefault:true,frameId:"main"}}}}}});
+          return {{}};
+        }}
+        if (method === "Page.getFrameTree") return {{frameTree:{{frame:{{id:"main",url:tabsData[0].url,loaderId:"loader-fixture"}}}}}};
+        assert.equal(params.uniqueContextId,"ctx-fixture");
+        return {{okMethod:method}};
+      }}
     }},
     tabs: {{
       onRemoved: {{ addListener: () => {{}} }},
@@ -321,7 +331,7 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS))}, "utf8"), sandbo
     await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Orchestra.action", params }}), /restricted/);
   }}
   assert.deepEqual(attached, []);
-  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Orchestra.action", params: {{name:"snapshot",args:{{}}}} }});
+  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", bindingId: "a".repeat(48), method: "Orchestra.action", params: {{name:"snapshot",args:{{}}}} }});
   assert.equal(okRes.result.okMethod, "Runtime.evaluate");
   console.log("EXTENSION_SANDBOX_OK");
 }})().catch((err) => {{
@@ -381,7 +391,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                 for bad_timeout in ("NaN", "inf", "-inf"):
                     req = urllib.request.Request(
                         f"{base}/api/mcp/external/probe",
-                        data=json.dumps({"name": "lnwjud", "timeout": bad_timeout}).encode("utf-8"),
+                        data=json.dumps({"name": "filesystem", "timeout": bad_timeout}).encode("utf-8"),
                         headers={
                             "Content-Type": "application/json",
                             **auth(srv),
@@ -522,6 +532,134 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
     def test_dashboard_js_escapes_single_quote(self) -> None:
         src = DASHBOARD_JS.read_text(encoding="utf-8")
         self.assertIn(".replace(/'/g, \"&#39;\")", src)
+
+    def test_model_sync_csrf_cdp_port_and_catalog_traversal_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            srv = DashboardServer(
+                port=0,
+                storage_dir=root / "hub",
+                workspace_root=REPO_ROOT,
+                external_mcp_path=root / "external.json",
+                settings_db_path=root / "settings.db",
+                supervisor_runtime_root=root,
+            )
+            srv.start_background()
+            try:
+                base = f"http://127.0.0.1:{srv.port}"
+                # Missing CSRF rejected with 403
+                req_no_csrf = urllib.request.Request(
+                    f"{base}/api/catalog/models/sync",
+                    data=json.dumps({"include_cdp": False}).encode("utf-8"),
+                    headers={**auth(srv), "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_csrf:
+                    urllib.request.urlopen(req_no_csrf, timeout=3.0)
+                self.assertEqual(ctx_csrf.exception.code, 403)
+
+                # Disallowed cdp_port values rejected with 400
+                for bad_port in (9121, 80, 70000, True):
+                    req_bad_port = urllib.request.Request(
+                        f"{base}/api/catalog/models/sync",
+                        data=json.dumps({"include_cdp": True, "cdp_port": bad_port}).encode("utf-8"),
+                        headers={**auth(srv),
+                            "Content-Type": "application/json",
+                            "X-Orchestra-CSRF": srv.csrf_token,
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_port:
+                        urllib.request.urlopen(req_bad_port, timeout=3.0)
+                    self.assertEqual(ctx_port.exception.code, 400, f"Expected 400 for cdp_port={bad_port!r}")
+
+                # Traversal sequences rejected in catalog upsert and DELETE
+                req_trav = urllib.request.Request(
+                    f"{base}/api/catalog",
+                    data=json.dumps({
+                        "action": "upsert",
+                        "section": "models",
+                        "entry": {"id": "bad/../id", "name": "Bad", "provider": "chatgpt"},
+                    }).encode("utf-8"),
+                    headers={**auth(srv),
+                        "Content-Type": "application/json",
+                        "X-Orchestra-CSRF": srv.csrf_token,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                    urllib.request.urlopen(req_trav, timeout=3.0)
+                self.assertEqual(ctx_trav.exception.code, 400)
+
+                req_del_trav = urllib.request.Request(
+                    f"{base}/api/catalog/models/bad..id",
+                    headers={**auth(srv), "X-Orchestra-CSRF": srv.csrf_token},
+                    method="DELETE",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_del:
+                    urllib.request.urlopen(req_del_trav, timeout=3.0)
+                self.assertEqual(ctx_del.exception.code, 400)
+
+                # S3: GET /api/catalog/models/discover must ignore include_cli_live and validate provider
+                with mock.patch("src.workers.webui_cdp_worker._discover_live_cli_models") as mock_cli_probe:
+                    with urllib.request.urlopen(authenticated_request(f"{base}/api/catalog/models/discover?include_cli_live=1", srv), timeout=3.0) as r:
+                        disc = json.loads(r.read().decode("utf-8"))
+                    self.assertFalse(disc.get("include_cli_live", False))
+                    mock_cli_probe.assert_not_called()
+
+                for bad_prov in ("../etc", "bad$prov", "a" * 80):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_dp:
+                        urllib.request.urlopen(authenticated_request(f"{base}/api/catalog/models/discover?provider={bad_prov}", srv), timeout=3.0)
+                    self.assertEqual(ctx_dp.exception.code, 400)
+
+                    req_sp = urllib.request.Request(
+                        f"{base}/api/catalog/models/sync",
+                        data=json.dumps({"include_cli_live": False, "include_cdp": False, "provider": bad_prov}).encode("utf-8"),
+                        headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_sp:
+                        urllib.request.urlopen(req_sp, timeout=3.0)
+                    self.assertEqual(ctx_sp.exception.code, 400)
+            finally:
+                srv.shutdown()
+
+    def test_cdp_model_discovery_strict_url_guards_and_no_personal_paths(self) -> None:
+        # S4: Ensure no personal host paths exist in webui_cdp_worker.py
+        worker_src = (REPO_ROOT / "src" / "workers" / "webui_cdp_worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("O:\\AI_Workspace\\Hermes", worker_src)
+        self.assertNotIn("C:\\Users\\Mapman", worker_src)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("Node.js unavailable")
+
+        cjs_path = REPO_ROOT / "src" / "workers" / "cdp_model_discovery.cjs"
+        script = f"""
+const assert = require("node:assert/strict");
+const mod = require({json.dumps(str(cjs_path))});
+
+// S1: Exact tab origin host & https matching (reject prefix spoofing)
+assert.equal(mod.isMatchingAllowedTabUrl("https://claude.ai/chat/123", ["https://claude.ai/"]), true);
+assert.equal(mod.isMatchingAllowedTabUrl("https://chatgpt.com/c/abc", ["https://chatgpt.com/"]), true);
+assert.equal(mod.isMatchingAllowedTabUrl("https://claude.ai.evil.com/chat", ["https://claude.ai/"]), false);
+assert.equal(mod.isMatchingAllowedTabUrl("https://chatgpt.com.attacker.org/", ["https://chatgpt.com/"]), false);
+assert.equal(mod.isMatchingAllowedTabUrl("http://claude.ai/chat", ["https://claude.ai/"]), false);
+assert.equal(mod.isMatchingAllowedTabUrl("https://evil.com/", ["https://claude.ai/"]), false);
+
+// S2: Strict loopback WebSocket URL validation (reject userinfo bypass & port mismatch)
+assert.equal(mod.isAllowedLoopbackWsUrl("ws://127.0.0.1:9222/devtools/page/1", 9222), true);
+assert.equal(mod.isAllowedLoopbackWsUrl("ws://localhost:9222/devtools/page/1", 9222), true);
+assert.equal(mod.isAllowedLoopbackWsUrl("ws://127.0.0.1:9222@evil.com/devtools", 9222), false);
+assert.equal(mod.isAllowedLoopbackWsUrl("ws://127.0.0.1:9121/devtools/page/1", 9222), false);
+assert.equal(mod.isAllowedLoopbackWsUrl("wss://127.0.0.1:9222/devtools/page/1", 9222), false);
+assert.equal(mod.isAllowedLoopbackWsUrl("ws://127.0.0.1.evil.com:9222/devtools", 9222), false);
+
+console.log("CDP_DISCOVERY_SECURITY_OK");
+"""
+        proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("CDP_DISCOVERY_SECURITY_OK", proc.stdout)
 
 
 if __name__ == "__main__":

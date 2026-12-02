@@ -268,3 +268,14 @@ executable still runs with its host OS permissions. Live provider/account
 acceptance, independent OS isolation, DLP and LLM injection testing remain
 release gates. Never expose these control-plane services to untrusted networks
 or agents.
+
+
+## Integration security constraints (2026-12-02)
+
+Dashboard catalog synchronization is config/manifest-only. HTTP live CLI or native CDP discovery requests return 403; discovery flags must be actual JSON booleans. Reserved service ports remain denied. The upstream live-discovery helpers are not an authorized isolated backend. Do not enable them through the dashboard until the execution policy and dedicated browser/OS acceptance gates are met.
+
+Workspace context excludes sensitive directories, databases, keys, reparse points, nonregular files and multiple hard links. Explicit attachments recheck the opened file identity. Git context includes metadata/log only, not status/filter execution, and uses a control-plane-filtered environment. This is defense in depth, not an OS ACL or complete DLP boundary. Attach only reviewed non-sensitive files.
+
+FSM fencing is limited to reconciliation or non-active cancellation. Active leases cannot be marked CANCELLED by a transition alone; jobs with an unverified cleanup audit event cannot be requeued. Operator recovery requires independent verification and a separate reviewed recovery workflow.
+
+The Hermes global worker-role model policy and concrete provider allowlist are checked separately. A concrete model must be on the configured provider allowlist; a catalog listing is not execution authorization. Live profile/model identity remains unverified.
