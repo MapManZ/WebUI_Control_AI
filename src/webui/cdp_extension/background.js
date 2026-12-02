@@ -1,5 +1,5 @@
 /* Zero-Restart MV3 Bridge Extension for WebUI Control AI. */
-const AUTH_PROTOCOL = "orchestra-cdp-v1";
+const AUTH_PROTOCOL = "orchestra-cdp-v2";
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 const KEEPALIVE_ALARM = "webui_cdp_keepalive";
 const ALLOWED_WEBUI_HOSTS = new Set([
@@ -30,30 +30,100 @@ let configGeneration = 0;
 let reconnectTimer = null;
 let reconnectDelayMs = 2000;
 const attachedTabs = new Set();
+const runtimeContexts = new Map();
+const documentBindings = new Map();
+const MAX_DOCUMENT_BINDINGS = 256;
+
+function invalidateTab(tabId) {
+  attachedTabs.delete(tabId);
+  runtimeContexts.delete(tabId);
+  const binding = documentBindings.get(tabId);
+  if (binding) binding.invalid = true;
+}
 
 chrome.debugger.onDetach.addListener((source) => {
-  if (source && typeof source.tabId === "number") {
-    attachedTabs.delete(source.tabId);
+  if (source && typeof source.tabId === "number" && !source.sessionId) {
+    invalidateTab(source.tabId);
   }
 });
+chrome.tabs.onRemoved.addListener(invalidateTab);
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  attachedTabs.delete(tabId);
+// Only root debuggee events, not child protocol sessions or arbitrary page
+// values. Numeric context ids alone are unsafe across renderer changes.
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (!source || source.sessionId || !runtimeContexts.has(source.tabId)) return;
+  const contexts = runtimeContexts.get(source.tabId);
+  if (method === "Runtime.executionContextCreated") {
+    const c = params && params.context;
+    if (c && c.auxData && c.auxData.isDefault === true &&
+        typeof c.auxData.frameId === "string" && typeof c.uniqueId === "string" && c.uniqueId) {
+      if (!contexts.has(c.auxData.frameId) && contexts.size >= 256) {
+        // A page creating excessive frames must not grow extension state forever.
+        runtimeContexts.delete(source.tabId);
+        const bound = documentBindings.get(source.tabId);
+        if (bound) bound.invalid = true;
+        return;
+      }
+      contexts.set(c.auxData.frameId, { id: c.id, uniqueId: c.uniqueId });
+    }
+  } else if (method === "Runtime.executionContextDestroyed") {
+    for (const [frameId, c] of contexts) {
+      if (c.uniqueId === params.executionContextUniqueId ||
+          c.id === params.executionContextId) contexts.delete(frameId);
+    }
+  } else if (method === "Runtime.executionContextsCleared") {
+    contexts.clear();
+  }
 });
 
 async function ensureAttached(tabId) {
   if (attachedTabs.has(tabId)) return;
+  // Never treat someone else's debugger attachment as our own session.
+  await chrome.debugger.attach({ tabId }, "1.3");
+  attachedTabs.add(tabId);
+  runtimeContexts.set(tabId, new Map());
   try {
-    await chrome.debugger.attach({ tabId }, "1.3");
-    attachedTabs.add(tabId);
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable", {});
   } catch (err) {
-    const msg = String((err && err.message) || err || "");
-    if (msg.toLowerCase().includes("already attached")) {
-      attachedTabs.add(tabId);
-      return;
-    }
+    invalidateTab(tabId);
+    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
     throw err;
   }
+}
+
+async function bindDocument(tabId, bindingId, expectedUrl) {
+  if (typeof bindingId !== "string" || !/^[a-f0-9]{48}$/.test(bindingId)) {
+    throw new Error("Missing trusted relay document binding");
+  }
+  const previous = documentBindings.get(tabId);
+  if (!previous && documentBindings.size >= MAX_DOCUMENT_BINDINGS) {
+    throw new Error("Browser document binding budget exceeded");
+  }
+  if (previous && previous.bindingId === bindingId && previous.invalid) {
+    throw new Error("Browser document binding invalidated");
+  }
+  await ensureAttached(tabId);
+  const tree = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree", {});
+  const frame = tree && tree.frameTree && tree.frameTree.frame;
+  const contexts = runtimeContexts.get(tabId);
+  const context = frame && contexts && contexts.get(frame.id);
+  if (!frame || frame.url !== expectedUrl || !frame.loaderId || !context) {
+    if (previous && previous.bindingId === bindingId) previous.invalid = true;
+    throw new Error("Browser main document identity unavailable or changed");
+  }
+  if (previous && previous.bindingId === bindingId) {
+    if (previous.invalid || previous.uniqueId !== context.uniqueId ||
+        previous.frameId !== frame.id || previous.loaderId !== frame.loaderId ||
+        previous.url !== expectedUrl) {
+      previous.invalid = true;
+      throw new Error("Browser document changed within bound session");
+    }
+    return previous;
+  }
+  const bound = { bindingId, frameId: frame.id, loaderId: frame.loaderId,
+                  uniqueId: context.uniqueId, url: expectedUrl, invalid: false };
+  documentBindings.set(tabId, bound);
+  return bound;
 }
 
 async function waitForTabComplete(tabId, timeoutMs = 4000) {
@@ -131,12 +201,19 @@ async function handleAction(action, payload) {
         Object.keys(params).length !== 2 || typeof params.name !== "string" ||
         !Object.hasOwn(params, "args")) throw new Error("Invalid restricted browser action");
     const command = globalThis.OrchestraBrowserActions.build(params.name, params.args, tab.url);
-    await ensureAttached(tabId);
+    const bound = await bindDocument(tabId, payload.bindingId, tab.url);
     const current = await chrome.tabs.get(tabId);
-    if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url)) {
+    if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url) ||
+        bound.invalid || !attachedTabs.has(tabId)) {
+      bound.invalid = true;
       throw new Error("Browser target changed before CDP operation");
     }
-    const result = await chrome.debugger.sendCommand({ tabId }, command.method, command.params);
+    // CDP's system-unique context id prevents evaluation in a reused numeric
+    // context, even if navigation happens after the last URL/frame check.
+    const scoped = command.method === "Runtime.evaluate"
+      ? {...command.params, uniqueContextId: bound.uniqueId}
+      : command.params;
+    const result = await chrome.debugger.sendCommand({ tabId }, command.method, scoped);
     return { result: result || {} };
   }
 

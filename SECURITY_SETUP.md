@@ -134,10 +134,16 @@ request. Do not change any other argument or reuse the grant. Tokens expire
 after 120 seconds by default (maximum 300). The runtime path must match the
 server's Supervisor runtime. The grant binds the action, runtime, argument
 digest, epoch and nonce; the SQLite ledger records one-time consumption.
-MCP jobs recheck the consumed grant and current lease after preflight, before
-live CLI version probes and before CLI/Node process creation. A revoked or
-expired grant at those boundaries causes a policy block, not automatic retry.
-These checks do not make subprocess creation atomic with revocation.
+MCP jobs recheck the consumed grant and lease after preflight. Grant-gated
+CLI discovery is static. On Windows, CLI, Node and independent QA subprocesses
+use a trusted bootstrap that waits for owned Job Object assignment before
+releasing the executable. Release is serialized with the policy epoch and
+lease/cancellation checks. During execution, the control plane monitors
+revocation and scoped cancellation. Each new subprocess (including QA)
+requires a current unexpired grant; long jobs can therefore block at QA
+rather than dispatch under expired authority. Final ACCEPTED publication is
+serialized with the running policy epoch and job state. This is not a
+transaction with remote provider side effects.
 
 Agent-facing orchestra_probe_cli and orchestra_doctor are now static discovery
 only. CLI availability means executable presence; ready is null and version is
@@ -156,13 +162,16 @@ Trusted local native CDP workflows remain separate.
 
 Stop prevents future grant-gated MCP dispatch and invalidates outstanding grants
 in the matching runtime. Resume requires newly issued grants. Grant-gated
-external proxy exchanges now observe epoch revocation and terminate their
-owned Windows process job. Already dispatched CLI/Node worker operations
-are not covered by that active cancellation path. Supervisor cancel_job
-refuses to report CANCELLED for an active lease or unresolved reconciliation
-state until process cleanup can be verified. The lease is retained and a
-CANCELLATION_DEFERRED audit event is recorded; queued cancellation remains
-available. This is fail-closed status handling, not active-process cancellation.
+external proxy exchanges and MCP CLI/Node/QA subprocesses observe epoch
+revocation and terminate their owned Windows process jobs. Supervisor
+cancel_job persists a CANCELLATION_REQUESTED audit event bound to the job
+and current lease generation and still reports cancellation deferred while
+a live lease exists. The guarded worker monitors that request; verified
+local cleanup results in a non-retryable policy block, not a claim that
+remote browser effects were undone. Unverified owned-process cleanup
+pauses for reconciliation. Queued cancellation remains available.
+Trusted-local, unowned legacy paths are not covered by the same process
+lifetime proof. This mechanism is not an OS identity boundary.
 Protect the ledger and signing
 key by OS access control; same-user compromise is not contained by HMAC.
 Mock/manual packet workflows remain available. Other local entry points
@@ -201,7 +210,17 @@ the dashboard/clients with the matching credentials.
 
 ## Restricted extension relay actions
 
-Reload extension version 1.2.0 and update worker and relay together. The
+Reload extension version 1.3.0 and update worker and relay together.
+Protocol orchestra-cdp-v2 is required; v1 is rejected. Authenticated HTTP
+discovery also requires document_binding=cdp_unique_context_v1.
+The relay supplies a random owner binding and invalidates it on extension
+reconnect. The extension pins the main-frame loader and system-unique CDP
+execution context on the first restricted operation; subsequent operations
+reject a changed document or detached debugger, including same-URL reload.
+Runtime.evaluate uses uniqueContextId rather than a reusable numeric context
+id. Unsupported browsers fail closed; test with a dedicated browser profile.
+The binding starts at the first action, not at earlier tab discovery, and
+does not independently authorize each browser action. The
 authenticated relay exposes only Orchestra.action with fixed typed commands
 for composer, reply, supported model selection and tab activation. The
 extension owns the JavaScript templates and provider selectors. It does not
@@ -214,8 +233,10 @@ action API. Actual provider DOM compatibility has not yet been accepted.
 ## OS isolation acceptance fixture (not a production sandbox)
 
 Windows Sandbox is a candidate for the offline pilot. The current host has
-WindowsSandbox.exe but feature availability could not be verified from the
-non-elevated tool session. No feature or OS account was modified.
+WindowsSandbox.exe. The operator reported the feature Enabled in an
+elevated PowerShell session on 2026-12-02. The generated offline fixture
+still has no bounded guest result; actual VM acceptance is pending.
+No feature or OS account was modified.
 
     py -3.14 -m src.sandbox.windows_isolation_probe
 
@@ -240,8 +261,9 @@ https://learn.microsoft.com/en-us/windows/security/application-security/applicat
 
 Action grants cover active MCP job dispatch and external proxy tool calls,
 not every sensitive operation or browser sub-action. Operator and reviewer credentials still need OS identity
-separation. Native CDP is trusted-local only. URL rechecks reduce navigation
-races but do not make an atomic browser transaction. An approved external
+separation. Native CDP is trusted-local only. URL, frame loader and unique
+execution-context checks reduce wrong-document execution risks but do not
+make an atomic browser transaction or prove live provider compatibility. An approved external
 executable still runs with its host OS permissions. Live provider/account
 acceptance, independent OS isolation, DLP and LLM injection testing remain
 release gates. Never expose these control-plane services to untrusted networks

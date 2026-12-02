@@ -368,13 +368,13 @@ class CDP {
   }
 
   async open() {
-    this.ws = this.workerToken ? new WebSocket(this.url, ["orchestra-cdp-v1", "auth." + this.workerToken]) : new WebSocket(this.url);
+    this.ws = this.workerToken ? new WebSocket(this.url, ["orchestra-cdp-v2", "auth." + this.workerToken]) : new WebSocket(this.url);
     const w = this.ws;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 5000);
       w.addEventListener("open", () => {
         clearTimeout(timer);
-        if (this.workerToken && w.protocol !== "orchestra-cdp-v1") {
+        if (this.workerToken && w.protocol !== "orchestra-cdp-v2") {
           w.close();
           reject(new Error("Authenticated CDP protocol required"));
           return;
@@ -554,7 +554,8 @@ async function run(rawArgs) {
       const response = await fetch("http://127.0.0.1:" + port + "/json/version",
                                    { signal: ctrlVersion.signal, redirect: "error" });
       const version = response.ok ? await response.json() : {};
-      if (version.mode !== "extension_relay" || version.authentication_required !== true) {
+      if (version.mode !== "extension_relay" || version.authentication_required !== true ||
+          version.document_binding !== "cdp_unique_context_v1") {
         fail("Authenticated relay endpoint required", "BROWSER_UNAVAILABLE");
       }
     } finally {

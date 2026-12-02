@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.qa.runner import SAFE_ENV_KEYS
+from src.sandbox.owned_worker import CleanupUnverified, run_owned_worker
 from src.workers.base import (
     WorkerAdapter,
     WorkerResult,
@@ -380,7 +381,9 @@ def probe_webui_targets(manifest_path: str | Path, cdp_port: int = 9222) -> Dict
     extension_connected = version_info.get("extension_connected")
     endpoint = f"http://127.0.0.1:{cdp_port}/json/list"
     try:
-        if cdp_mode == "extension_relay" and (not version_info.get("authentication_required") or not _cdp_worker_token(cdp_port)):
+        if cdp_mode == "extension_relay" and (version_info.get("authentication_required") is not True
+                or version_info.get("document_binding") != "cdp_unique_context_v1"
+                or not _cdp_worker_token(cdp_port)):
             raise PermissionError("Authenticated relay configuration required")
         if _cdp_worker_token(cdp_port) and cdp_mode != "extension_relay":
             raise PermissionError("Configured relay endpoint did not identify as an authenticated relay")
@@ -695,14 +698,18 @@ class WebUICDPWorker(WorkerAdapter):
         if dispatch_guard is not None:
             dispatch_guard()
         try:
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-                env=_cdp_process_env(cdp_port),
-                timeout=cdp_deadline + 10,
-            )
+            dispatch_scope = kwargs.get("dispatch_scope")
+            if dispatch_scope is not None:
+                running_guard = kwargs.get("running_guard")
+                if running_guard is None:
+                    raise PermissionError("Missing running authorization guard")
+                res = run_owned_worker(cmd, cwd=str(REPO_ROOT), env=_cdp_process_env(cdp_port),
+                    timeout=cdp_deadline + 10, dispatch_scope=dispatch_scope, running_guard=running_guard)
+            else:
+                res = subprocess.run(
+                    cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                    env=_cdp_process_env(cdp_port), timeout=cdp_deadline + 10,
+                )
             duration_ms = int((time.time() - start_time) * 1000)
 
             if res.returncode == 0:
@@ -895,6 +902,9 @@ class WebUICDPWorker(WorkerAdapter):
                     "execution_log_path": log_path,
                 },
             )
+        except (PermissionError, CleanupUnverified):
+            # A revoked job must not become a manual packet fallback.
+            raise
         except subprocess.TimeoutExpired as e:
             duration_ms = int((time.time() - start_time) * 1000)
             log_path = _append_execution_log(

@@ -23,7 +23,7 @@ let port;
 const pending = [];
 async function socket(path,token,origin) {
   const ws = new WebSocket('ws://127.0.0.1:'+port+path,{
-    protocols:['orchestra-cdp-v1','auth.'+token],headers:origin?{Origin:origin}:{}
+    protocols:['orchestra-cdp-v2','auth.'+token],headers:origin?{Origin:origin}:{}
   });
   connections.push(ws);
   await new Promise((resolve,reject)=>{
@@ -63,6 +63,7 @@ function close(ws) {
   const b=await socket('/devtools/page/17','w'.repeat(43));
   const first=call(a,1);
   const req=await take();
+  assert.match(req.payload.bindingId,/^[a-f0-9]{48}$/);
   assert.match((await call(b,2)).error.message,/active owner/);
   assert.match((await call(a,3)).error.message,/active owner/);
   assert.equal(pending.length,0);
@@ -72,16 +73,23 @@ function close(ws) {
   assert.match((await call(b,4)).error.message,/active owner/);
   const inflight=call(a,5).catch(()=>null);
   const req2=await take();
+  assert.equal(req2.payload.bindingId,req.payload.bindingId);
   await close(a);
   assert.match((await call(b,6)).error.message,/active owner/);
   bridge.send(JSON.stringify({reqId:req2.reqId,ok:true,data:{result:{ok:true}}}));
   await delay(50);
   const next=call(b,7);
   const req3=await take();
+  assert.notEqual(req3.payload.bindingId,req.payload.bindingId);
   bridge.send(JSON.stringify({reqId:req3.reqId,ok:true,data:{result:{ok:true}}}));
   assert.equal((await next).result.ok,true);
   await inflight;
-  await close(b);await close(bridge);
+  await close(bridge);
+  const bridge2=await socket('/__extension_bridge','b'.repeat(43),'chrome-extension://'+'a'.repeat(32));
+  bridge2.addEventListener('message',ev=>pending.push(JSON.parse(ev.data)));
+  assert.match((await call(b,8)).error.message,/invalidated by extension reconnect/);
+  assert.equal(pending.length,0);
+  await close(b);await close(bridge2);
   srv.close();
   console.log('RELAY_OWNERSHIP_OK');
 })().catch(e=>{console.error(e);for(const ws of connections)ws.close();srv.close();process.exit(1);});

@@ -558,12 +558,13 @@ class TestP1CLIReliabilityAndTimeouts(unittest.TestCase):
                 server = OrchestraMCPServer(hub_store_dir=root / "hub")
             sb_dir = REPO_ROOT / ".runtime" / "sandboxes" / f"test_ro_{int(time.time() * 1000)}"
             probe_ok = {"available": True, "executable": sys.executable, "version": "test-1.0", "is_cmd_wrapper": False}
-            mock_proc = MagicMock(pid=12345, returncode=0)
-            mock_proc.communicate.return_value = ("READY\n", "")
+            from src.sandbox.owned_worker import OwnedWorker
+            def synthetic_worker(cmd, **kw):
+                return OwnedWorker([sys.executable, "-c", "print('READY')"], **kw)
 
             try:
                 with patch.object(chw, "probe_harness", return_value=probe_ok), \
-                     patch.object(chw.subprocess, "Popen", return_value=mock_proc):
+                     patch.object(chw, "OwnedWorker", side_effect=synthetic_worker):
                     out = server._call_tool(
                         "orchestra_run_job",
 _signed_fixture_args(server,                         {
@@ -1067,7 +1068,7 @@ _signed_fixture_args(server,                             {
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
                 f"Origin: chrome-extension://{relay_env['ORCHESTRA_CDP_EXTENSION_ID']}\r\n"
-                f"Sec-WebSocket-Protocol: orchestra-cdp-v1, auth.{relay_env['ORCHESTRA_CDP_BRIDGE_TOKEN']}\r\n"
+                f"Sec-WebSocket-Protocol: orchestra-cdp-v2, auth.{relay_env['ORCHESTRA_CDP_BRIDGE_TOKEN']}\r\n"
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             ).encode("ascii")
             ext_sock.sendall(handshake_req)

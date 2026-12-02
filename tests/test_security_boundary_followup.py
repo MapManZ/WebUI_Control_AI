@@ -151,7 +151,7 @@ function request(port) {
 (async () => {
   await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
   const port = srv.address().port;
-  bridge = new WebSocket('ws://127.0.0.1:' + port + '/__extension_bridge', {protocols:['orchestra-cdp-v1','auth.'+'b'.repeat(43)],headers:{Origin:'chrome-extension://'+'a'.repeat(32)}});
+  bridge = new WebSocket('ws://127.0.0.1:' + port + '/__extension_bridge', {protocols:['orchestra-cdp-v2','auth.'+'b'.repeat(43)],headers:{Origin:'chrome-extension://'+'a'.repeat(32)}});
   await new Promise((resolve, reject) => {
     bridge.addEventListener('open', resolve, {once: true});
     bridge.addEventListener('error', reject, {once: true});

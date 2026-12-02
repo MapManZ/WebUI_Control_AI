@@ -888,7 +888,7 @@ class OrchestraMCPServer:
             active = wtype in (*_SAFE_CLI_HARNESSES, "cli_harness", "webui_cdp")
             args = dict(args)
             grant = args.pop("action_grant", None)
-            dispatch_guard = None
+            dispatch_guard = dispatch_scope = running_guard = running_scope = None
             if active and args.get("require_human_approval") is not True:
                 if not self._allow_active_execution:
                     raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
@@ -896,6 +896,12 @@ class OrchestraMCPServer:
                 receipt = action_policy.consume("orchestra_run_job", args, grant)
                 def dispatch_guard():
                     action_policy.check_current(receipt)
+                def dispatch_scope():
+                    return action_policy.dispatch_scope(receipt)
+                def running_guard():
+                    action_policy.check_running(receipt)
+                def running_scope():
+                    return action_policy.running_scope(receipt)
             raw_job_id = args.get("job_id")
             if raw_job_id is None:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -1239,6 +1245,9 @@ class OrchestraMCPServer:
                     worker,
                     source_root=str(sandbox_path) if has_staged else None,
                     dispatch_guard=dispatch_guard,
+                    dispatch_scope=dispatch_scope,
+                    running_guard=running_guard,
+                    running_scope=running_scope,
                 )
 
                 wr_data: Dict[str, Any] = {}

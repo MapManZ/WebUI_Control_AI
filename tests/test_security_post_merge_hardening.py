@@ -161,7 +161,7 @@ class TestCDPRelayHardening(unittest.TestCase):
         if origin is not None:
             lines.append(f"Origin: {origin}")
         if token is not None:
-            lines.append(f"Sec-WebSocket-Protocol: orchestra-cdp-v1, auth.{token}")
+            lines.append(f"Sec-WebSocket-Protocol: orchestra-cdp-v2, auth.{token}")
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         with socket.create_connection(("127.0.0.1", self.port), timeout=3.0) as sock:
             sock.sendall(payload)

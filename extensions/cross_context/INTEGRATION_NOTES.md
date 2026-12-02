@@ -464,3 +464,30 @@ release gates. See SECURITY_SETUP.md for breaking migration details.
 - Windows Sandbox DISM feature query still returns 740; no elevation or
   isolated VM available. P0-A/B/C/D/E remain open at their original
   acceptance gates. No production release.
+
+## 2026-12-02 — P0 worker lifetime and browser document binding
+
+- Grant-gated Windows CLI/Node/QA subprocesses use a gated trusted bootstrap
+  assigned to an owned Job Object before executable launch, with policy epoch
+  and job/lease cancellation checks and verified process-tree cleanup.
+- Supervisor records job/generation-scoped cancellation requests, blocks
+  revoked jobs before QA or acceptance, pauses when cleanup is unverified,
+  and serializes ACCEPTED publication with the policy epoch and job state.
+  Idempotency replay cannot cross job/target operations.
+- The relay generates a per-owner binding; the extension pins the first
+  action to a main-frame loader and unique execution context, rejecting
+  same-URL reload, detach or reconnect. Extension 1.3.0 and protocol v2
+  must be deployed together with worker and relay; no v1 downgrade.
+- Selected disjoint regression groups: 59/59 owned process, FSM and browser
+  boundaries; 51/51 dispatch, Supervisor, authorization, MCP and adversarial
+  authority; 5/5 CLI/browser integration. Total 115/115, no skips.
+  Test substitutes synthetic commands and Chrome API/relay fixtures;
+  real Windows local subprocesses and loopback network only, no production
+  browser or model accounts.
+- Operator verified Windows Sandbox Enabled; generated probe still PENDING
+  (no guest result). Separate identities/DACLs and production sandbox backend
+  not verified. P0-B/C/D/E still require full entry-point/principal coverage,
+  legacy process lifetime/reconciliation, per-action browser grants, live
+  dedicated browser acceptance and OS credential isolation. No P0 release.
+- Remote main 1fcd3d3 contains 14-file divergent feature/security change;
+  fetched for inspection only, not merged. Integration remains gated.

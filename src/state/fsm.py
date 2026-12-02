@@ -305,10 +305,13 @@ class JobFSM:
             raise IllegalTransition(f"unknown state {to_state}")
         with self.db.transaction() as c:
             if idem:
-                dup = c.execute("SELECT event_seq, from_state, to_state FROM audit_events WHERE idempotency_key=?",
+                dup = c.execute("SELECT event_seq, job_id, event_type, attempt_id, from_state, to_state FROM audit_events WHERE idempotency_key=?",
                                 (idem,)).fetchone()
                 if dup is not None:
-                    cur = self.db.get_state_row(job_id)
+                    if (dup["job_id"] != job_id or dup["event_type"] != "STATE_TRANSITION"
+                            or dup["to_state"] != to_state
+                            or (attempt_id is not None and dup["attempt_id"] != attempt_id)):
+                        raise GuardError("Idempotency key belongs to a different operation")
                     return TransitionResult(job_id, dup["from_state"] or "", dup["to_state"] or to_state, False, True,
                                             dup["event_seq"])
             row = self.db.get_state_row(job_id)

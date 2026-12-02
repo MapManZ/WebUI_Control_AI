@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.cli.doctor import ensure_healthy_tempdir
 from src.qa.runner import redact
 from src.orchestra.action_policy import control_plane_free_env
+from src.sandbox.owned_worker import OwnedWorker, CleanupUnverified
 from src.sandbox.manifest_hasher import build_manifest, changed_paths, diff_manifests
 from src.sandbox.path_guard import PathPolicy, PathViolation, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import validate_sandbox_dir
@@ -1057,11 +1058,11 @@ class CLIHarnessWorker(WorkerAdapter):
         }
 
     def cancel(self, attempt_id: str) -> bool:
-        self._cancelled_attempts.add(attempt_id)
+        # Supervisor owns cancellation policy. A request or dead root PID
+        # alone does not prove descendant termination.
         proc = self._active_procs.get(attempt_id)
-        if proc:
-            kill_process_tree(proc.pid)
-            return True
+        if proc is not None:
+            self._cancelled_attempts.add(attempt_id)
         return False
 
     def _snapshot_dir(self, directory: Path) -> dict[str, str]:
@@ -1356,9 +1357,14 @@ class CLIHarnessWorker(WorkerAdapter):
         goal = raw_goal
 
         dispatch_guard = kwargs.get("dispatch_guard")
+        dispatch_scope = kwargs.get("dispatch_scope")
+        running_guard = kwargs.get("running_guard")
         if dispatch_guard is not None:
             dispatch_guard()
-        probe = probe_harness(harness_name, harness_cfg)
+        # The live version probe would launch an unowned executable. For
+        # grant-gated jobs, use presence only; readiness comes from the run.
+        probe = (probe_harness(harness_name, harness_cfg, live=False)
+                 if dispatch_scope is not None else probe_harness(harness_name, harness_cfg))
         cli_version = str(probe.get("version") or "")
         if not probe.get("available"):
             duration_ms = int((time.time() - start_time) * 1000)
@@ -1645,19 +1651,19 @@ class CLIHarnessWorker(WorkerAdapter):
         if dispatch_guard is not None:
             dispatch_guard()
         spawn_t0 = time.monotonic()
+        owned = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(sandbox),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                shell=False,
-            )
+            if dispatch_scope is not None:
+                if running_guard is None:
+                    raise PermissionError("Missing running authorization guard")
+                owned = OwnedWorker(cmd, cwd=str(sandbox), env=env, scope=dispatch_scope)
+                proc = owned.proc
+            else:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(sandbox), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", env=env, shell=False,
+                )
             self._active_procs[attempt_id] = proc
             _write_active_pid(
                 log_dir,
@@ -1670,7 +1676,15 @@ class CLIHarnessWorker(WorkerAdapter):
                     "status": "RUNNING",
                 },
             )
+        except (PermissionError, CleanupUnverified):
+            if owned is not None:
+                owned.close()
+            self._active_procs.pop(attempt_id, None)
+            raise
         except Exception as e:
+            if owned is not None:
+                owned.close()
+            self._active_procs.pop(attempt_id, None)
             duration_ms = int((time.time() - start_time) * 1000)
             phase = "STARTUP_TIMEOUT" if "timeout" in str(e).lower() else None
             status_err = STATUS_TIMEOUT if phase == "STARTUP_TIMEOUT" else STATUS_FAILED
@@ -1753,6 +1767,8 @@ class CLIHarnessWorker(WorkerAdapter):
                 deadline_total = spawn_t0 + float(response_timeout_seconds)
                 startup_deadline = min(deadline_total, spawn_t0 + max(0.05, startup_timeout_seconds))
                 while time.monotonic() < startup_deadline:
+                    if owned is not None:
+                        running_guard()
                     if first_activity.is_set() or proc.poll() is not None:
                         break
                     first_activity.wait(timeout=min(0.1, max(0.0, startup_deadline - time.monotonic())))
@@ -1763,7 +1779,8 @@ class CLIHarnessWorker(WorkerAdapter):
 
                 remaining = max(0.1, deadline_total - time.monotonic())
                 try:
-                    exit_code = proc.wait(timeout=remaining)
+                    exit_code = (owned.wait(timeout=remaining, running_guard=running_guard)
+                                 if owned is not None else proc.wait(timeout=remaining))
                 except subprocess.TimeoutExpired:
                     timeout_phase = "RESPONSE_TIMEOUT"
                     raise
@@ -1776,12 +1793,19 @@ class CLIHarnessWorker(WorkerAdapter):
                     timeout_phase = "STARTUP_TIMEOUT"
                     raise subprocess.TimeoutExpired(cmd, startup_timeout_seconds)
                 timeout_phase = "RESPONSE_TIMEOUT"
-                stdout, stderr = proc.communicate(timeout=response_timeout_seconds)
+                if owned is not None:
+                    stdout, stderr = owned.communicate(timeout=response_timeout_seconds, running_guard=running_guard)
+                else:
+                    stdout, stderr = proc.communicate(timeout=response_timeout_seconds)
                 exit_code = proc.returncode
                 timeout_phase = None
         except subprocess.TimeoutExpired:
             effective_phase = timeout_phase or "RESPONSE_TIMEOUT"
-            cleaned_up = kill_process_tree(getattr(proc, "pid", 0))
+            if owned is not None:
+                owned.close()
+                cleaned_up = owned.cleanup_verified
+            else:
+                cleaned_up = kill_process_tree(getattr(proc, "pid", 0))
             if isinstance(proc, _REAL_POPEN):
                 try:
                     tail_out, tail_err = proc.communicate(timeout=2)
@@ -1847,10 +1871,14 @@ class CLIHarnessWorker(WorkerAdapter):
             )
         finally:
             self._active_procs.pop(attempt_id, None)
+            if owned is not None:
+                owned.close()
 
         duration_ms = int((time.time() - start_time) * 1000)
 
         if attempt_id in self._cancelled_attempts:
+            self._cancelled_attempts.discard(attempt_id)
+            cancel_verified = owned is not None and owned.cleanup_verified
             _write_active_pid(
                 log_dir,
                 {
@@ -1860,24 +1888,24 @@ class CLIHarnessWorker(WorkerAdapter):
                     "pid": getattr(proc, "pid", None),
                     "started_at": start_utc,
                     "ended_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                    "status": STATUS_CANCELLED,
-                    "child_process_cleaned_up": True,
+                    "status": STATUS_CANCELLED if cancel_verified else STATUS_FAILED,
+                    "child_process_cleaned_up": cancel_verified,
                 },
             )
             log_path = _record_log(
-                status_val=STATUS_CANCELLED,
+                status_val=STATUS_CANCELLED if cancel_verified else STATUS_FAILED,
                 exit_val=130,
                 dur_ms=duration_ms,
                 pid_val=getattr(proc, "pid", None),
-                cleaned_up_val=True,
+                cleaned_up_val=cancel_verified,
                 out_text=stdout or "",
-                err_text=stderr or "Cancelled by operator.",
+                err_text=stderr or "Cancellation requested; verify process cleanup.",
             )
             return WorkerResult(
                 job_id=job_id,
                 attempt_id=attempt_id,
                 worker_type=f"cli_{harness_name}",
-                status=STATUS_CANCELLED,
+                status=STATUS_CANCELLED if cancel_verified else STATUS_FAILED,
                 exit_code=130,
                 duration_ms=duration_ms,
                 stdout=stdout or "",
@@ -1891,7 +1919,7 @@ class CLIHarnessWorker(WorkerAdapter):
                     extra={
                         "command": safe_cmd,
                         "probe": probe,
-                        "child_process_cleaned_up": True,
+                        "child_process_cleaned_up": cancel_verified,
                         "execution_log_path": log_path,
                     },
                 ),
@@ -2014,7 +2042,8 @@ class CLIHarnessWorker(WorkerAdapter):
         if soft_failed and failure_reason and not stderr_text.strip():
             final_stderr = failure_reason
 
-        cleaned_up_now = not _is_pid_alive(getattr(proc, "pid", 0)) if isinstance(proc, _REAL_POPEN) else True
+        cleaned_up_now = (owned.cleanup_verified if owned is not None else
+                          (not _is_pid_alive(getattr(proc, "pid", 0)) if isinstance(proc, _REAL_POPEN) else True))
         _write_active_pid(
             log_dir,
             {

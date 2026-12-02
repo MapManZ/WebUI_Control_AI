@@ -211,9 +211,31 @@ def run_bounded(
     stdin_text: str | None = None,
     cancel_event=None,
     max_output_chars: int = 2_000_000,
+    dispatch_scope=None,
+    running_guard=None,
 ) -> ProcessResult:
     """Run ``cmd`` inside a job object; on timeout/cancel the entire process tree is killed."""
     t0 = time.monotonic()
+    if dispatch_scope is not None:
+        from src.sandbox.owned_worker import OwnedWorker
+        if running_guard is None or stdin_text is not None:
+            raise PermissionError("Guarded QA requires a running guard and no stdin")
+        owned = OwnedWorker(cmd, cwd=cwd, env=env, scope=dispatch_scope)
+        timed_out = False
+        out = err = ""
+        try:
+            out, err = owned.communicate(timeout=timeout, running_guard=running_guard)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            out, err = exc.output, exc.stderr
+        finally:
+            owned.close()
+        return ProcessResult(
+            exit_code=owned.proc.returncode, stdout=_decode(out, max_output_chars),
+            stderr=_decode(err, max_output_chars), timed_out=timed_out, cancelled=False,
+            duration_ms=int((time.monotonic() - t0) * 1000), pid=owned.proc.pid,
+            job_object_used=True, tree_killed=owned.cleanup_verified,
+        )
     flags = 0
     kwargs: dict = {}
     if IS_WINDOWS:

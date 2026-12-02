@@ -171,6 +171,22 @@ class ActionPolicy:
         except sqlite3.Error:
             raise PermissionError("Action authorization ledger unavailable") from None
 
+    @contextmanager
+    def running_scope(self, receipt: DispatchReceipt):
+        """Serialize final publication of an already dispatched result with stop."""
+        if not isinstance(receipt, DispatchReceipt):
+            raise PermissionError("Missing authorization receipt")
+        try:
+            uri = self.ledger.resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT stopped, epoch FROM policy_control WHERE id=1").fetchone()
+                if (row and row[0]) or receipt.epoch != (row[1] if row else 0):
+                    raise PermissionError("Active action revoked by operator")
+                yield
+        except sqlite3.Error:
+            raise PermissionError("Action authorization ledger unavailable") from None
+
     def set_stopped(self, stopped: bool):
         """Change runtime epoch; monitoring dispatchers abort on revocation."""
         if type(stopped) is not bool:

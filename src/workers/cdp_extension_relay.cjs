@@ -13,7 +13,7 @@ const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_PENDING_EXTENSION_REQUESTS = 32;
-const AUTH_PROTOCOL = "orchestra-cdp-v1";
+const AUTH_PROTOCOL = "orchestra-cdp-v2";
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
 
 function normalizeLoopbackHost(rawHost) {
@@ -228,6 +228,7 @@ function createRelayServer({
   }
   let extConn = null;
   let extReqSeq = 0;
+  let bridgeGeneration = 0;
   const extPending = new Map();
   // One owner per tab; retain ownership until any in-flight action settles.
   const pageOwners = new Map();
@@ -301,6 +302,7 @@ function createRelayServer({
         mode: "extension_relay",
         extension_connected: Boolean(extConn),
         authentication_required: true,
+        document_binding: "cdp_unique_context_v1",
       });
       return;
     }
@@ -453,7 +455,7 @@ function createRelayServer({
       if (extConn) {
         const prev = extConn;
         extConn = null;
-        rejectAllExtPending("Replaced by newer extension connection");
+        rejectAllExtPending("Extension bridge disconnected: replaced by newer connection");
         prev.close();
       }
       let myConn = null;
@@ -485,6 +487,7 @@ function createRelayServer({
         }
       );
       extConn = myConn;
+      bridgeGeneration += 1;
       return;
     }
 
@@ -495,6 +498,8 @@ function createRelayServer({
       let busy = false;
       let uncertain = false;
       const owner = {};
+      const bindingId = crypto.randomBytes(24).toString("hex");
+      let ownerGeneration = null;
       const releaseOwner = () => {
         if (closed && !busy && !uncertain && pageOwners.get(tabId) === owner) {
           pageOwners.delete(tabId);
@@ -530,12 +535,18 @@ function createRelayServer({
             if (!pageOwners.has(tabId) && pageOwners.size >= MAX_PAGE_OWNERS) {
               throw new Error("Browser tab ownership budget exceeded");
             }
+            if (ownerGeneration !== null && ownerGeneration !== bridgeGeneration) {
+              throw new Error("Browser document binding invalidated by extension reconnect");
+            }
+            if (!extConn) throw new Error("Browser extension bridge is not connected");
             boundTarget = msg.expectedUrl;
+            ownerGeneration = bridgeGeneration;
             pageOwners.set(tabId, owner);
             busy = entered = true;
             const out = await sendToExtension("cdp_command", {
               tabId,
               expectedUrl: boundTarget,
+              bindingId,
               method: msg.method,
               params: msg.params || {},
             });
