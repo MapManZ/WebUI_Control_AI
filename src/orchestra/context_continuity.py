@@ -1,39 +1,44 @@
 """Autonomous Context Continuity & Handoff Contract (v1.0).
 
-Integrates directly with SharedCollaborationStore and OperatorApprovalService to
-prevent context exhaustion from halting or duplicating multi-context work.
-
-Components:
-- ProviderContextAdapter: per-provider capacity estimator (ChatGPT, Claude, Gemini, generic)
-  that explicitly marks heuristic estimates (`is_estimated: True`) and never fabricates exact tokens.
-- ContextCapacityMonitor & MigrationTrigger: evaluates capacity ratio / provider warnings.
-- ContextRegistry: SQLite WAL registry tracking context lifecycle (ACTIVE -> MIGRATING -> RETIRED),
-  lineage chains (multi-hop & cross-provider), and monotonic context_generation fencing.
-- HandoffGenerator: creates verifiable Handoff Packages (v1.0) anchored to live Shared Task State,
-  canonical snapshot_hash, evidence_hash, commit SHA, file paths, and test commands/exit codes.
-- ContextLauncher: pluggable launcher abstraction verifying target context identity & provider.
-- ContinuityValidator & ContextRestorer: validates handoff integrity, task/evidence match, and
-  non-escalating authorization scope before atomically transferring Single Active Execution Authority.
+Hardened workflow enforcing verified launch, server-attested restore, and real
+OperatorApprovalService SQLite ledger verification:
+  create_handoff (PENDING)
+    -> launch_target_context (LAUNCHED + launch_attestation_hmac + restore_challenge_nonce)
+    -> record_restore_acknowledgement (RESTORE_VERIFIED + restore_ack_hmac)
+    -> confirm_handoff_restore (CONFIRMED + real ledger Session Grant verification + atomic fencing)
 
 Security invariants:
-- Never widens authorization scope or silently forwards Source Context's Session Grant.
-- Source Context is NEVER retired until Target Context passes validation and confirms restore.
-- Atomic SQLite BEGIN IMMEDIATE fencing guarantees Single Active Execution Authority:
-  once confirmed, Source Context is RETIRED and blocked from dispatching/submitting/reviewing.
-- Failed or incomplete handoffs abort safely and leave Source Context ACTIVE.
+- Fail-closed target launch: NEVER fabricates `launched=True` when no verified launcher exists.
+- `RelayContextLauncher` communicates strictly with the loopback Authenticated Extension Relay
+  using `X-Orchestra-Worker-Token`, refuses reserved ports, and verifies approved provider hosts.
+- Restore acknowledgement requires the server-issued `restore_challenge_nonce`, verified
+  `launch_attestation_hmac`, and exact matching hashes (`handoff_sha256`, `task.snapshot_hash`,
+  `evidence_hash`).
+- Target `session_grant_id` is ALWAYS verified directly against `OperatorApprovalService`'s
+  SQLite ledger (`action_grants.sqlite3`: exists, not revoked, not expired, current epoch,
+  not stopped, never reused from source, and actual ledger scope <= source scope).
+- Atomic SQLite BEGIN IMMEDIATE fencing guarantees Single Active Execution Authority even under
+  concurrent handoff confirmation races; failed/aborted handoffs retain Source Context ACTIVE.
 """
 from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
+import time
 from typing import Any, Callable
+import urllib.parse
+import urllib.request
 import uuid
 
+from src.orchestra.action_policy import valid_secret
 from src.orchestra.operator_approval import (
     ALLOWED_SESSION_ACTIONS,
     ALLOWED_SESSION_WORKERS,
@@ -45,6 +50,24 @@ DEFAULT_WARN_THRESHOLD = 0.75
 DEFAULT_MIGRATE_THRESHOLD = 0.85
 SAFE_CONTEXT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 SAFE_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.\-]{0,31}$")
+_CDP_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_RESERVED_PORTS = frozenset({8765, 9121, 9122, 19322})
+
+PROVIDER_LAUNCH_URLS: dict[str, str] = {
+    "chatgpt": "https://chatgpt.com/",
+    "claude": "https://claude.ai/new",
+    "gemini": "https://gemini.google.com/app",
+    "glm": "https://chat.z.ai/",
+    "deepseek": "https://chat.deepseek.com/",
+}
+
+PROVIDER_ALLOWED_HOSTS: dict[str, frozenset[str]] = {
+    "chatgpt": frozenset({"chatgpt.com"}),
+    "claude": frozenset({"claude.ai"}),
+    "gemini": frozenset({"gemini.google.com"}),
+    "glm": frozenset({"chat.z.ai", "chatglm.cn"}),
+    "deepseek": frozenset({"chat.deepseek.com"}),
+}
 
 # Conservative soft character/turn budgets for heuristic WebUI estimation ONLY.
 # Always surfaced with `is_estimated: True` when native telemetry is absent.
@@ -76,6 +99,13 @@ def _sha256_canonical(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
+def _hmac_canonical(key: str, domain: str, value: Any) -> str:
+    if not valid_secret(key):
+        raise PermissionError("Operator signing key required for continuity attestation")
+    msg = (domain + "\0" + _canonical_json(value)).encode("utf-8")
+    return hmac.new(key.encode("ascii"), msg, hashlib.sha256).hexdigest()
+
+
 def _validate_context_id(cid: Any, label: str = "context_id") -> str:
     val = str(cid or "").strip()
     if not SAFE_CONTEXT_ID_RE.fullmatch(val):
@@ -88,6 +118,21 @@ def _validate_provider(provider: Any, label: str = "provider") -> str:
     if not SAFE_PROVIDER_RE.fullmatch(val):
         raise ValueError(f"Invalid {label}: {provider!r}")
     return val
+
+
+def validate_provider_url(provider: str, url: str) -> str:
+    """Ensure a target tab URL is strict HTTPS on an approved host for `provider`."""
+    prov = _validate_provider(provider)
+    allowed_hosts = PROVIDER_ALLOWED_HOSTS.get(prov)
+    if not allowed_hosts:
+        raise PermissionError(f"Unsupported WebUI provider for context launch: {prov!r}")
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port:
+        raise PermissionError(f"Unapproved target URL scheme/authority for {prov}: {url!r}")
+    if host not in allowed_hosts and not (prov == "glm" and host.endswith(".chatglm.cn")):
+        raise PermissionError(f"Target URL host {host!r} does not match approved hosts for {prov}")
+    return str(url).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -112,12 +157,6 @@ class ProviderContextAdapter:
         provider_warning: bool = False,
         reported_ratio: float | None = None,
     ) -> dict[str, Any]:
-        """Compute honest context usage ratio.
-
-        If `reported_ratio` is explicitly supplied by a verified telemetry source,
-        `is_estimated` is False; otherwise heuristic signals are used and
-        `is_estimated` is strictly True (never fabricating exact token counts).
-        """
         if message_turns < 0 or total_chars < 0 or attachment_bytes < 0:
             raise ValueError("Capacity metrics must be non-negative")
 
@@ -202,7 +241,76 @@ class ContextCapacityMonitor:
 
 
 # ---------------------------------------------------------------------------
-# 2. Handoff Package Canonical Hashing & Continuity Validator
+# 2. Authenticated Relay Context Launcher (Real Provider Tab Launch)
+# ---------------------------------------------------------------------------
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class RelayContextLauncher:
+    """Opens a verified WebUI target context via the Authenticated Extension Relay (loopback only).
+
+    Requires a valid `ORCHESTRA_CDP_WORKER_TOKEN` and refuses reserved ports or
+    unapproved target URLs. Returns verifiable tab/document identity metadata.
+    """
+
+    def __init__(
+        self,
+        *,
+        port: int | None = None,
+        worker_token: str | None = None,
+        timeout: float = 5.0,
+    ):
+        raw_port = port if port is not None else int(os.environ.get("ORCHESTRA_CDP_AUTH_PORT", "9222"))
+        if type(raw_port) is not int or not (1024 <= raw_port <= 65535) or raw_port in _RESERVED_PORTS:
+            raise PermissionError(f"Refusing invalid or reserved relay port: {raw_port!r}")
+        tok = worker_token if worker_token is not None else os.environ.get("ORCHESTRA_CDP_WORKER_TOKEN", "")
+        if not isinstance(tok, str) or not _CDP_TOKEN_RE.fullmatch(tok):
+            raise PermissionError("Valid ORCHESTRA_CDP_WORKER_TOKEN is required to launch target context via relay")
+        self.port = raw_port
+        self.worker_token = tok
+        self.timeout = float(timeout)
+
+    def __call__(self, request_info: dict[str, Any]) -> dict[str, Any]:
+        provider = _validate_provider(request_info.get("target_provider"))
+        launch_url = PROVIDER_LAUNCH_URLS.get(provider)
+        if not launch_url:
+            raise PermissionError(f"No approved WebUI launch URL for provider {provider!r}")
+
+        encoded = urllib.parse.quote(launch_url, safe="")
+        endpoint = f"http://127.0.0.1:{self.port}/json/new?{encoded}"
+        req = urllib.request.Request(
+            endpoint,
+            method="PUT",
+            headers={"X-Orchestra-Worker-Token": self.worker_token},
+        )
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=self.timeout) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise RuntimeError("Invalid relay launch response")
+
+        tab_id = str(data.get("id") or data.get("tabId") or "").strip()
+        actual_url = validate_provider_url(provider, str(data.get("url") or ""))
+        if not tab_id:
+            raise RuntimeError("Relay did not return a verifiable target tab_id")
+
+        return {
+            "launched": True,
+            "transport": "authenticated_cdp_relay",
+            "relay_port": self.port,
+            "tab_id": tab_id,
+            "url": actual_url,
+            "document_binding": str(data.get("document_binding") or data.get("documentBinding") or "cdp_unique_context_v1"),
+            "launched_at": _utc_now_iso(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 3. Handoff Package Canonical Hashing & Scope Narrowing
 # ---------------------------------------------------------------------------
 
 def compute_handoff_sha256(package: dict[str, Any]) -> str:
@@ -238,23 +346,32 @@ def validate_scope_narrowing(
 
     src_grant = source_scope.get("session_grant_id")
     tgt_grant = target_scope.get("session_grant_id")
-    if src_grant and tgt_grant and src_grant == tgt_grant:
+    if not tgt_grant or not isinstance(tgt_grant, str):
+        raise PermissionError("Target context requires an explicitly issued session_grant_id")
+    if src_grant and tgt_grant == src_grant:
         raise PermissionError(
             "Source session_grant_id must never be directly reused by Target context; issue a fresh approved grant"
         )
 
 
 # ---------------------------------------------------------------------------
-# 3. Context Registry, Handoff Generator, Launcher & Restorer
+# 4. Context Registry, Handoff Generator, Verified Launcher & Restorer
 # ---------------------------------------------------------------------------
 
 class ContextContinuityManager:
-    """Manages Context Registry, Handoff Package generation, validation, and atomic fencing."""
+    """Manages Context Registry, Handoff Package generation, verified launch/restore, and atomic fencing."""
 
-    def __init__(self, runtime_root: Path):
+    def __init__(self, runtime_root: Path, *, signing_key: str | None = None):
         self.runtime_root = Path(runtime_root).resolve()
         self.db_path = self.runtime_root / "state" / "collaboration_tasks.sqlite3"
+        self.ledger_path = self.runtime_root / "state" / "action_grants.sqlite3"
+        self._explicit_signing_key = signing_key
         self._init_tables()
+
+    def _signing_key(self) -> str:
+        if self._explicit_signing_key is not None:
+            return self._explicit_signing_key
+        return os.environ.get("ORCHESTRA_ACTION_SIGNING_KEY", "")
 
     def _init_tables(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -285,9 +402,69 @@ class ContextContinuityManager:
                 "handoff_sha256 TEXT NOT NULL, "
                 "package_json TEXT NOT NULL, "
                 "source_scope_json TEXT NOT NULL, "
+                "launch_attestation_json TEXT, "
+                "launch_attestation_hmac TEXT, "
+                "restore_challenge_nonce TEXT, "
+                "restore_ack_json TEXT, "
+                "restore_ack_hmac TEXT, "
                 "created_at TEXT NOT NULL, "
                 "updated_at TEXT NOT NULL)"
             )
+            # Additive schema migration for existing DBs created before attestation columns
+            cols = {
+                r[1]
+                for r in db.execute("PRAGMA table_info(context_handoffs)").fetchall()
+            }
+            for col_name in (
+                "launch_attestation_json",
+                "launch_attestation_hmac",
+                "restore_challenge_nonce",
+                "restore_ack_json",
+                "restore_ack_hmac",
+            ):
+                if col_name not in cols:
+                    db.execute(f"ALTER TABLE context_handoffs ADD COLUMN {col_name} TEXT")
+
+    def _verify_real_session_grant_in_ledger(self, session_grant_id: str) -> dict[str, Any]:
+        """Verify target session_grant_id directly against OperatorApprovalService's SQLite ledger.
+
+        Never trusts caller-supplied scope claims; returns authoritative scope from SQLite.
+        """
+        if not isinstance(session_grant_id, str) or not session_grant_id.strip():
+            raise PermissionError("Missing target session_grant_id")
+        if not self.ledger_path.is_file():
+            raise PermissionError("Operator action grant ledger not found; cannot verify session grant")
+
+        now = int(time.time())
+        with closing(sqlite3.connect(self.ledger_path, timeout=5)) as ldb:
+            ldb.row_factory = sqlite3.Row
+            ctrl = ldb.execute("SELECT stopped, epoch FROM policy_control WHERE id=1").fetchone()
+            stopped = bool(ctrl["stopped"]) if ctrl else False
+            epoch = int(ctrl["epoch"]) if ctrl else 0
+            if stopped:
+                raise PermissionError("Emergency stop active; target session grant rejected")
+
+            row = ldb.execute(
+                "SELECT * FROM scoped_session_grants WHERE grant_id = ?",
+                (session_grant_id,),
+            ).fetchone()
+            if row is None:
+                raise PermissionError("Target session_grant_id does not exist in OperatorApprovalService ledger")
+            if bool(row["revoked"]):
+                raise PermissionError("Target session_grant_id has been revoked")
+            if int(row["epoch"]) != epoch:
+                raise PermissionError("Target session_grant_id invalidated by operator stop epoch")
+            if now >= int(row["expires_at"]):
+                raise PermissionError("Target session_grant_id has expired")
+
+            return {
+                "session_grant_id": row["grant_id"],
+                "canonical_workspace_id": row["workspace_id"],
+                "workers": json.loads(row["workers_json"]),
+                "actions": json.loads(row["actions_json"]),
+                "epoch": int(row["epoch"]),
+                "expires_at": int(row["expires_at"]),
+            }
 
     def register_context(
         self,
@@ -384,7 +561,6 @@ class ContextContinuityManager:
                 raise KeyError(f"Unknown collaboration task: {task_id}")
             contract = json.loads(trow["contract_json"])
 
-            # Determine which role is migrating (source or target) and verify it is ACTIVE
             if contract["source"]["context_id"] == src_cid:
                 role = "source"
                 src_provider = contract["source"]["provider"]
@@ -412,7 +588,6 @@ class ContextContinuityManager:
                     (src_cid, src_provider, task_id, role, "ACTIVE", generation, now_iso, now_iso),
                 )
 
-            # Collect verifiable evidence records directly from Shared Evidence Store
             ev_rows = db.execute(
                 "SELECT attempt, submitted_by, evidence_hash, evidence_json, created_at "
                 "FROM collab_evidence WHERE task_id = ? ORDER BY id ASC",
@@ -495,7 +670,6 @@ class ContextContinuityManager:
                     now_iso,
                 ),
             )
-            # Mark source as MIGRATING (still ACTIVE for fallback if handoff fails!)
             db.execute(
                 "UPDATE context_registry SET status='MIGRATING', updated_at=? WHERE context_id=?",
                 (now_iso, src_cid),
@@ -510,9 +684,16 @@ class ContextContinuityManager:
         target_provider: str,
         launcher_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Bind/launch a verified target WebUI context for a PENDING handoff."""
+        """Launch and attest a real target WebUI context (fail-closed; never fakes launch)."""
         tgt_cid = _validate_context_id(target_context_id, "target_context_id")
         tgt_prov = _validate_provider(target_provider, "target_provider")
+        if launcher_fn is None:
+            raise PermissionError(
+                "Target context launch requires a verified Provider Context Launcher (e.g. RelayContextLauncher); refusing unverified launch"
+            )
+        key = self._signing_key()
+        if not valid_secret(key):
+            raise PermissionError("Operator signing key required to sign launch attestation")
         now_iso = _utc_now_iso()
 
         with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
@@ -527,42 +708,170 @@ class ContextContinuityManager:
                 raise PermissionError(f"Handoff {handoff_id} is not PENDING (status: {hrow['status']})")
             if tgt_cid == hrow["source_context_id"]:
                 raise ValueError("target_context_id must be distinct from source_context_id")
-
-            # Ensure target_context_id is not already retired or used by another context
             existing_tgt = db.execute(
                 "SELECT status FROM context_registry WHERE context_id = ?", (tgt_cid,)
             ).fetchone()
             if existing_tgt is not None:
                 raise PermissionError(f"Target context {tgt_cid} already exists in registry")
-
             pkg = json.loads(hrow["package_json"])
 
-        launch_meta = {"launched": True, "context_id": tgt_cid, "provider": tgt_prov}
-        if launcher_fn is not None:
-            launch_meta = launcher_fn(
-                {
-                    "handoff_id": handoff_id,
-                    "target_context_id": tgt_cid,
-                    "target_provider": tgt_prov,
-                    "package": pkg,
-                }
-            )
-            if not isinstance(launch_meta, dict) or not launch_meta.get("launched"):
-                raise RuntimeError("Target context launcher failed to activate target context")
+        # Invoke real launcher outside DB lock (bounded I/O)
+        launch_meta = launcher_fn(
+            {
+                "handoff_id": handoff_id,
+                "target_context_id": tgt_cid,
+                "target_provider": tgt_prov,
+                "package": pkg,
+            }
+        )
+        if not isinstance(launch_meta, dict) or launch_meta.get("launched") is not True:
+            raise PermissionError("Target context launcher did not return verified launched=True")
 
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "UPDATE context_handoffs SET target_context_id=?, target_provider=?, updated_at=? "
-                "WHERE handoff_id=? AND status='PENDING'",
-                (tgt_cid, tgt_prov, now_iso, handoff_id),
-            )
-        return {
-            "ok": True,
+        tab_id = str(launch_meta.get("tab_id") or "").strip()
+        if not tab_id:
+            raise PermissionError("Target context launcher must return a verifiable tab_id")
+        verified_url = validate_provider_url(tgt_prov, str(launch_meta.get("url") or ""))
+        doc_binding = str(launch_meta.get("document_binding") or "").strip()
+        if not doc_binding:
+            raise PermissionError("Target context launcher must return document_binding evidence")
+
+        challenge_nonce = "rc_" + secrets.token_hex(24)
+        attestation = {
+            "v": 1,
             "handoff_id": handoff_id,
             "target_context_id": tgt_cid,
             "target_provider": tgt_prov,
-            "launch_meta": launch_meta,
+            "tab_id": tab_id,
+            "url": verified_url,
+            "document_binding": doc_binding,
+            "transport": str(launch_meta.get("transport") or "verified_launcher"),
+            "launched_at": str(launch_meta.get("launched_at") or now_iso),
+            "restore_challenge_nonce": challenge_nonce,
+        }
+        att_hmac = _hmac_canonical(key, "context-launch-attestation-v1", attestation)
+
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute(
+                "UPDATE context_handoffs SET target_context_id=?, target_provider=?, status='LAUNCHED', "
+                "launch_attestation_json=?, launch_attestation_hmac=?, restore_challenge_nonce=?, updated_at=? "
+                "WHERE handoff_id=? AND status='PENDING'",
+                (
+                    tgt_cid,
+                    tgt_prov,
+                    _canonical_json(attestation),
+                    att_hmac,
+                    challenge_nonce,
+                    now_iso,
+                    handoff_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise PermissionError(f"Handoff {handoff_id} state changed concurrently during launch")
+
+        return {
+            "ok": True,
+            "handoff_id": handoff_id,
+            "status": "LAUNCHED",
+            "target_context_id": tgt_cid,
+            "target_provider": tgt_prov,
+            "launch_attestation": attestation,
+            "launch_attestation_hmac": att_hmac,
+            "restore_challenge_nonce": challenge_nonce,
+        }
+
+    def record_restore_acknowledgement(
+        self,
+        *,
+        handoff_id: str,
+        target_context_id: str,
+        target_provider: str,
+        tab_id: str,
+        url: str,
+        restore_challenge_nonce: str,
+        restored_handoff_sha256: str,
+        restored_task_snapshot_hash: str,
+        restored_evidence_hash: str | None,
+    ) -> dict[str, Any]:
+        """Verify and record server-attested restore acknowledgement from the launched target context."""
+        tgt_cid = _validate_context_id(target_context_id, "target_context_id")
+        tgt_prov = _validate_provider(target_provider, "target_provider")
+        verified_url = validate_provider_url(tgt_prov, url)
+        key = self._signing_key()
+        if not valid_secret(key):
+            raise PermissionError("Operator signing key required to attest restore acknowledgement")
+        now_iso = _utc_now_iso()
+
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.row_factory = sqlite3.Row
+            hrow = db.execute(
+                "SELECT * FROM context_handoffs WHERE handoff_id = ?", (handoff_id,)
+            ).fetchone()
+            if hrow is None:
+                raise KeyError(f"Unknown handoff: {handoff_id}")
+            if hrow["status"] != "LAUNCHED":
+                raise PermissionError(
+                    f"Handoff {handoff_id} must be LAUNCHED before restore acknowledgement (current: {hrow['status']})"
+                )
+            if not hrow["launch_attestation_json"] or not hrow["launch_attestation_hmac"]:
+                raise PermissionError("Missing launch attestation; refusing restore acknowledgement")
+
+            launch_att = json.loads(hrow["launch_attestation_json"])
+            expected_launch_hmac = _hmac_canonical(key, "context-launch-attestation-v1", launch_att)
+            if not hmac.compare_digest(expected_launch_hmac, hrow["launch_attestation_hmac"]):
+                raise PermissionError("Launch attestation HMAC verification failed")
+
+            if (
+                launch_att["target_context_id"] != tgt_cid
+                or launch_att["target_provider"] != tgt_prov
+                or launch_att["tab_id"] != str(tab_id).strip()
+            ):
+                raise PermissionError("Restore target identity or tab_id does not match launched target")
+
+            if not isinstance(restore_challenge_nonce, str) or not hmac.compare_digest(
+                str(hrow["restore_challenge_nonce"] or ""), restore_challenge_nonce
+            ):
+                raise PermissionError("Forged or invalid restore_challenge_nonce")
+
+            pkg = json.loads(hrow["package_json"])
+            live_handoff_sha = compute_handoff_sha256(pkg)
+            if restored_handoff_sha256 != live_handoff_sha or live_handoff_sha != hrow["handoff_sha256"]:
+                raise PermissionError("Restored handoff_sha256 mismatch")
+
+            if restored_task_snapshot_hash != pkg["task"]["snapshot_hash"]:
+                raise PermissionError("Restored task snapshot_hash mismatch")
+            if restored_evidence_hash != pkg["artifacts"].get("latest_evidence_hash"):
+                raise PermissionError("Restored evidence_hash mismatch")
+
+            ack = {
+                "v": 1,
+                "handoff_id": handoff_id,
+                "target_context_id": tgt_cid,
+                "target_provider": tgt_prov,
+                "tab_id": launch_att["tab_id"],
+                "url": verified_url,
+                "restore_challenge_nonce": restore_challenge_nonce,
+                "handoff_sha256": live_handoff_sha,
+                "task_snapshot_hash": restored_task_snapshot_hash,
+                "evidence_hash": restored_evidence_hash,
+                "verified_at": now_iso,
+            }
+            ack_hmac = _hmac_canonical(key, "context-restore-ack-v1", ack)
+
+            db.execute(
+                "UPDATE context_handoffs SET status='RESTORE_VERIFIED', "
+                "restore_ack_json=?, restore_ack_hmac=?, updated_at=? "
+                "WHERE handoff_id=? AND status='LAUNCHED'",
+                (_canonical_json(ack), ack_hmac, now_iso, handoff_id),
+            )
+
+        return {
+            "ok": True,
+            "handoff_id": handoff_id,
+            "status": "RESTORE_VERIFIED",
+            "restore_ack": ack,
+            "restore_ack_hmac": ack_hmac,
         }
 
     def confirm_handoff_restore(
@@ -574,18 +883,26 @@ class ContextContinuityManager:
         expected_handoff_sha256: str,
         verified_task_snapshot_hash: str,
         verified_evidence_hash: str | None,
-        target_scope: dict[str, Any],
+        target_session_grant_id: str,
+        restore_ack_hmac: str,
     ) -> dict[str, Any]:
-        """Validate handoff integrity, task/evidence match, and scope narrowing, then atomically transfer authority.
+        """Validate server-attested launch+restore and real ledger Session Grant, then atomically transfer authority.
 
-        Guarantees Single Active Execution Authority:
-        - Source context is retired ONLY inside the same atomic transaction that activates Target context.
-        - If ANY check fails, Source context stays ACTIVE and can safely continue working.
+        Guarantees Single Active Execution Authority even under concurrent handoffs.
         """
         tgt_cid = _validate_context_id(target_context_id, "target_context_id")
         tgt_prov = _validate_provider(target_provider, "target_provider")
+        key = self._signing_key()
+        if not valid_secret(key):
+            raise PermissionError("Operator signing key required to confirm handoff restore")
+        if not isinstance(restore_ack_hmac, str) or not re.fullmatch(r"[0-9a-f]{64}", restore_ack_hmac):
+            raise PermissionError("Missing or invalid restore_ack_hmac")
+
+        # 1. Verify Target Context's Session Grant directly against OperatorApprovalService's SQLite ledger.
+        ledger_target_scope = self._verify_real_session_grant_in_ledger(target_session_grant_id)
         now_iso = _utc_now_iso()
 
+        # 2. Atomically validate attestations, live Shared Task State, scope narrowing, and transfer authority.
         with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.row_factory = sqlite3.Row
@@ -594,16 +911,32 @@ class ContextContinuityManager:
             ).fetchone()
             if hrow is None:
                 raise KeyError(f"Unknown handoff: {handoff_id}")
-            if hrow["status"] != "PENDING":
+            if hrow["status"] != "RESTORE_VERIFIED":
                 raise PermissionError(
-                    f"Handoff {handoff_id} already finalized (status: {hrow['status']}); exactly-once enforced"
+                    f"Handoff {handoff_id} must be RESTORE_VERIFIED before confirm (current: {hrow['status']})"
                 )
-            if hrow["target_context_id"] and hrow["target_context_id"] != tgt_cid:
-                raise PermissionError("Target context identity mismatch with launched handoff target")
-            if hrow["target_provider"] and hrow["target_provider"] != tgt_prov:
-                raise PermissionError("Target provider mismatch with launched handoff provider")
-            if tgt_cid == hrow["source_context_id"]:
-                raise PermissionError("Target context cannot be the same as source context")
+
+            # Re-verify launch attestation HMAC and restore acknowledgement HMAC
+            launch_att = json.loads(hrow["launch_attestation_json"] or "{}")
+            expected_launch_hmac = _hmac_canonical(key, "context-launch-attestation-v1", launch_att)
+            if not hmac.compare_digest(expected_launch_hmac, str(hrow["launch_attestation_hmac"] or "")):
+                raise PermissionError("Launch attestation HMAC verification failed during confirm")
+
+            restore_ack = json.loads(hrow["restore_ack_json"] or "{}")
+            expected_ack_hmac = _hmac_canonical(key, "context-restore-ack-v1", restore_ack)
+            if (
+                not hmac.compare_digest(expected_ack_hmac, str(hrow["restore_ack_hmac"] or ""))
+                or not hmac.compare_digest(expected_ack_hmac, restore_ack_hmac)
+            ):
+                raise PermissionError("Forged or mismatched restore_ack_hmac during confirm")
+
+            if (
+                restore_ack.get("target_context_id") != tgt_cid
+                or restore_ack.get("target_provider") != tgt_prov
+                or hrow["target_context_id"] != tgt_cid
+                or hrow["target_provider"] != tgt_prov
+            ):
+                raise PermissionError("Target context identity/provider mismatch with attested restore")
 
             pkg = json.loads(hrow["package_json"])
             live_handoff_sha = compute_handoff_sha256(pkg)
@@ -625,28 +958,26 @@ class ContextContinuityManager:
             if live_ev_hash != pkg["artifacts"].get("latest_evidence_hash") or live_ev_hash != verified_evidence_hash:
                 raise PermissionError("Evidence hash mismatch during handoff restore")
 
-            # Enforce authorization non-escalation & no direct Session Grant reuse
+            # Enforce non-escalation using the REAL ledger scope (never caller-claimed scope!)
             source_scope = json.loads(hrow["source_scope_json"])
-            validate_scope_narrowing(source_scope=source_scope, target_scope=target_scope)
+            validate_scope_narrowing(source_scope=source_scope, target_scope=ledger_target_scope)
 
-            # Verify source context has not already been retired by another handoff
+            # Verify source context is still active (blocks concurrent competing handoffs!)
             src_cid = hrow["source_context_id"]
             sreg = db.execute(
                 "SELECT status, generation FROM context_registry WHERE context_id = ?",
                 (src_cid,),
             ).fetchone()
             if sreg is None or sreg["status"] == "RETIRED":
-                raise PermissionError(f"Source context {src_cid} is no longer active for migration")
+                raise PermissionError(f"Source context {src_cid} is already RETIRED; concurrent handoff fenced")
             next_gen = int(sreg["generation"]) + 1
 
             # Atomic Authority Transfer:
-            # 1. Retire source context (fenced immediately)
             db.execute(
                 "UPDATE context_registry SET status='RETIRED', superseded_by=?, updated_at=? "
                 "WHERE context_id=?",
                 (tgt_cid, now_iso, src_cid),
             )
-            # 2. Register and activate target context at next generation
             db.execute(
                 "INSERT INTO context_registry("
                 "context_id, provider, task_id, role, status, generation, "
@@ -654,23 +985,30 @@ class ContextContinuityManager:
                 ") VALUES (?,?,?,?,?,?,?,NULL,?,?)",
                 (tgt_cid, tgt_prov, hrow["task_id"], hrow["role"], "ACTIVE", next_gen, src_cid, now_iso, now_iso),
             )
-            # 3. Rebind the migrating role in Shared Task State to target context
             role = hrow["role"]
             contract[role] = {"context_id": tgt_cid, "provider": tgt_prov}
-            if target_scope.get("session_grant_id"):
-                contract["authorization"]["session_grant_id"] = target_scope["session_grant_id"]
+            contract["authorization"]["session_grant_id"] = ledger_target_scope["session_grant_id"]
+            contract["authorization"]["stop_epoch"] = ledger_target_scope["epoch"]
+            contract["authorization"]["expires_at"] = datetime.fromtimestamp(
+                ledger_target_scope["expires_at"], tz=timezone.utc
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
             db.execute(
                 "UPDATE collab_tasks SET contract_json=?, updated_at=? WHERE task_id=?",
                 (_canonical_json(contract), now_iso, hrow["task_id"]),
             )
-            # 4. Finalize handoff as CONFIRMED
             pkg["target_context_id"] = tgt_cid
             pkg["target_provider"] = tgt_prov
             pkg["target_generation"] = next_gen
             db.execute(
-                "UPDATE context_handoffs SET target_context_id=?, target_provider=?, "
-                "status='CONFIRMED', package_json=?, updated_at=? WHERE handoff_id=?",
-                (tgt_cid, tgt_prov, _canonical_json(pkg), now_iso, handoff_id),
+                "UPDATE context_handoffs SET status='CONFIRMED', package_json=?, updated_at=? "
+                "WHERE handoff_id=?",
+                (_canonical_json(pkg), now_iso, handoff_id),
+            )
+            # Automatically abort any other competing PENDING/LAUNCHED/RESTORE_VERIFIED handoffs for src_cid
+            db.execute(
+                "UPDATE context_handoffs SET status='SUPERSEDED', updated_at=? "
+                "WHERE source_context_id=? AND handoff_id!=? AND status IN ('PENDING','LAUNCHED','RESTORE_VERIFIED')",
+                (now_iso, src_cid, handoff_id),
             )
 
         return {
@@ -683,6 +1021,7 @@ class ContextContinuityManager:
             "generation": next_gen,
             "task_id": hrow["task_id"],
             "role": role,
+            "verified_session_grant_id": ledger_target_scope["session_grant_id"],
         }
 
     def abort_handoff(self, *, handoff_id: str, reason: str = "restore_failed") -> dict[str, Any]:
@@ -696,7 +1035,7 @@ class ContextContinuityManager:
             ).fetchone()
             if hrow is None:
                 raise KeyError(f"Unknown handoff: {handoff_id}")
-            if hrow["status"] != "PENDING":
+            if hrow["status"] not in ("PENDING", "LAUNCHED", "RESTORE_VERIFIED"):
                 raise PermissionError(f"Cannot abort handoff in status {hrow['status']}")
             db.execute(
                 "UPDATE context_handoffs SET status='ABORTED', updated_at=? WHERE handoff_id=?",
@@ -735,6 +1074,8 @@ class ContextContinuityManager:
                     "target_provider": r["target_provider"],
                     "status": r["status"],
                     "handoff_sha256": r["handoff_sha256"],
+                    "has_launch_attestation": bool(r["launch_attestation_hmac"]),
+                    "has_restore_ack": bool(r["restore_ack_hmac"]),
                     "created_at": r["created_at"],
                     "updated_at": r["updated_at"],
                 }

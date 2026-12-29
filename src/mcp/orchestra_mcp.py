@@ -29,7 +29,11 @@ from src.orchestra.supervisor import Supervisor
 from src.orchestra.action_policy import ActionPolicy
 from src.orchestra.operator_approval import OperatorApprovalService
 from src.orchestra.collaboration_contract import SharedCollaborationStore, SharedContractAdapter
-from src.orchestra.context_continuity import ContextCapacityMonitor, ContextContinuityManager
+from src.orchestra.context_continuity import (
+    ContextCapacityMonitor,
+    ContextContinuityManager,
+    RelayContextLauncher,
+)
 from src.mcp.proxy_mcp import ExternalMCPProxy
 from src.qa.runner import redact
 from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
@@ -437,8 +441,50 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "orchestra_context_launch_target",
+        "description": "Launch and attest a real target WebUI context via the Authenticated Extension Relay (fail-closed; issues launch_attestation_hmac and restore_challenge_nonce).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "target_context_id": {"type": "string"},
+                "target_provider": {"type": "string"},
+                "relay_port": {"type": "integer"},
+            },
+            "required": ["handoff_id", "target_context_id", "target_provider"],
+        },
+    },
+    {
+        "name": "orchestra_context_record_restore",
+        "description": "Verify and record server-attested restore acknowledgement from a LAUNCHED target context using the server-issued restore_challenge_nonce.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "target_context_id": {"type": "string"},
+                "target_provider": {"type": "string"},
+                "tab_id": {"type": "string"},
+                "url": {"type": "string"},
+                "restore_challenge_nonce": {"type": "string"},
+                "restored_handoff_sha256": {"type": "string"},
+                "restored_task_snapshot_hash": {"type": "string"},
+                "restored_evidence_hash": {"type": ["string", "null"]},
+            },
+            "required": [
+                "handoff_id",
+                "target_context_id",
+                "target_provider",
+                "tab_id",
+                "url",
+                "restore_challenge_nonce",
+                "restored_handoff_sha256",
+                "restored_task_snapshot_hash",
+            ],
+        },
+    },
+    {
         "name": "orchestra_context_confirm_handoff",
-        "description": "Validate Handoff Package integrity, Task/Evidence hashes, and non-escalating target scope, then atomically transfer authority and retire source context.",
+        "description": "Validate server-attested launch+restore HMACs and real OperatorApprovalService SQLite Session Grant, then atomically transfer authority and retire source context.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -448,7 +494,8 @@ MCP_TOOLS = [
                 "expected_handoff_sha256": {"type": "string"},
                 "verified_task_snapshot_hash": {"type": "string"},
                 "verified_evidence_hash": {"type": ["string", "null"]},
-                "target_scope": {"type": "object"},
+                "target_session_grant_id": {"type": "string"},
+                "restore_ack_hmac": {"type": "string"},
             },
             "required": [
                 "handoff_id",
@@ -456,7 +503,8 @@ MCP_TOOLS = [
                 "target_provider",
                 "expected_handoff_sha256",
                 "verified_task_snapshot_hash",
-                "target_scope",
+                "target_session_grant_id",
+                "restore_ack_hmac",
             ],
         },
     },
@@ -1696,7 +1744,7 @@ class OrchestraMCPServer:
             }
 
         if name == "orchestra_context_create_handoff":
-            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
             pkg = mgr.create_handoff_package(
                 task_id=str(args.get("task_id") or "").strip(),
                 project_id=str(args.get("project_id") or "").strip(),
@@ -1717,31 +1765,59 @@ class OrchestraMCPServer:
             )
             return {"ok": True, "handoff": pkg}
 
+        if name == "orchestra_context_launch_target":
+            if not self._allow_active_execution:
+                raise PermissionError(
+                    "Active context launch disabled by operator launch policy"
+                )
+            relay_port = args.get("relay_port")
+            if relay_port is not None and type(relay_port) is not int:
+                raise ValueError("relay_port must be an integer")
+            launcher = RelayContextLauncher(port=relay_port)
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.launch_target_context(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                target_context_id=str(args.get("target_context_id") or "").strip(),
+                target_provider=str(args.get("target_provider") or "").strip(),
+                launcher_fn=launcher,
+            )
+
+        if name == "orchestra_context_record_restore":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.record_restore_acknowledgement(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                target_context_id=str(args.get("target_context_id") or "").strip(),
+                target_provider=str(args.get("target_provider") or "").strip(),
+                tab_id=str(args.get("tab_id") or "").strip(),
+                url=str(args.get("url") or "").strip(),
+                restore_challenge_nonce=str(args.get("restore_challenge_nonce") or "").strip(),
+                restored_handoff_sha256=str(args.get("restored_handoff_sha256") or "").strip(),
+                restored_task_snapshot_hash=str(args.get("restored_task_snapshot_hash") or "").strip(),
+                restored_evidence_hash=args.get("restored_evidence_hash"),
+            )
+
         if name == "orchestra_context_confirm_handoff":
-            mgr = ContextContinuityManager(self._resolve_sup_runtime())
-            target_scope = args.get("target_scope")
-            if not isinstance(target_scope, dict):
-                raise ValueError("target_scope must be an object")
-            res = mgr.confirm_handoff_restore(
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.confirm_handoff_restore(
                 handoff_id=str(args.get("handoff_id") or "").strip(),
                 target_context_id=str(args.get("target_context_id") or "").strip(),
                 target_provider=str(args.get("target_provider") or "").strip(),
                 expected_handoff_sha256=str(args.get("expected_handoff_sha256") or "").strip(),
                 verified_task_snapshot_hash=str(args.get("verified_task_snapshot_hash") or "").strip(),
                 verified_evidence_hash=args.get("verified_evidence_hash"),
-                target_scope=target_scope,
+                target_session_grant_id=str(args.get("target_session_grant_id") or "").strip(),
+                restore_ack_hmac=str(args.get("restore_ack_hmac") or "").strip(),
             )
-            return res
 
         if name == "orchestra_context_abort_handoff":
-            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
             return mgr.abort_handoff(
                 handoff_id=str(args.get("handoff_id") or "").strip(),
                 reason=str(args.get("reason") or "restore_failed").strip(),
             )
 
         if name == "orchestra_context_get_lineage":
-            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
             return {"ok": True, **mgr.get_lineage(str(args.get("task_id") or "").strip())}
 
         raise ValueError(f"Unknown tool: {name}")
