@@ -1,24 +1,26 @@
 """Autonomous Context Continuity & Handoff Contract (v1.0).
 
-Hardened workflow enforcing verified launch, server-attested restore, and real
-OperatorApprovalService SQLite ledger verification:
+Security-hardened continuity workflow with relay-verified launch & restore proofs,
+expiring single-use challenge nonces, and atomic ledger-locked authority transfer:
   create_handoff (PENDING)
-    -> launch_target_context (LAUNCHED + launch_attestation_hmac + restore_challenge_nonce)
-    -> record_restore_acknowledgement (RESTORE_VERIFIED + restore_ack_hmac)
-    -> confirm_handoff_restore (CONFIRMED + real ledger Session Grant verification + atomic fencing)
+    -> launch_target_context (LAUNCHED + RelayContextLauncher + unique document_binding
+                              + launch_attestation_hmac + expiring restore_challenge_nonce)
+    -> record_restore_acknowledgement (RESTORE_VERIFIED + RelayRestoreVerifier direct probe
+                                       + single-use/TTL nonce + restore_ack_hmac)
+    -> confirm_handoff_restore (CONFIRMED; holds action_grants.sqlite3 BEGIN IMMEDIATE
+                                across ledger Session Grant check AND atomic authority transfer)
 
 Security invariants:
-- Fail-closed target launch: NEVER fabricates `launched=True` when no verified launcher exists.
-- `RelayContextLauncher` communicates strictly with the loopback Authenticated Extension Relay
-  using `X-Orchestra-Worker-Token`, refuses reserved ports, and verifies approved provider hosts.
-- Restore acknowledgement requires the server-issued `restore_challenge_nonce`, verified
-  `launch_attestation_hmac`, and exact matching hashes (`handoff_sha256`, `task.snapshot_hash`,
-  `evidence_hash`).
-- Target `session_grant_id` is ALWAYS verified directly against `OperatorApprovalService`'s
-  SQLite ledger (`action_grants.sqlite3`: exists, not revoked, not expired, current epoch,
-  not stopped, never reused from source, and actual ledger scope <= source scope).
-- Atomic SQLite BEGIN IMMEDIATE fencing guarantees Single Active Execution Authority even under
-  concurrent handoff confirmation races; failed/aborted handoffs retain Source Context ACTIVE.
+- Fail-closed target launch: NEVER fabricates `launched=True` or a fallback `document_binding`.
+- `RelayContextLauncher` & `RelayRestoreVerifier` communicate strictly with loopback
+  Authenticated Extension Relay using `X-Orchestra-Worker-Token`, refuse reserved ports,
+  and enforce approved provider hosts.
+- Restore proof MUST come directly from `RelayRestoreVerifier` (never caller self-attestation),
+  proving matching `tab_id`, `url`, `document_binding`, `handoff_sha256`, `task.snapshot_hash`,
+  `evidence_hash`, and an unexpired single-use `restore_challenge_nonce`.
+- Strict lock ordering (`action_grants.sqlite3 BEGIN IMMEDIATE` -> `collaboration_tasks.sqlite3
+  BEGIN IMMEDIATE`) eliminates TOCTOU races between Session Grant revocation / Emergency Stop
+  and handoff authority transfer, with zero deadlock risk.
 """
 from __future__ import annotations
 
@@ -48,9 +50,18 @@ from src.orchestra.operator_approval import (
 HANDOFF_VERSION = "1.0"
 DEFAULT_WARN_THRESHOLD = 0.75
 DEFAULT_MIGRATE_THRESHOLD = 0.85
+RESTORE_CHALLENGE_TTL = 180  # seconds; short-lived single-use challenge
 SAFE_CONTEXT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 SAFE_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.\-]{0,31}$")
 _CDP_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_DOC_BINDING_RE = re.compile(r"^[A-Za-z0-9_.\-:]{16,128}$")
+_FORBIDDEN_FALLBACK_BINDINGS = frozenset({
+    "cdp_unique_context_v1",
+    "default",
+    "unknown",
+    "none",
+    "placeholder",
+})
 _RESERVED_PORTS = frozenset({8765, 9121, 9122, 19322})
 
 PROVIDER_LAUNCH_URLS: dict[str, str] = {
@@ -117,6 +128,16 @@ def _validate_provider(provider: Any, label: str = "provider") -> str:
     val = str(provider or "").strip().lower()
     if not SAFE_PROVIDER_RE.fullmatch(val):
         raise ValueError(f"Invalid {label}: {provider!r}")
+    return val
+
+
+def validate_document_binding(raw_binding: Any) -> str:
+    """Require a verifiable, non-constant relay-issued document identity (no fallback)."""
+    val = str(raw_binding or "").strip()
+    if not val or val.lower() in _FORBIDDEN_FALLBACK_BINDINGS or not _DOC_BINDING_RE.fullmatch(val):
+        raise PermissionError(
+            f"Missing or non-verifiable relay document_binding identity: {raw_binding!r}"
+        )
     return val
 
 
@@ -241,7 +262,7 @@ class ContextCapacityMonitor:
 
 
 # ---------------------------------------------------------------------------
-# 2. Authenticated Relay Context Launcher (Real Provider Tab Launch)
+# 2. Authenticated Relay Context Launcher & Restore Verifier (Loopback Only)
 # ---------------------------------------------------------------------------
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -249,11 +270,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class RelayContextLauncher:
-    """Opens a verified WebUI target context via the Authenticated Extension Relay (loopback only).
+def _resolve_relay_config(port: int | None, worker_token: str | None) -> tuple[int, str]:
+    raw_port = port if port is not None else int(os.environ.get("ORCHESTRA_CDP_AUTH_PORT", "9222"))
+    if type(raw_port) is not int or not (1024 <= raw_port <= 65535) or raw_port in _RESERVED_PORTS:
+        raise PermissionError(f"Refusing invalid or reserved relay port: {raw_port!r}")
+    tok = worker_token if worker_token is not None else os.environ.get("ORCHESTRA_CDP_WORKER_TOKEN", "")
+    if not isinstance(tok, str) or not _CDP_TOKEN_RE.fullmatch(tok):
+        raise PermissionError("Valid ORCHESTRA_CDP_WORKER_TOKEN is required for authenticated relay access")
+    return raw_port, tok
 
-    Requires a valid `ORCHESTRA_CDP_WORKER_TOKEN` and refuses reserved ports or
-    unapproved target URLs. Returns verifiable tab/document identity metadata.
+
+class RelayContextLauncher:
+    """Opens a verified WebUI target context via the Authenticated Extension Relay.
+
+    Never uses a fallback `document_binding` constant: the relay MUST return a
+    verifiable unique document identity (`document_binding_id` / `document_binding`).
     """
 
     def __init__(
@@ -263,14 +294,7 @@ class RelayContextLauncher:
         worker_token: str | None = None,
         timeout: float = 5.0,
     ):
-        raw_port = port if port is not None else int(os.environ.get("ORCHESTRA_CDP_AUTH_PORT", "9222"))
-        if type(raw_port) is not int or not (1024 <= raw_port <= 65535) or raw_port in _RESERVED_PORTS:
-            raise PermissionError(f"Refusing invalid or reserved relay port: {raw_port!r}")
-        tok = worker_token if worker_token is not None else os.environ.get("ORCHESTRA_CDP_WORKER_TOKEN", "")
-        if not isinstance(tok, str) or not _CDP_TOKEN_RE.fullmatch(tok):
-            raise PermissionError("Valid ORCHESTRA_CDP_WORKER_TOKEN is required to launch target context via relay")
-        self.port = raw_port
-        self.worker_token = tok
+        self.port, self.worker_token = _resolve_relay_config(port, worker_token)
         self.timeout = float(timeout)
 
     def __call__(self, request_info: dict[str, Any]) -> dict[str, Any]:
@@ -294,9 +318,13 @@ class RelayContextLauncher:
             raise RuntimeError("Invalid relay launch response")
 
         tab_id = str(data.get("id") or data.get("tabId") or "").strip()
-        actual_url = validate_provider_url(provider, str(data.get("url") or ""))
         if not tab_id:
-            raise RuntimeError("Relay did not return a verifiable target tab_id")
+            raise PermissionError("Relay did not return a verifiable target tab_id")
+        actual_url = validate_provider_url(provider, str(data.get("url") or ""))
+        # Strict: NO constant fallback! Relay must supply a real unique document identity.
+        doc_binding = validate_document_binding(
+            data.get("document_binding_id") or data.get("documentBindingId") or data.get("document_binding")
+        )
 
         return {
             "launched": True,
@@ -304,8 +332,65 @@ class RelayContextLauncher:
             "relay_port": self.port,
             "tab_id": tab_id,
             "url": actual_url,
-            "document_binding": str(data.get("document_binding") or data.get("documentBinding") or "cdp_unique_context_v1"),
+            "document_binding": doc_binding,
             "launched_at": _utc_now_iso(),
+        }
+
+
+class RelayRestoreVerifier:
+    """Independently probes the Authenticated Extension Relay to verify restore on the target tab.
+
+    Never trusts caller-asserted restore claims: sends the server-issued
+    `restore_challenge_nonce` + expected hashes to the authenticated relay and
+    validates the target tab's verified DOM/document response.
+    """
+
+    def __init__(
+        self,
+        *,
+        port: int | None = None,
+        worker_token: str | None = None,
+        timeout: float = 5.0,
+    ):
+        self.port, self.worker_token = _resolve_relay_config(port, worker_token)
+        self.timeout = float(timeout)
+
+    def __call__(self, probe_request: dict[str, Any]) -> dict[str, Any]:
+        provider = _validate_provider(probe_request.get("target_provider"))
+        endpoint = f"http://127.0.0.1:{self.port}/orchestra/verify-restore"
+        payload = json.dumps(probe_request, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            method="POST",
+            headers={
+                "X-Orchestra-Worker-Token": self.worker_token,
+                "Content-Type": "application/json",
+            },
+        )
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=self.timeout) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("verified") is not True:
+            raise PermissionError("Relay did not verify target tab handoff restore")
+
+        actual_url = validate_provider_url(provider, str(data.get("url") or ""))
+        doc_binding = validate_document_binding(
+            data.get("document_binding_id") or data.get("document_binding")
+        )
+        return {
+            "verified": True,
+            "transport": "authenticated_cdp_relay",
+            "relay_port": self.port,
+            "tab_id": str(data.get("tab_id") or "").strip(),
+            "url": actual_url,
+            "document_binding": doc_binding,
+            "echoed_challenge_nonce": str(data.get("echoed_challenge_nonce") or "").strip(),
+            "restored_handoff_sha256": str(data.get("restored_handoff_sha256") or "").strip(),
+            "restored_task_snapshot_hash": str(data.get("restored_task_snapshot_hash") or "").strip(),
+            "restored_evidence_hash": data.get("restored_evidence_hash"),
+            "verified_at": str(data.get("verified_at") or _utc_now_iso()),
         }
 
 
@@ -355,11 +440,11 @@ def validate_scope_narrowing(
 
 
 # ---------------------------------------------------------------------------
-# 4. Context Registry, Handoff Generator, Verified Launcher & Restorer
+# 4. Context Registry, Handoff Generator, Relay-Verified Restore & Atomic Confirm
 # ---------------------------------------------------------------------------
 
 class ContextContinuityManager:
-    """Manages Context Registry, Handoff Package generation, verified launch/restore, and atomic fencing."""
+    """Manages Context Registry, Handoff Packages, relay-verified restore, and atomic ledger-locked confirm."""
 
     def __init__(self, runtime_root: Path, *, signing_key: str | None = None):
         self.runtime_root = Path(runtime_root).resolve()
@@ -405,66 +490,65 @@ class ContextContinuityManager:
                 "launch_attestation_json TEXT, "
                 "launch_attestation_hmac TEXT, "
                 "restore_challenge_nonce TEXT, "
+                "restore_challenge_expires_at INTEGER, "
+                "restore_challenge_used INTEGER NOT NULL DEFAULT 0, "
                 "restore_ack_json TEXT, "
                 "restore_ack_hmac TEXT, "
                 "created_at TEXT NOT NULL, "
                 "updated_at TEXT NOT NULL)"
             )
-            # Additive schema migration for existing DBs created before attestation columns
             cols = {
                 r[1]
                 for r in db.execute("PRAGMA table_info(context_handoffs)").fetchall()
             }
-            for col_name in (
-                "launch_attestation_json",
-                "launch_attestation_hmac",
-                "restore_challenge_nonce",
-                "restore_ack_json",
-                "restore_ack_hmac",
+            for col_name, col_def in (
+                ("launch_attestation_json", "TEXT"),
+                ("launch_attestation_hmac", "TEXT"),
+                ("restore_challenge_nonce", "TEXT"),
+                ("restore_challenge_expires_at", "INTEGER"),
+                ("restore_challenge_used", "INTEGER NOT NULL DEFAULT 0"),
+                ("restore_ack_json", "TEXT"),
+                ("restore_ack_hmac", "TEXT"),
             ):
                 if col_name not in cols:
-                    db.execute(f"ALTER TABLE context_handoffs ADD COLUMN {col_name} TEXT")
+                    db.execute(f"ALTER TABLE context_handoffs ADD COLUMN {col_name} {col_def}")
 
-    def _verify_real_session_grant_in_ledger(self, session_grant_id: str) -> dict[str, Any]:
-        """Verify target session_grant_id directly against OperatorApprovalService's SQLite ledger.
-
-        Never trusts caller-supplied scope claims; returns authoritative scope from SQLite.
-        """
+    def _verify_session_grant_in_locked_ledger(
+        self,
+        ldb: sqlite3.Connection,
+        session_grant_id: str,
+        now: int,
+    ) -> dict[str, Any]:
+        """Verify target session_grant_id inside an ALREADY-HELD `BEGIN IMMEDIATE` ledger tx."""
         if not isinstance(session_grant_id, str) or not session_grant_id.strip():
             raise PermissionError("Missing target session_grant_id")
-        if not self.ledger_path.is_file():
-            raise PermissionError("Operator action grant ledger not found; cannot verify session grant")
+        ctrl = ldb.execute("SELECT stopped, epoch FROM policy_control WHERE id=1").fetchone()
+        stopped = bool(ctrl["stopped"]) if ctrl else False
+        epoch = int(ctrl["epoch"]) if ctrl else 0
+        if stopped:
+            raise PermissionError("Emergency stop active; target session grant rejected")
 
-        now = int(time.time())
-        with closing(sqlite3.connect(self.ledger_path, timeout=5)) as ldb:
-            ldb.row_factory = sqlite3.Row
-            ctrl = ldb.execute("SELECT stopped, epoch FROM policy_control WHERE id=1").fetchone()
-            stopped = bool(ctrl["stopped"]) if ctrl else False
-            epoch = int(ctrl["epoch"]) if ctrl else 0
-            if stopped:
-                raise PermissionError("Emergency stop active; target session grant rejected")
+        row = ldb.execute(
+            "SELECT * FROM scoped_session_grants WHERE grant_id = ?",
+            (session_grant_id,),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("Target session_grant_id does not exist in OperatorApprovalService ledger")
+        if bool(row["revoked"]):
+            raise PermissionError("Target session_grant_id has been revoked")
+        if int(row["epoch"]) != epoch:
+            raise PermissionError("Target session_grant_id invalidated by operator stop epoch")
+        if now >= int(row["expires_at"]):
+            raise PermissionError("Target session_grant_id has expired")
 
-            row = ldb.execute(
-                "SELECT * FROM scoped_session_grants WHERE grant_id = ?",
-                (session_grant_id,),
-            ).fetchone()
-            if row is None:
-                raise PermissionError("Target session_grant_id does not exist in OperatorApprovalService ledger")
-            if bool(row["revoked"]):
-                raise PermissionError("Target session_grant_id has been revoked")
-            if int(row["epoch"]) != epoch:
-                raise PermissionError("Target session_grant_id invalidated by operator stop epoch")
-            if now >= int(row["expires_at"]):
-                raise PermissionError("Target session_grant_id has expired")
-
-            return {
-                "session_grant_id": row["grant_id"],
-                "canonical_workspace_id": row["workspace_id"],
-                "workers": json.loads(row["workers_json"]),
-                "actions": json.loads(row["actions_json"]),
-                "epoch": int(row["epoch"]),
-                "expires_at": int(row["expires_at"]),
-            }
+        return {
+            "session_grant_id": row["grant_id"],
+            "canonical_workspace_id": row["workspace_id"],
+            "workers": json.loads(row["workers_json"]),
+            "actions": json.loads(row["actions_json"]),
+            "epoch": int(row["epoch"]),
+            "expires_at": int(row["expires_at"]),
+        }
 
     def register_context(
         self,
@@ -683,17 +767,21 @@ class ContextContinuityManager:
         target_context_id: str,
         target_provider: str,
         launcher_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        challenge_ttl: int = RESTORE_CHALLENGE_TTL,
     ) -> dict[str, Any]:
-        """Launch and attest a real target WebUI context (fail-closed; never fakes launch)."""
+        """Launch and attest a real target WebUI context with non-fallback document_binding and expiring nonce."""
         tgt_cid = _validate_context_id(target_context_id, "target_context_id")
         tgt_prov = _validate_provider(target_provider, "target_provider")
         if launcher_fn is None:
             raise PermissionError(
                 "Target context launch requires a verified Provider Context Launcher (e.g. RelayContextLauncher); refusing unverified launch"
             )
+        if type(challenge_ttl) is not int or not (1 <= challenge_ttl <= 600):
+            raise ValueError("challenge_ttl must be an integer between 1 and 600 seconds")
         key = self._signing_key()
         if not valid_secret(key):
             raise PermissionError("Operator signing key required to sign launch attestation")
+        now_ts = int(time.time())
         now_iso = _utc_now_iso()
 
         with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
@@ -715,7 +803,6 @@ class ContextContinuityManager:
                 raise PermissionError(f"Target context {tgt_cid} already exists in registry")
             pkg = json.loads(hrow["package_json"])
 
-        # Invoke real launcher outside DB lock (bounded I/O)
         launch_meta = launcher_fn(
             {
                 "handoff_id": handoff_id,
@@ -731,13 +818,13 @@ class ContextContinuityManager:
         if not tab_id:
             raise PermissionError("Target context launcher must return a verifiable tab_id")
         verified_url = validate_provider_url(tgt_prov, str(launch_meta.get("url") or ""))
-        doc_binding = str(launch_meta.get("document_binding") or "").strip()
-        if not doc_binding:
-            raise PermissionError("Target context launcher must return document_binding evidence")
+        # Strict: must be a real relay-verified document identity (no constant fallback)
+        doc_binding = validate_document_binding(launch_meta.get("document_binding"))
 
         challenge_nonce = "rc_" + secrets.token_hex(24)
+        challenge_expires_at = now_ts + challenge_ttl
         attestation = {
-            "v": 1,
+            "v": 2,
             "handoff_id": handoff_id,
             "target_context_id": tgt_cid,
             "target_provider": tgt_prov,
@@ -747,14 +834,16 @@ class ContextContinuityManager:
             "transport": str(launch_meta.get("transport") or "verified_launcher"),
             "launched_at": str(launch_meta.get("launched_at") or now_iso),
             "restore_challenge_nonce": challenge_nonce,
+            "restore_challenge_expires_at": challenge_expires_at,
         }
-        att_hmac = _hmac_canonical(key, "context-launch-attestation-v1", attestation)
+        att_hmac = _hmac_canonical(key, "context-launch-attestation-v2", attestation)
 
         with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             cur = db.execute(
                 "UPDATE context_handoffs SET target_context_id=?, target_provider=?, status='LAUNCHED', "
-                "launch_attestation_json=?, launch_attestation_hmac=?, restore_challenge_nonce=?, updated_at=? "
+                "launch_attestation_json=?, launch_attestation_hmac=?, restore_challenge_nonce=?, "
+                "restore_challenge_expires_at=?, restore_challenge_used=0, updated_at=? "
                 "WHERE handoff_id=? AND status='PENDING'",
                 (
                     tgt_cid,
@@ -762,6 +851,7 @@ class ContextContinuityManager:
                     _canonical_json(attestation),
                     att_hmac,
                     challenge_nonce,
+                    challenge_expires_at,
                     now_iso,
                     handoff_id,
                 ),
@@ -778,30 +868,36 @@ class ContextContinuityManager:
             "launch_attestation": attestation,
             "launch_attestation_hmac": att_hmac,
             "restore_challenge_nonce": challenge_nonce,
+            "restore_challenge_expires_at": challenge_expires_at,
         }
 
-    def record_restore_acknowledgement(
+    def verify_and_record_restore(
         self,
         *,
         handoff_id: str,
         target_context_id: str,
         target_provider: str,
-        tab_id: str,
-        url: str,
-        restore_challenge_nonce: str,
-        restored_handoff_sha256: str,
-        restored_task_snapshot_hash: str,
-        restored_evidence_hash: str | None,
+        restore_verifier_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Verify and record server-attested restore acknowledgement from the launched target context."""
+        """Independently verify restore directly from the Authenticated Extension Relay (zero caller trust).
+
+        - Consumes `restore_challenge_nonce` strictly once (prevents replay) and enforces expiry.
+        - Requires `tab_id`, `url`, `document_binding`, `echoed_challenge_nonce`, and all
+          package/task/evidence hashes returned by the Relay to match the launched attestation.
+        """
         tgt_cid = _validate_context_id(target_context_id, "target_context_id")
         tgt_prov = _validate_provider(target_provider, "target_provider")
-        verified_url = validate_provider_url(tgt_prov, url)
+        if restore_verifier_fn is None:
+            raise PermissionError(
+                "Restore verification requires a verified RelayRestoreVerifier; refusing caller-asserted restore proof"
+            )
         key = self._signing_key()
         if not valid_secret(key):
-            raise PermissionError("Operator signing key required to attest restore acknowledgement")
+            raise PermissionError("Operator signing key required to attest restore verification")
+        now_ts = int(time.time())
         now_iso = _utc_now_iso()
 
+        # 1. Atomically inspect LAUNCHED handoff, verify launch attestation & nonce expiry, and claim single-use nonce.
         with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.row_factory = sqlite3.Row
@@ -812,59 +908,101 @@ class ContextContinuityManager:
                 raise KeyError(f"Unknown handoff: {handoff_id}")
             if hrow["status"] != "LAUNCHED":
                 raise PermissionError(
-                    f"Handoff {handoff_id} must be LAUNCHED before restore acknowledgement (current: {hrow['status']})"
+                    f"Handoff {handoff_id} must be LAUNCHED before restore verification (current: {hrow['status']})"
                 )
             if not hrow["launch_attestation_json"] or not hrow["launch_attestation_hmac"]:
-                raise PermissionError("Missing launch attestation; refusing restore acknowledgement")
+                raise PermissionError("Missing launch attestation; refusing restore verification")
 
             launch_att = json.loads(hrow["launch_attestation_json"])
-            expected_launch_hmac = _hmac_canonical(key, "context-launch-attestation-v1", launch_att)
-            if not hmac.compare_digest(expected_launch_hmac, hrow["launch_attestation_hmac"]):
+            expected_launch_hmac = _hmac_canonical(key, "context-launch-attestation-v2", launch_att)
+            if not hmac.compare_digest(expected_launch_hmac, str(hrow["launch_attestation_hmac"])):
                 raise PermissionError("Launch attestation HMAC verification failed")
 
-            if (
-                launch_att["target_context_id"] != tgt_cid
-                or launch_att["target_provider"] != tgt_prov
-                or launch_att["tab_id"] != str(tab_id).strip()
-            ):
-                raise PermissionError("Restore target identity or tab_id does not match launched target")
+            if launch_att["target_context_id"] != tgt_cid or launch_att["target_provider"] != tgt_prov:
+                raise PermissionError("Restore target identity/provider does not match launched target")
 
-            if not isinstance(restore_challenge_nonce, str) or not hmac.compare_digest(
-                str(hrow["restore_challenge_nonce"] or ""), restore_challenge_nonce
-            ):
-                raise PermissionError("Forged or invalid restore_challenge_nonce")
+            if int(hrow["restore_challenge_used"] or 0) != 0:
+                raise PermissionError("Restore challenge nonce already consumed (replay rejected)")
+            exp_ts = int(hrow["restore_challenge_expires_at"] or 0)
+            if now_ts >= exp_ts:
+                raise PermissionError("Restore challenge nonce expired; relaunch or abort handoff")
+
+            # Mark single-use challenge nonce consumed immediately so concurrent/replay probes fail closed.
+            db.execute(
+                "UPDATE context_handoffs SET restore_challenge_used=1, updated_at=? "
+                "WHERE handoff_id=? AND status='LAUNCHED' AND restore_challenge_used=0",
+                (now_iso, handoff_id),
+            )
 
             pkg = json.loads(hrow["package_json"])
             live_handoff_sha = compute_handoff_sha256(pkg)
-            if restored_handoff_sha256 != live_handoff_sha or live_handoff_sha != hrow["handoff_sha256"]:
-                raise PermissionError("Restored handoff_sha256 mismatch")
+            if live_handoff_sha != hrow["handoff_sha256"]:
+                raise PermissionError("Stored handoff package integrity check failed")
 
-            if restored_task_snapshot_hash != pkg["task"]["snapshot_hash"]:
-                raise PermissionError("Restored task snapshot_hash mismatch")
-            if restored_evidence_hash != pkg["artifacts"].get("latest_evidence_hash"):
-                raise PermissionError("Restored evidence_hash mismatch")
-
-            ack = {
-                "v": 1,
+            probe_request = {
                 "handoff_id": handoff_id,
                 "target_context_id": tgt_cid,
                 "target_provider": tgt_prov,
                 "tab_id": launch_att["tab_id"],
-                "url": verified_url,
-                "restore_challenge_nonce": restore_challenge_nonce,
-                "handoff_sha256": live_handoff_sha,
-                "task_snapshot_hash": restored_task_snapshot_hash,
-                "evidence_hash": restored_evidence_hash,
-                "verified_at": now_iso,
+                "expected_url": launch_att["url"],
+                "expected_document_binding": launch_att["document_binding"],
+                "restore_challenge_nonce": launch_att["restore_challenge_nonce"],
+                "expected_handoff_sha256": live_handoff_sha,
+                "expected_task_snapshot_hash": pkg["task"]["snapshot_hash"],
+                "expected_evidence_hash": pkg["artifacts"].get("latest_evidence_hash"),
             }
-            ack_hmac = _hmac_canonical(key, "context-restore-ack-v1", ack)
 
-            db.execute(
+        # 2. Independently probe Authenticated Extension Relay (outside DB lock)
+        proof = restore_verifier_fn(probe_request)
+        if not isinstance(proof, dict) or proof.get("verified") is not True:
+            raise PermissionError("Relay restore verification failed or returned unverified proof")
+
+        verified_url = validate_provider_url(tgt_prov, str(proof.get("url") or ""))
+        verified_doc_binding = validate_document_binding(proof.get("document_binding"))
+
+        if str(proof.get("tab_id") or "").strip() != launch_att["tab_id"]:
+            raise PermissionError("Relay restore proof tab_id does not match launched target tab")
+        if verified_doc_binding != launch_att["document_binding"]:
+            raise PermissionError("Target document_binding changed between launch and restore (possible reload/hijack)")
+        if not hmac.compare_digest(
+            str(launch_att["restore_challenge_nonce"]),
+            str(proof.get("echoed_challenge_nonce") or ""),
+        ):
+            raise PermissionError("Relay restore proof echoed wrong restore_challenge_nonce")
+        if str(proof.get("restored_handoff_sha256") or "") != live_handoff_sha:
+            raise PermissionError("Relay restore proof handoff_sha256 mismatch")
+        if str(proof.get("restored_task_snapshot_hash") or "") != pkg["task"]["snapshot_hash"]:
+            raise PermissionError("Relay restore proof task snapshot_hash mismatch")
+        if proof.get("restored_evidence_hash") != pkg["artifacts"].get("latest_evidence_hash"):
+            raise PermissionError("Relay restore proof evidence_hash mismatch")
+
+        ack = {
+            "v": 2,
+            "handoff_id": handoff_id,
+            "target_context_id": tgt_cid,
+            "target_provider": tgt_prov,
+            "tab_id": launch_att["tab_id"],
+            "url": verified_url,
+            "document_binding": verified_doc_binding,
+            "restore_challenge_nonce": launch_att["restore_challenge_nonce"],
+            "handoff_sha256": live_handoff_sha,
+            "task_snapshot_hash": pkg["task"]["snapshot_hash"],
+            "evidence_hash": pkg["artifacts"].get("latest_evidence_hash"),
+            "transport": str(proof.get("transport") or "authenticated_cdp_relay"),
+            "verified_at": str(proof.get("verified_at") or now_iso),
+        }
+        ack_hmac = _hmac_canonical(key, "context-restore-ack-v2", ack)
+
+        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute(
                 "UPDATE context_handoffs SET status='RESTORE_VERIFIED', "
                 "restore_ack_json=?, restore_ack_hmac=?, updated_at=? "
-                "WHERE handoff_id=? AND status='LAUNCHED'",
+                "WHERE handoff_id=? AND status='LAUNCHED' AND restore_challenge_used=1",
                 (_canonical_json(ack), ack_hmac, now_iso, handoff_id),
             )
+            if cur.rowcount != 1:
+                raise PermissionError(f"Handoff {handoff_id} state changed concurrently during restore verification")
 
         return {
             "ok": True,
@@ -886,9 +1024,13 @@ class ContextContinuityManager:
         target_session_grant_id: str,
         restore_ack_hmac: str,
     ) -> dict[str, Any]:
-        """Validate server-attested launch+restore and real ledger Session Grant, then atomically transfer authority.
+        """Atomically verify real ledger Session Grant + relay-attested restore and transfer authority.
 
-        Guarantees Single Active Execution Authority even under concurrent handoffs.
+        Uses strict lock ordering consistent with OperatorApprovalService:
+          1. action_grants.sqlite3 (BEGIN IMMEDIATE)
+          2. collaboration_tasks.sqlite3 (BEGIN IMMEDIATE)
+        Eliminates TOCTOU races between Session Grant revocation / Emergency Stop
+        and handoff authority transfer with zero deadlock risk.
         """
         tgt_cid = _validate_context_id(target_context_id, "target_context_id")
         tgt_prov = _validate_provider(target_provider, "target_provider")
@@ -897,118 +1039,146 @@ class ContextContinuityManager:
             raise PermissionError("Operator signing key required to confirm handoff restore")
         if not isinstance(restore_ack_hmac, str) or not re.fullmatch(r"[0-9a-f]{64}", restore_ack_hmac):
             raise PermissionError("Missing or invalid restore_ack_hmac")
+        if not self.ledger_path.is_file():
+            raise PermissionError("Operator action grant ledger not found; cannot verify session grant")
 
-        # 1. Verify Target Context's Session Grant directly against OperatorApprovalService's SQLite ledger.
-        ledger_target_scope = self._verify_real_session_grant_in_ledger(target_session_grant_id)
+        now_ts = int(time.time())
         now_iso = _utc_now_iso()
 
-        # 2. Atomically validate attestations, live Shared Task State, scope narrowing, and transfer authority.
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            db.row_factory = sqlite3.Row
-            hrow = db.execute(
-                "SELECT * FROM context_handoffs WHERE handoff_id = ?", (handoff_id,)
-            ).fetchone()
-            if hrow is None:
-                raise KeyError(f"Unknown handoff: {handoff_id}")
-            if hrow["status"] != "RESTORE_VERIFIED":
-                raise PermissionError(
-                    f"Handoff {handoff_id} must be RESTORE_VERIFIED before confirm (current: {hrow['status']})"
+        # Lock 1: action_grants.sqlite3 (BEGIN IMMEDIATE) — serializes against revoke_session_grant & emergency_stop
+        with closing(sqlite3.connect(self.ledger_path, timeout=10)) as ldb, ldb:
+            ldb.row_factory = sqlite3.Row
+            ldb.execute("BEGIN IMMEDIATE")
+            ledger_target_scope = self._verify_session_grant_in_locked_ledger(
+                ldb, target_session_grant_id, now_ts
+            )
+
+            # Lock 2: collaboration_tasks.sqlite3 (BEGIN IMMEDIATE) — atomic authority transfer
+            with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN IMMEDIATE")
+                hrow = db.execute(
+                    "SELECT * FROM context_handoffs WHERE handoff_id = ?", (handoff_id,)
+                ).fetchone()
+                if hrow is None:
+                    raise KeyError(f"Unknown handoff: {handoff_id}")
+                if hrow["status"] != "RESTORE_VERIFIED":
+                    raise PermissionError(
+                        f"Handoff {handoff_id} must be RESTORE_VERIFIED before confirm (current: {hrow['status']})"
+                    )
+
+                launch_att = json.loads(hrow["launch_attestation_json"] or "{}")
+                expected_launch_hmac = _hmac_canonical(key, "context-launch-attestation-v2", launch_att)
+                if not hmac.compare_digest(expected_launch_hmac, str(hrow["launch_attestation_hmac"] or "")):
+                    raise PermissionError("Launch attestation HMAC verification failed during confirm")
+
+                restore_ack = json.loads(hrow["restore_ack_json"] or "{}")
+                expected_ack_hmac = _hmac_canonical(key, "context-restore-ack-v2", restore_ack)
+                if (
+                    not hmac.compare_digest(expected_ack_hmac, str(hrow["restore_ack_hmac"] or ""))
+                    or not hmac.compare_digest(expected_ack_hmac, restore_ack_hmac)
+                ):
+                    raise PermissionError("Forged or mismatched restore_ack_hmac during confirm")
+
+                if (
+                    restore_ack.get("target_context_id") != tgt_cid
+                    or restore_ack.get("target_provider") != tgt_prov
+                    or restore_ack.get("document_binding") != launch_att.get("document_binding")
+                    or hrow["target_context_id"] != tgt_cid
+                    or hrow["target_provider"] != tgt_prov
+                ):
+                    raise PermissionError("Target context identity/provider/document_binding mismatch during confirm")
+
+                pkg = json.loads(hrow["package_json"])
+                live_handoff_sha = compute_handoff_sha256(pkg)
+                if live_handoff_sha != hrow["handoff_sha256"] or live_handoff_sha != expected_handoff_sha256:
+                    raise PermissionError("Handoff package SHA-256 verification failed")
+
+                trow = db.execute(
+                    "SELECT * FROM collab_tasks WHERE task_id = ?", (hrow["task_id"],)
+                ).fetchone()
+                if trow is None:
+                    raise KeyError(f"Task {hrow['task_id']} missing during handoff restore")
+                contract = json.loads(trow["contract_json"])
+                live_task_snap = contract["task"]["snapshot_hash"]
+                if live_task_snap != pkg["task"]["snapshot_hash"] or live_task_snap != verified_task_snapshot_hash:
+                    raise PermissionError("Shared Task State snapshot_hash mismatch during handoff restore")
+
+                live_ev_hash = contract["evidence"].get("evidence_hash")
+                if live_ev_hash != pkg["artifacts"].get("latest_evidence_hash") or live_ev_hash != verified_evidence_hash:
+                    raise PermissionError("Evidence hash mismatch during handoff restore")
+
+                source_scope = json.loads(hrow["source_scope_json"])
+                validate_scope_narrowing(source_scope=source_scope, target_scope=ledger_target_scope)
+
+                src_cid = hrow["source_context_id"]
+                sreg = db.execute(
+                    "SELECT status, generation FROM context_registry WHERE context_id = ?",
+                    (src_cid,),
+                ).fetchone()
+                if sreg is None or sreg["status"] == "RETIRED":
+                    raise PermissionError(f"Source context {src_cid} is already RETIRED; concurrent handoff fenced")
+                next_gen = int(sreg["generation"]) + 1
+
+                # Atomic Authority Transfer inside both locks:
+                db.execute(
+                    "UPDATE context_registry SET status='RETIRED', superseded_by=?, updated_at=? "
+                    "WHERE context_id=?",
+                    (tgt_cid, now_iso, src_cid),
+                )
+                db.execute(
+                    "INSERT INTO context_registry("
+                    "context_id, provider, task_id, role, status, generation, "
+                    "parent_context_id, superseded_by, created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,NULL,?,?)",
+                    (tgt_cid, tgt_prov, hrow["task_id"], hrow["role"], "ACTIVE", next_gen, src_cid, now_iso, now_iso),
+                )
+                role = hrow["role"]
+                contract[role] = {"context_id": tgt_cid, "provider": tgt_prov}
+                contract["authorization"]["session_grant_id"] = ledger_target_scope["session_grant_id"]
+                contract["authorization"]["stop_epoch"] = ledger_target_scope["epoch"]
+                contract["authorization"]["expires_at"] = datetime.fromtimestamp(
+                    ledger_target_scope["expires_at"], tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                db.execute(
+                    "UPDATE collab_tasks SET contract_json=?, updated_at=? WHERE task_id=?",
+                    (_canonical_json(contract), now_iso, hrow["task_id"]),
+                )
+                pkg["target_context_id"] = tgt_cid
+                pkg["target_provider"] = tgt_prov
+                pkg["target_generation"] = next_gen
+                db.execute(
+                    "UPDATE context_handoffs SET status='CONFIRMED', package_json=?, updated_at=? "
+                    "WHERE handoff_id=?",
+                    (_canonical_json(pkg), now_iso, handoff_id),
+                )
+                db.execute(
+                    "UPDATE context_handoffs SET status='SUPERSEDED', updated_at=? "
+                    "WHERE source_context_id=? AND handoff_id!=? AND status IN ('PENDING','LAUNCHED','RESTORE_VERIFIED')",
+                    (now_iso, src_cid, handoff_id),
                 )
 
-            # Re-verify launch attestation HMAC and restore acknowledgement HMAC
-            launch_att = json.loads(hrow["launch_attestation_json"] or "{}")
-            expected_launch_hmac = _hmac_canonical(key, "context-launch-attestation-v1", launch_att)
-            if not hmac.compare_digest(expected_launch_hmac, str(hrow["launch_attestation_hmac"] or "")):
-                raise PermissionError("Launch attestation HMAC verification failed during confirm")
-
-            restore_ack = json.loads(hrow["restore_ack_json"] or "{}")
-            expected_ack_hmac = _hmac_canonical(key, "context-restore-ack-v1", restore_ack)
-            if (
-                not hmac.compare_digest(expected_ack_hmac, str(hrow["restore_ack_hmac"] or ""))
-                or not hmac.compare_digest(expected_ack_hmac, restore_ack_hmac)
-            ):
-                raise PermissionError("Forged or mismatched restore_ack_hmac during confirm")
-
-            if (
-                restore_ack.get("target_context_id") != tgt_cid
-                or restore_ack.get("target_provider") != tgt_prov
-                or hrow["target_context_id"] != tgt_cid
-                or hrow["target_provider"] != tgt_prov
-            ):
-                raise PermissionError("Target context identity/provider mismatch with attested restore")
-
-            pkg = json.loads(hrow["package_json"])
-            live_handoff_sha = compute_handoff_sha256(pkg)
-            if live_handoff_sha != hrow["handoff_sha256"] or live_handoff_sha != expected_handoff_sha256:
-                raise PermissionError("Handoff package SHA-256 verification failed")
-
-            # Verify live Shared Task State & Evidence still match Handoff Package
-            trow = db.execute(
-                "SELECT * FROM collab_tasks WHERE task_id = ?", (hrow["task_id"],)
-            ).fetchone()
-            if trow is None:
-                raise KeyError(f"Task {hrow['task_id']} missing during handoff restore")
-            contract = json.loads(trow["contract_json"])
-            live_task_snap = contract["task"]["snapshot_hash"]
-            if live_task_snap != pkg["task"]["snapshot_hash"] or live_task_snap != verified_task_snapshot_hash:
-                raise PermissionError("Shared Task State snapshot_hash mismatch during handoff restore")
-
-            live_ev_hash = contract["evidence"].get("evidence_hash")
-            if live_ev_hash != pkg["artifacts"].get("latest_evidence_hash") or live_ev_hash != verified_evidence_hash:
-                raise PermissionError("Evidence hash mismatch during handoff restore")
-
-            # Enforce non-escalation using the REAL ledger scope (never caller-claimed scope!)
-            source_scope = json.loads(hrow["source_scope_json"])
-            validate_scope_narrowing(source_scope=source_scope, target_scope=ledger_target_scope)
-
-            # Verify source context is still active (blocks concurrent competing handoffs!)
-            src_cid = hrow["source_context_id"]
-            sreg = db.execute(
-                "SELECT status, generation FROM context_registry WHERE context_id = ?",
-                (src_cid,),
-            ).fetchone()
-            if sreg is None or sreg["status"] == "RETIRED":
-                raise PermissionError(f"Source context {src_cid} is already RETIRED; concurrent handoff fenced")
-            next_gen = int(sreg["generation"]) + 1
-
-            # Atomic Authority Transfer:
-            db.execute(
-                "UPDATE context_registry SET status='RETIRED', superseded_by=?, updated_at=? "
-                "WHERE context_id=?",
-                (tgt_cid, now_iso, src_cid),
-            )
-            db.execute(
-                "INSERT INTO context_registry("
-                "context_id, provider, task_id, role, status, generation, "
-                "parent_context_id, superseded_by, created_at, updated_at"
-                ") VALUES (?,?,?,?,?,?,?,NULL,?,?)",
-                (tgt_cid, tgt_prov, hrow["task_id"], hrow["role"], "ACTIVE", next_gen, src_cid, now_iso, now_iso),
-            )
-            role = hrow["role"]
-            contract[role] = {"context_id": tgt_cid, "provider": tgt_prov}
-            contract["authorization"]["session_grant_id"] = ledger_target_scope["session_grant_id"]
-            contract["authorization"]["stop_epoch"] = ledger_target_scope["epoch"]
-            contract["authorization"]["expires_at"] = datetime.fromtimestamp(
-                ledger_target_scope["expires_at"], tz=timezone.utc
-            ).strftime("%Y-%m-%dT%H:%M:%SZ")
-            db.execute(
-                "UPDATE collab_tasks SET contract_json=?, updated_at=? WHERE task_id=?",
-                (_canonical_json(contract), now_iso, hrow["task_id"]),
-            )
-            pkg["target_context_id"] = tgt_cid
-            pkg["target_provider"] = tgt_prov
-            pkg["target_generation"] = next_gen
-            db.execute(
-                "UPDATE context_handoffs SET status='CONFIRMED', package_json=?, updated_at=? "
-                "WHERE handoff_id=?",
-                (_canonical_json(pkg), now_iso, handoff_id),
-            )
-            # Automatically abort any other competing PENDING/LAUNCHED/RESTORE_VERIFIED handoffs for src_cid
-            db.execute(
-                "UPDATE context_handoffs SET status='SUPERSEDED', updated_at=? "
-                "WHERE source_context_id=? AND handoff_id!=? AND status IN ('PENDING','LAUNCHED','RESTORE_VERIFIED')",
-                (now_iso, src_cid, handoff_id),
+            # Record grant binding audit inside action_grants.sqlite3 before releasing Lock 1
+            ldb.execute(
+                "INSERT INTO scoped_session_audit("
+                "event_type, grant_id, actor, epoch, detail_json, created_at"
+                ") VALUES (?,?,?,?,?,?)",
+                (
+                    "HANDOFF_CONFIRMED",
+                    ledger_target_scope["session_grant_id"],
+                    "operator",
+                    ledger_target_scope["epoch"],
+                    _canonical_json(
+                        {
+                            "handoff_id": handoff_id,
+                            "task_id": hrow["task_id"],
+                            "retired_context_id": src_cid,
+                            "active_context_id": tgt_cid,
+                            "document_binding": launch_att.get("document_binding"),
+                        }
+                    ),
+                    now_iso,
+                ),
             )
 
         return {
@@ -1022,6 +1192,7 @@ class ContextContinuityManager:
             "task_id": hrow["task_id"],
             "role": role,
             "verified_session_grant_id": ledger_target_scope["session_grant_id"],
+            "verified_document_binding": launch_att.get("document_binding"),
         }
 
     def abort_handoff(self, *, handoff_id: str, reason: str = "restore_failed") -> dict[str, Any]:

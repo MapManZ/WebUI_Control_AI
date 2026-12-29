@@ -33,6 +33,7 @@ from src.orchestra.context_continuity import (
     ContextCapacityMonitor,
     ContextContinuityManager,
     RelayContextLauncher,
+    RelayRestoreVerifier,
 )
 from src.mcp.proxy_mcp import ExternalMCPProxy
 from src.qa.runner import redact
@@ -456,30 +457,16 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_context_record_restore",
-        "description": "Verify and record server-attested restore acknowledgement from a LAUNCHED target context using the server-issued restore_challenge_nonce.",
+        "description": "Independently probe the Authenticated Extension Relay via RelayRestoreVerifier to verify target tab restore (zero caller self-attestation; enforces single-use expiring challenge nonce and document_binding match).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "handoff_id": {"type": "string"},
                 "target_context_id": {"type": "string"},
                 "target_provider": {"type": "string"},
-                "tab_id": {"type": "string"},
-                "url": {"type": "string"},
-                "restore_challenge_nonce": {"type": "string"},
-                "restored_handoff_sha256": {"type": "string"},
-                "restored_task_snapshot_hash": {"type": "string"},
-                "restored_evidence_hash": {"type": ["string", "null"]},
+                "relay_port": {"type": "integer"},
             },
-            "required": [
-                "handoff_id",
-                "target_context_id",
-                "target_provider",
-                "tab_id",
-                "url",
-                "restore_challenge_nonce",
-                "restored_handoff_sha256",
-                "restored_task_snapshot_hash",
-            ],
+            "required": ["handoff_id", "target_context_id", "target_provider"],
         },
     },
     {
@@ -1783,17 +1770,20 @@ class OrchestraMCPServer:
             )
 
         if name == "orchestra_context_record_restore":
+            if not self._allow_active_execution:
+                raise PermissionError(
+                    "Active relay restore verification disabled by operator launch policy"
+                )
+            relay_port = args.get("relay_port")
+            if relay_port is not None and type(relay_port) is not int:
+                raise ValueError("relay_port must be an integer")
+            verifier = RelayRestoreVerifier(port=relay_port)
             mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
-            return mgr.record_restore_acknowledgement(
+            return mgr.verify_and_record_restore(
                 handoff_id=str(args.get("handoff_id") or "").strip(),
                 target_context_id=str(args.get("target_context_id") or "").strip(),
                 target_provider=str(args.get("target_provider") or "").strip(),
-                tab_id=str(args.get("tab_id") or "").strip(),
-                url=str(args.get("url") or "").strip(),
-                restore_challenge_nonce=str(args.get("restore_challenge_nonce") or "").strip(),
-                restored_handoff_sha256=str(args.get("restored_handoff_sha256") or "").strip(),
-                restored_task_snapshot_hash=str(args.get("restored_task_snapshot_hash") or "").strip(),
-                restored_evidence_hash=args.get("restored_evidence_hash"),
+                restore_verifier_fn=verifier,
             )
 
         if name == "orchestra_context_confirm_handoff":
