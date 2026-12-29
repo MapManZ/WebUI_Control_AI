@@ -36,6 +36,7 @@ import secrets
 import sqlite3
 import time
 from typing import Any, Callable
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -311,8 +312,13 @@ class RelayContextLauncher:
             headers={"X-Orchestra-Worker-Token": self.worker_token},
         )
         opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(req, timeout=self.timeout) as resp:
-            raw = resp.read().decode("utf-8")
+        try:
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise PermissionError(f"Authenticated relay rejected target context launch (HTTP {code})") from None
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise RuntimeError("Invalid relay launch response")
@@ -369,8 +375,13 @@ class RelayRestoreVerifier:
             },
         )
         opener = urllib.request.build_opener(_NoRedirect())
-        with opener.open(req, timeout=self.timeout) as resp:
-            raw = resp.read().decode("utf-8")
+        try:
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise PermissionError(f"Authenticated relay rejected restore verification (HTTP {code})") from None
         data = json.loads(raw)
         if not isinstance(data, dict) or data.get("verified") is not True:
             raise PermissionError("Relay did not verify target tab handoff restore")

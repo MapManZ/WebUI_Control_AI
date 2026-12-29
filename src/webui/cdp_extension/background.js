@@ -167,11 +167,62 @@ async function handleAction(action, payload) {
     });
     const finalTab = await waitForTabComplete(created.id, 4000);
     if (!finalTab || !isAllowedWebUiUrl(finalTab.url)) throw new Error("Tab redirected outside WebUI allowlist");
-    return {
+    const out = {
       id: String(finalTab.id),
       type: "page",
       title: finalTab.title || "",
       url: finalTab.url || targetUrl,
+    };
+    if (payload && typeof payload.bindingId === "string" && /^[a-f0-9]{48}$/.test(payload.bindingId)) {
+      const bound = await bindDocument(finalTab.id, payload.bindingId, out.url);
+      out.document_binding_id = bound.bindingId;
+    }
+    return out;
+  }
+
+  if (action === "verify_restore") {
+    const tabId = Number(payload && payload.tabId);
+    if (!Number.isInteger(tabId) || tabId <= 0) {
+      throw new Error("Invalid tabId for verify_restore");
+    }
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !isAllowedWebUiUrl(tab.url)) {
+      throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
+    }
+    if (typeof payload.expectedUrl !== "string" || payload.expectedUrl !== tab.url ||
+        (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+      throw new Error("Browser target binding missing or changed during verify_restore");
+    }
+    const bound = await bindDocument(tabId, payload.bindingId, tab.url);
+    const command = globalThis.OrchestraBrowserActions.build(
+      "verify_restore",
+      {
+        restore_challenge_nonce: payload.restore_challenge_nonce,
+        expected_handoff_sha256: payload.expected_handoff_sha256,
+        expected_task_snapshot_hash: payload.expected_task_snapshot_hash,
+        expected_evidence_hash: payload.expected_evidence_hash === undefined ? null : payload.expected_evidence_hash,
+      },
+      tab.url
+    );
+    const current = await chrome.tabs.get(tabId);
+    if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url) ||
+        bound.invalid || !attachedTabs.has(tabId)) {
+      bound.invalid = true;
+      throw new Error("Browser target changed before verify_restore evaluation");
+    }
+    const scoped = { ...command.params, uniqueContextId: bound.uniqueId };
+    const evalResp = await chrome.debugger.sendCommand({ tabId }, command.method, scoped);
+    const val = (evalResp && evalResp.result && evalResp.result.value) || {};
+    return {
+      verified: Boolean(val && val.verified === true),
+      tab_id: String(tabId),
+      url: tab.url,
+      document_binding_id: bound.bindingId,
+      echoed_challenge_nonce: String((val && val.echoed_challenge_nonce) || ""),
+      restored_handoff_sha256: String((val && val.restored_handoff_sha256) || ""),
+      restored_task_snapshot_hash: String((val && val.restored_task_snapshot_hash) || ""),
+      restored_evidence_hash: (val && val.restored_evidence_hash !== undefined) ? val.restored_evidence_hash : null,
+      verified_at: new Date().toISOString(),
     };
   }
 

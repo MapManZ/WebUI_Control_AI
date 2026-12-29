@@ -233,6 +233,45 @@ function createRelayServer({
   // One owner per tab; retain ownership until any in-flight action settles.
   const pageOwners = new Map();
   const MAX_PAGE_OWNERS = 128;
+  // Server-tracked launched tab document bindings (cleared on bridge reconnect).
+  const launchedBindings = new Map();
+  const MAX_LAUNCHED_BINDINGS = 256;
+  const MAX_HTTP_BODY_BYTES = 64 * 1024;
+
+  function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      const ct = String(req.headers["content-type"] || "").toLowerCase();
+      if (!ct.startsWith("application/json")) {
+        reject(Object.assign(new Error("Content-Type must be application/json"), { statusCode: 415 }));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      req.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > MAX_HTTP_BODY_BYTES) {
+          req.destroy();
+          reject(Object.assign(new Error("Request body exceeds limit"), { statusCode: 413 }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        try {
+          const text = Buffer.concat(chunks).toString("utf8");
+          const parsed = JSON.parse(text || "{}");
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            reject(Object.assign(new Error("JSON body must be an object"), { statusCode: 400 }));
+            return;
+          }
+          resolve(parsed);
+        } catch (_) {
+          reject(Object.assign(new Error("Invalid JSON body"), { statusCode: 400 }));
+        }
+      });
+      req.on("error", () => reject(Object.assign(new Error("Request read error"), { statusCode: 400 })));
+    });
+  }
 
   function sendToExtension(action, payload, timeoutMs = 15000) {
     if (!extConn) {
@@ -303,6 +342,7 @@ function createRelayServer({
         extension_connected: Boolean(extConn),
         authentication_required: true,
         document_binding: "cdp_unique_context_v1",
+        restore_verification_supported: true,
       });
       return;
     }
@@ -360,16 +400,93 @@ function createRelayServer({
         return;
       }
       try {
-        const created = await sendToExtension("open_tab", { url: targetUrl, active: false });
-        writeJson(res, 200, {
-          id: String(created.id),
+        const bindingId = crypto.randomBytes(24).toString("hex");
+        const created = await sendToExtension("open_tab", { url: targetUrl, active: false, bindingId });
+        const tabIdStr = String(created.id);
+        const tabUrl = String(created.url || targetUrl);
+        const respObj = {
+          id: tabIdStr,
           type: "page",
           title: String(created.title || ""),
-          url: String(created.url || targetUrl),
-          webSocketDebuggerUrl: `ws://${host}:${boundPort}/devtools/page/${encodeURIComponent(String(created.id))}`,
-        });
+          url: tabUrl,
+          webSocketDebuggerUrl: `ws://${host}:${boundPort}/devtools/page/${encodeURIComponent(tabIdStr)}`,
+        };
+        if (typeof created.document_binding_id === "string" && /^[a-f0-9]{48}$/.test(created.document_binding_id)) {
+          if (launchedBindings.size >= MAX_LAUNCHED_BINDINGS) {
+            const oldestKey = launchedBindings.keys().next().value;
+            if (oldestKey !== undefined) launchedBindings.delete(oldestKey);
+          }
+          launchedBindings.set(tabIdStr, {
+            bindingId: created.document_binding_id,
+            url: tabUrl,
+            bridgeGeneration,
+          });
+          respObj.document_binding_id = created.document_binding_id;
+        }
+        writeJson(res, 200, respObj);
       } catch (err) {
         writeJson(res, 502, { error: (err && err.message) || "Failed to open tab via extension" });
+      }
+      return;
+    }
+
+    if (pathname === "/orchestra/verify-restore") {
+      if (req.method !== "POST") {
+        writeJson(res, 405, { error: "Method Not Allowed: /orchestra/verify-restore requires POST" }, { Allow: "POST" });
+        return;
+      }
+      if (!extConn) {
+        writeJson(res, 503, { verified: false, error: "Browser extension bridge is not connected" });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, err.statusCode || 400, { verified: false, error: err.message || "Invalid request body" });
+        return;
+      }
+      const tabIdStr = String(body.tab_id || "").trim();
+      const expectedUrl = String(body.expected_url || "").trim();
+      const expectedBinding = String(body.expected_document_binding || "").trim();
+      const challengeNonce = String(body.restore_challenge_nonce || "").trim();
+      const expectedHandoffSha = String(body.expected_handoff_sha256 || "").trim();
+      const expectedTaskSnap = String(body.expected_task_snapshot_hash || "").trim();
+      const expectedEvHash = body.expected_evidence_hash === null || body.expected_evidence_hash === undefined
+        ? null
+        : String(body.expected_evidence_hash).trim();
+
+      if (!/^[1-9][0-9]{0,15}$/.test(tabIdStr) || !Number.isSafeInteger(Number(tabIdStr))) {
+        writeJson(res, 400, { verified: false, error: "Invalid tab_id" });
+        return;
+      }
+      if (!/^[a-f0-9]{48}$/.test(expectedBinding)) {
+        writeJson(res, 400, { verified: false, error: "Invalid expected_document_binding" });
+        return;
+      }
+      const tracked = launchedBindings.get(tabIdStr);
+      if (!tracked || tracked.bridgeGeneration !== bridgeGeneration ||
+          !constantTimeTokenMatch(tracked.bindingId, expectedBinding)) {
+        writeJson(res, 403, { verified: false, error: "Target document_binding_id is unknown or invalidated by bridge reconnect" });
+        return;
+      }
+      if (pageOwners.has(tabIdStr)) {
+        writeJson(res, 409, { verified: false, error: "Target tab currently has an active exclusive page owner" });
+        return;
+      }
+      try {
+        const verified = await sendToExtension("verify_restore", {
+          tabId: Number(tabIdStr),
+          expectedUrl,
+          bindingId: expectedBinding,
+          restore_challenge_nonce: challengeNonce,
+          expected_handoff_sha256: expectedHandoffSha,
+          expected_task_snapshot_hash: expectedTaskSnap,
+          expected_evidence_hash: expectedEvHash,
+        });
+        writeJson(res, 200, verified);
+      } catch (err) {
+        writeJson(res, 502, { verified: false, error: (err && err.message) || "Extension restore verification failed" });
       }
       return;
     }
@@ -488,6 +605,7 @@ function createRelayServer({
       );
       extConn = myConn;
       bridgeGeneration += 1;
+      launchedBindings.clear();
       return;
     }
 

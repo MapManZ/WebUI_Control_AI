@@ -123,6 +123,14 @@ function build(name, args, expectedUrl) {
     exactKeys(args, ["count","userCount","lastMsgId","lastUserText","sentLongEnough"]);
     if (![args.count,args.userCount].every(v => Number.isSafeInteger(v) && v >= 0 && v <= 1000000) ||
         !boundedString(args.lastMsgId,1024) || !boundedString(args.lastUserText,65536) || typeof args.sentLongEnough !== "boolean") throw new Error("Invalid reply baseline");
+  } else if (name === "verify_restore") {
+    exactKeys(args, ["restore_challenge_nonce","expected_handoff_sha256","expected_task_snapshot_hash","expected_evidence_hash"]);
+    if (!boundedString(args.restore_challenge_nonce, 128) || !args.restore_challenge_nonce.trim() ||
+        !/^[0-9a-f]{64}$/.test(String(args.expected_handoff_sha256 || "")) ||
+        !/^[0-9a-f]{64}$/.test(String(args.expected_task_snapshot_hash || "")) ||
+        (args.expected_evidence_hash !== null && !/^[0-9a-f]{64}$/.test(String(args.expected_evidence_hash || "")))) {
+      throw new Error("Invalid verify_restore arguments");
+    }
   } else throw new Error("Unknown restricted browser action");
   if ((name.startsWith("deepseek_") || name === "read_thinking") && provider !== "deepseek") throw new Error("Wrong provider for restricted action");
   if (name === "bring_to_front") return {method:"Page.bringToFront", params:{}};
@@ -345,6 +353,37 @@ function build(name, args, expectedUrl) {
       "const ths = Array.from(document.querySelectorAll('.ds-think-content'));" +
       "if (!ths.length) return null;" +
       "return String(ths[ths.length - 1].textContent || '').trim().slice(0, 16384) || null;" +
+      "})()"
+    );
+    case "verify_restore": return (
+      "(() => {" +
+      "const url = String(location.href || '');" +
+      "const ready = Boolean(document.querySelector(" + JSON.stringify(sel.input) + "));" +
+      "const authEl = " + JSON.stringify(authSelectors) + " ? Boolean(document.querySelector(" + JSON.stringify(authSelectors) + ")) : false;" +
+      "const urlLower = url.toLowerCase();" +
+      "const kws = " + JSON.stringify(authUrlKeywords) + ";" +
+      "const authUrl = kws.some((k) => urlLower.includes('/' + k) || urlLower.includes('?' + k) || urlLower.includes('#' + k));" +
+      "const authWall = (!ready && (authEl || authUrl));" +
+      "const nonce = " + JSON.stringify(args.restore_challenge_nonce) + ";" +
+      "const hSha = " + JSON.stringify(args.expected_handoff_sha256) + ";" +
+      "const tSnap = " + JSON.stringify(args.expected_task_snapshot_hash) + ";" +
+      "const eHash = " + JSON.stringify(args.expected_evidence_hash) + ";" +
+      "const bodyText = String((document.body && (document.body.innerText || document.body.textContent)) || '').slice(0, 524288);" +
+      "const hasChallenge = bodyText.includes(nonce);" +
+      "const hasHandoff = bodyText.includes(hSha);" +
+      "const hasSnapshot = bodyText.includes(tSnap);" +
+      "const hasEvidence = (eHash === null) || bodyText.includes(eHash);" +
+      "const verified = Boolean(ready && !authWall && hasChallenge && hasHandoff && hasSnapshot && hasEvidence);" +
+      "return {" +
+      "verified," +
+      "url," +
+      "ready," +
+      "authWall," +
+      "echoed_challenge_nonce: hasChallenge ? nonce : ''," +
+      "restored_handoff_sha256: hasHandoff ? hSha : ''," +
+      "restored_task_snapshot_hash: hasSnapshot ? tSnap : ''," +
+      "restored_evidence_hash: (eHash !== null && hasEvidence) ? eHash : null" +
+      "};" +
       "})()"
     );
     default: throw new Error("Unknown restricted browser action");
