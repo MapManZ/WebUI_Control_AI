@@ -39,6 +39,7 @@ from src.mcp.proxy_mcp import (
 )
 from src.qa.runner import redact
 from src.orchestra.action_policy import check_secret, valid_secret, control_plane_free_env
+from src.orchestra.operator_approval import OperatorApprovalService
 from src.sandbox.path_guard import PathViolation, is_reparse_point, is_within, resolve_in_root, validate_relative_path
 from src.sandbox.workdir_guard import PROTECTED_REL_SUBPATHS, get_protected_roots, validate_workdir
 from src.webui.settings_store import DashboardSettingsStore
@@ -1743,6 +1744,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": redact(str(exc))})
             return
 
+        # Operator approval, scoped session grants, and emergency stop status
+        if path == "/api/operator/status":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            self._send_json(200, {"ok": True, **op_svc.get_operator_status()})
+            return
+
+        if path == "/api/operator/audit":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            self._send_json(200, {"ok": True, **op_svc.read_audit_log()})
+            return
+
         # Registry
         if path == "/api/registry":
             kind = query.get("kind", [None])[0]
@@ -1802,6 +1820,114 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         parsed = urlsplit(self.path)
         path = parsed.path
+
+        # Operator Approval Service endpoints (Basic Auth + CSRF already enforced above)
+        if path == "/api/operator/approve-draft":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            try:
+                body = self._read_json_body()
+                job_id = str(body.get("job_id") or "").strip()
+                snapshot_hash = str(body.get("snapshot_hash") or "").strip()
+                approval_nonce = str(body.get("approval_nonce") or "").strip()
+                dispatch_action = body.get("dispatch_action")
+                dispatch_arguments = body.get("dispatch_arguments")
+                if dispatch_action is not None and not isinstance(dispatch_action, str):
+                    raise ValueError("Invalid dispatch_action")
+                if dispatch_arguments is not None and not isinstance(dispatch_arguments, dict):
+                    raise ValueError("Invalid dispatch_arguments")
+                res = op_svc.approve_draft_job(
+                    job_id,
+                    snapshot_hash,
+                    approval_nonce,
+                    approved_by="operator",
+                    dispatch_action=dispatch_action,
+                    dispatch_arguments=dispatch_arguments,
+                )
+                self._send_json(200, res)
+            except PermissionError as exc:
+                self._send_json(403, {"error": redact(str(exc))})
+            except (ValueError, KeyError) as exc:
+                self._send_json(400, {"error": redact(str(exc))})
+            return
+
+        if path == "/api/operator/session-grants":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            try:
+                body = self._read_json_body()
+                workspace = str(body.get("workspace") or "").strip()
+                if not workspace:
+                    workspace = self.store.settings.get_workdir()["working_directory"]
+                workers = body.get("workers")
+                actions = body.get("actions")
+                duration_seconds = body.get("duration_seconds", 900)
+                if type(duration_seconds) is not int:
+                    raise ValueError("duration_seconds must be an integer (900-1800)")
+                res = op_svc.issue_session_grant(
+                    workspace=workspace,
+                    workers=workers,
+                    actions=actions,
+                    duration_seconds=duration_seconds,
+                    actor="operator",
+                )
+                self._send_json(200, res)
+            except PermissionError as exc:
+                self._send_json(403, {"error": redact(str(exc))})
+            except ValueError as exc:
+                self._send_json(400, {"error": redact(str(exc))})
+            return
+
+        if path == "/api/operator/session-grants/revoke":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            try:
+                body = self._read_json_body()
+                grant_id = str(body.get("grant_id") or "").strip()
+                reason = str(body.get("reason") or "operator_revoked").strip()
+                res = op_svc.revoke_session_grant(grant_id, actor="operator", reason=reason)
+                self._send_json(200, res)
+            except PermissionError as exc:
+                self._send_json(403, {"error": redact(str(exc))})
+            except KeyError as exc:
+                self._send_json(404, {"error": redact(str(exc))})
+            except ValueError as exc:
+                self._send_json(400, {"error": redact(str(exc))})
+            return
+
+        if path == "/api/operator/emergency-stop":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            try:
+                body = self._read_json_body()
+                reason = str(body.get("reason") or "operator_emergency_stop").strip()
+                res = op_svc.emergency_stop(actor="operator", reason=reason)
+                self._send_json(200, res)
+            except PermissionError as exc:
+                self._send_json(403, {"error": redact(str(exc))})
+            except ValueError as exc:
+                self._send_json(400, {"error": redact(str(exc))})
+            return
+
+        if path == "/api/operator/resume":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            try:
+                res = op_svc.resume(actor="operator")
+                self._send_json(200, res)
+            except PermissionError as exc:
+                self._send_json(403, {"error": redact(str(exc))})
+            return
 
         # Create job
         if path == "/api/jobs":
@@ -1884,6 +2010,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 err_msg = str(e)
                 status = 409 if err_msg.startswith("Conflict:") else 400
                 self._send_json(status, {"error": redact(err_msg)})
+            return
+
+        # Operator approval, scoped session grants, and emergency stop status
+        if path == "/api/operator/status":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            self._send_json(200, {"ok": True, **op_svc.get_operator_status()})
+            return
+
+        if path == "/api/operator/audit":
+            op_svc = getattr(self, "operator_approval", None)
+            if op_svc is None:
+                self._send_json(503, {"error": "Operator approval service unavailable"})
+                return
+            self._send_json(200, {"ok": True, **op_svc.read_audit_log()})
             return
 
         # Registry add
@@ -2261,6 +2404,10 @@ class DashboardServer:
             self.supervisor_runtime_root = self.workspace_root / ".runtime"
 
         self.supervisor_query = SupervisorQueryService(self.supervisor_runtime_root)
+        self.operator_approval = OperatorApprovalService(
+            self.supervisor_runtime_root,
+            repo_root=self.workspace_root,
+        )
 
         self.csrf_token = secrets.token_urlsafe(32)
         key_file = (self.storage_dir.parent / "keys" / "reviewer.key") if self.storage_dir else None
@@ -2279,6 +2426,7 @@ class DashboardServer:
         csrf_tok = self.csrf_token
         rev_tok = self.reviewer_token
         sup_query = self.supervisor_query
+        op_approval = self.operator_approval
 
         class CustomHandler(DashboardHandler):
             store = self.store
@@ -2286,6 +2434,7 @@ class DashboardServer:
             reviewer_token = rev_tok
             operator_token = op_tok
             supervisor_query = sup_query
+            operator_approval = op_approval
 
         self.httpd = ThreadingHTTPServer((self.host, self.requested_port), CustomHandler)
         self.port = self.httpd.server_port
