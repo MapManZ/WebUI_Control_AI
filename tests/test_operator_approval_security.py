@@ -286,6 +286,7 @@ class OperatorApprovalSecurityTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req_no_auth, timeout=5)
         self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
 
         # Missing/Invalid CSRF on POST -> 403
         req_bad_csrf = urllib.request.Request(
@@ -301,6 +302,7 @@ class OperatorApprovalSecurityTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx2:
             urllib.request.urlopen(req_bad_csrf, timeout=5)
         self.assertEqual(ctx2.exception.code, 403)
+        ctx2.exception.close()
 
     # ------------------------------------------------------------------ 10, 11, 12. Emergency Stop (Preflight, Active Dispatch, Cleanup Failure)
     def test_10_emergency_stop_during_preflight_blocks_worker_start(self):

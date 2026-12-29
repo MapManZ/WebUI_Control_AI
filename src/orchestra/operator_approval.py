@@ -738,7 +738,7 @@ class OperatorApprovalService:
             )
         return {"ok": True, "grant_id": grant_id, "revoked": True, "epoch": epoch}
 
-    def authorize_action_with_session_grant(
+    def issue_action_grant_from_session(
         self,
         *,
         grant_id: str,
@@ -749,11 +749,12 @@ class OperatorApprovalService:
         action_nonce: str,
         actor: str = "operator",
         ttl: int = 120,
-    ) -> tuple[str, DispatchReceipt]:
-        """Validate scoped session grant + per-action nonce, then delegate to ActionPolicy.
+    ) -> dict[str, Any]:
+        """Validate scoped session grant + per-action nonce, then mint a single-use ActionPolicy grant.
 
-        Never bypasses ActionPolicy: mints and consumes a genuine single-use
-        ActionPolicy token so every dispatch carries a real DispatchReceipt.
+        Intended for downstream transports (such as ExternalMCPProxy or OrchestraMCPServer)
+        that call ActionPolicy.consume() at the actual dispatch boundary so ActionPolicy
+        remains the single authoritative dispatch verifier.
         """
         op_actor = _validate_operator_actor(actor)
         nonce = _validate_nonce(action_nonce, "action_nonce")
@@ -820,13 +821,51 @@ class OperatorApprovalService:
                 db, "GRANT_USED", grant_id, op_actor, epoch,
                 {"workspace_id": req_ws_id, "worker": req_worker, "action": req_action, "action_nonce": nonce},
             )
+            expires_at = int(row["expires_at"])
 
         # Delegate to ActionPolicy (never bypasses ActionPolicy or Stop Epoch).
         policy = self._policy()
-        remaining = max(1, min(ttl, int(row["expires_at"]) - now))
+        remaining = max(1, min(ttl, expires_at - now))
         token = policy.issue(req_action, arguments, ttl=remaining)
-        receipt = policy.consume(req_action, arguments, token)
-        return token, receipt
+        return {
+            "token": token,
+            "grant_id": grant_id,
+            "epoch": epoch,
+            "expires_at": expires_at,
+            "expires_at_iso": datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "workspace_id": req_ws_id,
+        }
+
+    def authorize_action_with_session_grant(
+        self,
+        *,
+        grant_id: str,
+        workspace: str | Path,
+        worker: str,
+        action: str,
+        arguments: dict[str, Any],
+        action_nonce: str,
+        actor: str = "operator",
+        ttl: int = 120,
+    ) -> tuple[str, DispatchReceipt]:
+        """Validate scoped session grant + per-action nonce, then delegate to ActionPolicy.
+
+        Never bypasses ActionPolicy: mints and consumes a genuine single-use
+        ActionPolicy token so every dispatch carries a real DispatchReceipt.
+        """
+        issued = self.issue_action_grant_from_session(
+            grant_id=grant_id,
+            workspace=workspace,
+            worker=worker,
+            action=action,
+            arguments=arguments,
+            action_nonce=action_nonce,
+            actor=actor,
+            ttl=ttl,
+        )
+        policy = self._policy()
+        receipt = policy.consume(str(action or "").strip(), arguments, issued["token"])
+        return issued["token"], receipt
 
     # ------------------------------------------------------------------ C. Backend Emergency Stop
 

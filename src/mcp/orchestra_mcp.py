@@ -27,6 +27,9 @@ import uuid
 from src.handoff.verifier import parse_handoff
 from src.orchestra.supervisor import Supervisor
 from src.orchestra.action_policy import ActionPolicy
+from src.orchestra.operator_approval import OperatorApprovalService
+from src.orchestra.collaboration_contract import SharedCollaborationStore, SharedContractAdapter
+from src.mcp.proxy_mcp import ExternalMCPProxy
 from src.qa.runner import redact
 from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
 from src.sandbox.workdir_guard import get_protected_roots, validate_sandbox_dir
@@ -304,6 +307,86 @@ MCP_TOOLS = [
                 "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],
+        },
+    },
+    {
+        "name": "orchestra_collab_create_task",
+        "description": "Create a Shared Cross-Context Collaboration Contract (v1.0) in the Shared Task State with immutable snapshot_hash.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "object", "description": "{context_id, provider}"},
+                "target": {"type": "object", "description": "{context_id, provider}"},
+                "workspace": {"type": "string", "description": "Canonical workspace path (defaults to active working directory)"},
+                "objective": {"type": "string"},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "worker": {"type": "string"},
+                "allowed_actions": {"type": "array", "items": {"type": "string"}},
+                "payload": {"type": "object"},
+                "task_id": {"type": "string"},
+                "correlation_id": {"type": "string"},
+                "parent_task_id": {"type": "string"},
+            },
+            "required": ["source", "target", "objective", "acceptance_criteria", "worker", "allowed_actions"],
+        },
+    },
+    {
+        "name": "orchestra_collab_delegate_task",
+        "description": "Delegate a Shared Task Contract to Context B via OperatorApprovalService (Scoped Session Grant + Per-Action Nonce) -> ActionPolicy -> ExternalMCPProxy transport.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "session_grant_id": {"type": "string"},
+                "action_nonce": {"type": "string"},
+                "proxy_tool_name": {"type": "string"},
+                "proxy_arguments": {"type": "object"},
+                "workspace": {"type": "string"},
+                "worker": {"type": "string"},
+            },
+            "required": ["task_id", "session_grant_id", "action_nonce", "proxy_tool_name", "proxy_arguments"],
+        },
+    },
+    {
+        "name": "orchestra_collab_get_task",
+        "description": "Read a Shared Task Contract (v1.0) and optional immutable evidence/review history from Shared Task State.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "include_history": {"type": "boolean"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "orchestra_collab_submit_evidence",
+        "description": "Submit structured evidence (artifacts, logs, test_results) from Context B with canonical SHA-256 evidence_hash linked to task_id and attempt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "submitted_by": {"type": "string"},
+                "artifacts": {"type": "array"},
+                "logs": {"type": "array"},
+                "test_results": {"type": "array"},
+            },
+            "required": ["task_id", "submitted_by"],
+        },
+    },
+    {
+        "name": "orchestra_collab_review_task",
+        "description": "Review submitted evidence (pinned by expected_evidence_hash) from Context A or operator and record ACCEPT or REWORK.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "reviewed_by": {"type": "string"},
+                "decision": {"type": "string", "enum": ["ACCEPT", "REWORK"]},
+                "expected_evidence_hash": {"type": "string"},
+                "rework_instructions": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["task_id", "reviewed_by", "decision", "expected_evidence_hash"],
         },
     },
 ]
@@ -641,6 +724,30 @@ class OrchestraMCPServer:
 
     def _action_policy(self) -> ActionPolicy:
         return ActionPolicy.for_runtime(self._resolve_sup_runtime(), self._action_key)
+
+    def _collab_store(self) -> SharedCollaborationStore:
+        return SharedCollaborationStore(self._resolve_sup_runtime())
+
+    def _collab_adapter(self) -> SharedContractAdapter:
+        sup_runtime = self._resolve_sup_runtime()
+        approval = OperatorApprovalService(
+            sup_runtime,
+            repo_root=self.hub_store.workspace_root,
+            signing_key=self._action_key,
+        )
+        proxy = ExternalMCPProxy(
+            config_path=self.hub_store.external_mcp.file_path,
+            workspace_root=self.hub_store.workspace_root,
+            default_cwd=str(self.hub_store.workspace_root),
+            action_runtime=sup_runtime,
+        )
+        return SharedContractAdapter(
+            runtime_root=sup_runtime,
+            repo_root=self.hub_store.workspace_root,
+            approval_service=approval,
+            proxy=proxy,
+            store=self._collab_store(),
+        )
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict):
@@ -1408,6 +1515,74 @@ class OrchestraMCPServer:
                 live_handshake=False,
                 cwd=workdir,
             )
+
+        if name == "orchestra_collab_create_task":
+            workspace = args.get("workspace")
+            if not workspace or not str(workspace).strip():
+                workspace = self.hub_store.settings.get_workdir()["working_directory"]
+            contract = self._collab_store().create_task(
+                source=args.get("source"),
+                target=args.get("target"),
+                workspace=workspace,
+                objective=args.get("objective", ""),
+                acceptance_criteria=args.get("acceptance_criteria"),
+                worker=args.get("worker", ""),
+                allowed_actions=args.get("allowed_actions"),
+                payload=args.get("payload"),
+                task_id=args.get("task_id"),
+                correlation_id=args.get("correlation_id"),
+                parent_task_id=args.get("parent_task_id"),
+            )
+            return {"ok": True, "contract": contract}
+
+        if name == "orchestra_collab_delegate_task":
+            if not self._allow_active_execution:
+                raise PermissionError(
+                    "Active MCP delegation disabled by operator launch policy"
+                )
+            proxy_args = args.get("proxy_arguments")
+            if not isinstance(proxy_args, dict):
+                raise ValueError("proxy_arguments must be an object")
+            return self._collab_adapter().delegate_via_proxy(
+                task_id=str(args.get("task_id") or "").strip(),
+                session_grant_id=str(args.get("session_grant_id") or "").strip(),
+                action_nonce=str(args.get("action_nonce") or "").strip(),
+                proxy_tool_name=str(args.get("proxy_tool_name") or "").strip(),
+                proxy_arguments=proxy_args,
+                workspace=args.get("workspace"),
+                worker=args.get("worker"),
+                actor="operator",
+            )
+
+        if name == "orchestra_collab_get_task":
+            include_history = bool(args.get("include_history", False))
+            if "include_history" in args and type(args["include_history"]) is not bool:
+                raise ValueError("include_history must be a boolean")
+            data = self._collab_store().get_task(
+                str(args.get("task_id") or "").strip(),
+                include_history=include_history,
+            )
+            return {"ok": True, **(data if include_history else {"contract": data})}
+
+        if name == "orchestra_collab_submit_evidence":
+            updated = self._collab_store().submit_evidence(
+                str(args.get("task_id") or "").strip(),
+                submitted_by=str(args.get("submitted_by") or "").strip(),
+                artifacts=args.get("artifacts"),
+                logs=args.get("logs"),
+                test_results=args.get("test_results"),
+            )
+            return {"ok": True, "contract": updated}
+
+        if name == "orchestra_collab_review_task":
+            updated = self._collab_store().review_task(
+                str(args.get("task_id") or "").strip(),
+                reviewed_by=str(args.get("reviewed_by") or "").strip(),
+                decision=str(args.get("decision") or "").strip(),
+                expected_evidence_hash=str(args.get("expected_evidence_hash") or "").strip(),
+                rework_instructions=args.get("rework_instructions"),
+            )
+            return {"ok": True, "contract": updated}
 
         raise ValueError(f"Unknown tool: {name}")
 
