@@ -479,8 +479,15 @@ class OperatorApprovalService:
         if not isinstance(expected_snapshot_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_snapshot_hash):
             raise PermissionError("Missing or invalid expected_snapshot_hash")
 
-        # 1. Atomically check stop state and claim approval_nonce against replay/race.
-        with closing(sqlite3.connect(self.ledger_path, timeout=5)) as db, db:
+        # 1. Serialize approval strictly against emergency_stop using a single lock order:
+        #    action_grants.sqlite3 (BEGIN IMMEDIATE) -> orchestra.db.
+        #    This guarantees linearizability across both DBs with zero deadlock:
+        #    either approval finishes before stop (so stop cancels the QUEUED job),
+        #    or stop finishes first (so approval sees stopped=1 and fails closed).
+        if not self.db_path.exists():
+            raise PermissionError(f"Unknown job: {job_id}")
+
+        with closing(sqlite3.connect(self.ledger_path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             stopped, epoch = self._read_control_row(db)
             if stopped:
@@ -507,106 +514,95 @@ class OperatorApprovalService:
                 (nonce, job_id, _utc_now_iso()),
             )
 
-        # 2. Validate live DRAFT job + immutable snapshot hash & perform server-side FSM transition.
-        if not self.db_path.exists():
-            raise PermissionError(f"Unknown job: {job_id}")
-        sup = self._open_supervisor()
-        try:
-            with sup.db.transaction():
-                srow = sup.db.get_state_row(job_id)
-                crow = sup.db.get_contract_row(job_id)
-                if srow is None or crow is None:
-                    self._record_audit_event(
-                        "APPROVAL_DENIED_UNKNOWN_JOB", actor,
-                        job_id=job_id, snapshot_hash=expected_snapshot_hash,
-                        approval_nonce=nonce, epoch=epoch,
-                        detail={"reason": "job_not_found"},
-                    )
-                    raise PermissionError(f"Unknown job: {job_id}")
+            # 2. Validate live DRAFT job + immutable snapshot hash & perform server-side
+            #    FSM transition while still holding the policy ledger write lock.
+            sup = self._open_supervisor()
+            try:
+                with sup.db.transaction():
+                    srow = sup.db.get_state_row(job_id)
+                    crow = sup.db.get_contract_row(job_id)
+                    if srow is None or crow is None:
+                        self._append_approval_audit(
+                            db, "APPROVAL_DENIED_UNKNOWN_JOB", actor,
+                            job_id=job_id, snapshot_hash=expected_snapshot_hash,
+                            approval_nonce=nonce, epoch=epoch,
+                            detail={"reason": "job_not_found"},
+                        )
+                        raise PermissionError(f"Unknown job: {job_id}")
 
-                if srow["current_state"] != fsm.DRAFT:
-                    self._record_audit_event(
-                        "APPROVAL_DENIED_NON_DRAFT", actor,
-                        job_id=job_id, snapshot_hash=expected_snapshot_hash,
-                        approval_nonce=nonce, epoch=epoch,
-                        detail={"current_state": srow["current_state"]},
-                    )
-                    raise PermissionError(
-                        f"Only DRAFT jobs can be approved (current state: {srow['current_state']})"
-                    )
+                    if srow["current_state"] != fsm.DRAFT:
+                        self._append_approval_audit(
+                            db, "APPROVAL_DENIED_NON_DRAFT", actor,
+                            job_id=job_id, snapshot_hash=expected_snapshot_hash,
+                            approval_nonce=nonce, epoch=epoch,
+                            detail={"current_state": srow["current_state"]},
+                        )
+                        raise PermissionError(
+                            f"Only DRAFT jobs can be approved (current state: {srow['current_state']})"
+                        )
 
-                contract = json.loads(crow["contract_json"])
-                live_digest = contract_digest(contract)
-                if live_digest != crow["contract_sha256"]:
-                    self._record_audit_event(
-                        "APPROVAL_DENIED_DIGEST_TAMPER", actor,
-                        job_id=job_id, snapshot_hash=expected_snapshot_hash,
-                        approval_nonce=nonce, epoch=epoch,
-                        detail={"stored_sha256": crow["contract_sha256"], "live_digest": live_digest},
-                    )
-                    raise PermissionError("Contract payload integrity check failed; approval denied")
+                    contract = json.loads(crow["contract_json"])
+                    live_digest = contract_digest(contract)
+                    if live_digest != crow["contract_sha256"]:
+                        self._append_approval_audit(
+                            db, "APPROVAL_DENIED_DIGEST_TAMPER", actor,
+                            job_id=job_id, snapshot_hash=expected_snapshot_hash,
+                            approval_nonce=nonce, epoch=epoch,
+                            detail={"stored_sha256": crow["contract_sha256"], "live_digest": live_digest},
+                        )
+                        raise PermissionError("Contract payload integrity check failed; approval denied")
 
-                proj = sup.db.query_one(
-                    "SELECT canonical_root FROM projects WHERE project_id=?",
-                    (crow["project_id"],),
+                    proj = sup.db.query_one(
+                        "SELECT canonical_root FROM projects WHERE project_id=?",
+                        (crow["project_id"],),
+                    )
+                    canonical_root = proj["canonical_root"] if proj else None
+                    live_snapshot = compute_draft_snapshot_hash(
+                        job_id=job_id,
+                        state=srow["current_state"],
+                        contract_sha256=crow["contract_sha256"],
+                        contract=contract,
+                        canonical_root=canonical_root,
+                    )
+                    if live_snapshot != expected_snapshot_hash:
+                        self._append_approval_audit(
+                            db, "APPROVAL_DENIED_SNAPSHOT_MISMATCH", actor,
+                            job_id=job_id, snapshot_hash=expected_snapshot_hash,
+                            approval_nonce=nonce, epoch=epoch,
+                            detail={"live_snapshot_hash": live_snapshot},
+                        )
+                        raise PermissionError(
+                            "Job content changed after review (snapshot mismatch); re-review required"
+                        )
+
+                    # Server-side FSM state transition: DRAFT -> PLAN_APPROVED -> QUEUED
+                    new_state = sup.approve_contract(job_id, approved_by=actor)
+
+                self._append_approval_audit(
+                    db, "DRAFT_APPROVED", actor,
+                    job_id=job_id, snapshot_hash=live_snapshot,
+                    approval_nonce=nonce, epoch=epoch,
+                    detail={"new_state": new_state, "issued_action_grant": bool(dispatch_action and dispatch_arguments)},
                 )
-                canonical_root = proj["canonical_root"] if proj else None
-                live_snapshot = compute_draft_snapshot_hash(
-                    job_id=job_id,
-                    state=srow["current_state"],
-                    contract_sha256=crow["contract_sha256"],
-                    contract=contract,
-                    canonical_root=canonical_root,
-                )
-                if live_snapshot != expected_snapshot_hash:
-                    self._record_audit_event(
-                        "APPROVAL_DENIED_SNAPSHOT_MISMATCH", actor,
-                        job_id=job_id, snapshot_hash=expected_snapshot_hash,
-                        approval_nonce=nonce, epoch=epoch,
-                        detail={"live_snapshot_hash": live_snapshot},
-                    )
-                    raise PermissionError(
-                        "Job content changed after review (snapshot mismatch); re-review required"
-                    )
+            finally:
+                sup.close()
 
-                # Re-check global stop epoch right before committing FSM transition.
-                ctrl_now = self.get_control_state()
-                if ctrl_now["stopped"] or ctrl_now["epoch"] != epoch:
-                    self._record_audit_event(
-                        "APPROVAL_DENIED_EPOCH_CHANGED", actor,
-                        job_id=job_id, snapshot_hash=expected_snapshot_hash,
-                        approval_nonce=nonce, epoch=ctrl_now["epoch"],
-                        detail={"expected_epoch": epoch},
-                    )
-                    raise PermissionError("Approval aborted due to operator stop or epoch change")
+        action_grant: str | None = None
+        if dispatch_action is not None and dispatch_arguments is not None:
+            action_grant = self._policy().issue(dispatch_action, dispatch_arguments)
 
-                # Server-side FSM state transition: DRAFT -> PLAN_APPROVED -> QUEUED
-                new_state = sup.approve_contract(job_id, approved_by=actor)
-
-            action_grant: str | None = None
-            if dispatch_action is not None and dispatch_arguments is not None:
-                action_grant = self._policy().issue(dispatch_action, dispatch_arguments)
-
-            self._record_audit_event(
-                "DRAFT_APPROVED", actor,
-                job_id=job_id, snapshot_hash=live_snapshot,
-                approval_nonce=nonce, epoch=epoch,
-                detail={"new_state": new_state, "issued_action_grant": bool(action_grant)},
-            )
-            result: dict[str, Any] = {
-                "ok": True,
-                "job_id": job_id,
-                "approved_by": actor,
-                "snapshot_hash": live_snapshot,
-                "approval_nonce": nonce,
-                "state": new_state,
-                "epoch": epoch,
-            }
-            if action_grant is not None:
-                result["action_grant"] = action_grant
-            return result
-        finally:
-            sup.close()
+        result: dict[str, Any] = {
+            "ok": True,
+            "job_id": job_id,
+            "approved_by": actor,
+            "snapshot_hash": live_snapshot,
+            "approval_nonce": nonce,
+            "state": new_state,
+            "epoch": epoch,
+        }
+        if action_grant is not None:
+            result["action_grant"] = action_grant
+        return result
 
     def _record_audit_event(
         self,
@@ -840,67 +836,66 @@ class OperatorApprovalService:
         actor: str = "operator",
         reason: str = "operator_emergency_stop",
     ) -> dict[str, Any]:
-        """Backend-enforced Emergency Stop with epoch bump, session revocation, and job reconciliation."""
+        """Backend-enforced Emergency Stop serialized atomically with approval & session grants.
+
+        Uses the same strict lock order as approve_draft_job:
+        action_grants.sqlite3 (BEGIN IMMEDIATE) -> orchestra.db.
+        """
         op_actor = _validate_operator_actor(actor)
         now = int(time.time())
-
-        # 1. Atomically set stopped=1, bump global epoch, and revoke all active session grants.
-        # Use ActionPolicy.set_stopped(True) when signing key is configured; otherwise
-        # still update policy_control atomically so Dashboard Emergency Stop never fails open.
-        if valid_secret(self._signing_key()):
-            self._policy().set_stopped(True)
-            with closing(sqlite3.connect(self.ledger_path, timeout=5)) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                _, epoch = self._read_control_row(db)
-                revoked_count = self._revoke_all_active_sessions_in_tx(db, op_actor, epoch, now, reason)
-                self._append_approval_audit(
-                    db, "EMERGENCY_STOP", op_actor, epoch=epoch,
-                    detail={"reason": str(reason), "revoked_session_grants": revoked_count},
-                )
-        else:
-            with closing(sqlite3.connect(self.ledger_path, timeout=5)) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                _, prev_epoch = self._read_control_row(db)
-                epoch = prev_epoch + 1
-                db.execute("INSERT OR REPLACE INTO policy_control VALUES (1, 1, ?)", (epoch,))
-                revoked_count = self._revoke_all_active_sessions_in_tx(db, op_actor, epoch, now, reason)
-                self._append_approval_audit(
-                    db, "EMERGENCY_STOP", op_actor, epoch=epoch,
-                    detail={"reason": str(reason), "revoked_session_grants": revoked_count},
-                )
-
-        # 2. Stop undispatched jobs and trigger cancellation/reconciliation for active leased jobs.
         cancelled_jobs: list[str] = []
         pending_cleanup_jobs: list[str] = []
         reconciliation_jobs: list[str] = []
 
-        if self.db_path.exists():
-            sup = self._open_supervisor()
-            try:
-                rows = sup.db.query(
-                    "SELECT job_id, current_state, lease_token FROM job_states "
-                    "WHERE current_state NOT IN (?,?,?)",
-                    (fsm.CLOSED, fsm.FAILED, fsm.CANCELLED),
-                )
-                for r in rows:
-                    jid = r["job_id"]
-                    st = r["current_state"]
-                    if st in (fsm.HANDOFF_VERIFIED, fsm.ACCEPTED):
-                        continue
-                    if st == fsm.PAUSED_NEEDS_RECONCILIATION:
-                        reconciliation_jobs.append(jid)
-                        continue
-                    try:
-                        sup.cancel_job(jid, actor=op_actor)
-                        cancelled_jobs.append(jid)
-                    except fsm.FSMError:
-                        # Active lease exists: cancel_job persisted CANCELLATION_REQUESTED
-                        # and CANCELLATION_DEFERRED; worker must verify process cleanup.
-                        pending_cleanup_jobs.append(jid)
-            finally:
-                sup.close()
+        # Hold the policy ledger write lock across epoch bump, session revocation,
+        # and orchestra.db cancellation scan so no concurrent approval can leave a
+        # job in QUEUED/dispatchable state after emergency_stop returns.
+        with closing(sqlite3.connect(self.ledger_path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            _, prev_epoch = self._read_control_row(db)
+            epoch = prev_epoch + 1
+            db.execute("INSERT OR REPLACE INTO policy_control VALUES (1, 1, ?)", (epoch,))
+            revoked_count = self._revoke_all_active_sessions_in_tx(db, op_actor, epoch, now, reason)
 
-        fully_quiesced = (len(pending_cleanup_jobs) == 0 and len(reconciliation_jobs) == 0)
+            if self.db_path.exists():
+                sup = self._open_supervisor()
+                try:
+                    rows = sup.db.query(
+                        "SELECT job_id, current_state, lease_token FROM job_states "
+                        "WHERE current_state NOT IN (?,?,?)",
+                        (fsm.CLOSED, fsm.FAILED, fsm.CANCELLED),
+                    )
+                    for r in rows:
+                        jid = r["job_id"]
+                        st = r["current_state"]
+                        if st in (fsm.HANDOFF_VERIFIED, fsm.ACCEPTED):
+                            continue
+                        if st == fsm.PAUSED_NEEDS_RECONCILIATION:
+                            reconciliation_jobs.append(jid)
+                            continue
+                        try:
+                            sup.cancel_job(jid, actor=op_actor)
+                            cancelled_jobs.append(jid)
+                        except fsm.FSMError:
+                            # Active lease exists: cancel_job persisted CANCELLATION_REQUESTED
+                            # and CANCELLATION_DEFERRED; worker must verify process cleanup.
+                            pending_cleanup_jobs.append(jid)
+                finally:
+                    sup.close()
+
+            fully_quiesced = (len(pending_cleanup_jobs) == 0 and len(reconciliation_jobs) == 0)
+            self._append_approval_audit(
+                db, "EMERGENCY_STOP", op_actor, epoch=epoch,
+                detail={
+                    "reason": str(reason),
+                    "revoked_session_grants": revoked_count,
+                    "cancelled_jobs": cancelled_jobs,
+                    "active_jobs_pending_cleanup": pending_cleanup_jobs,
+                    "reconciliation_required_jobs": reconciliation_jobs,
+                    "fully_quiesced": fully_quiesced,
+                },
+            )
+
         return {
             "ok": True,
             "stopped": True,

@@ -371,6 +371,24 @@ class OperatorApprovalSecurityTests(unittest.TestCase):
         self.assertFalse(stop_res["fully_quiesced"])
         self.assertIn(draft["job_id"], stop_res["active_jobs_pending_cleanup"])
 
+        # Verify durable CANCELLATION_REQUESTED + CANCELLATION_DEFERRED audits in orchestra.db
+        sup_audit = Supervisor(
+            self.repo_root,
+            runtime_root=self.runtime_root,
+        )
+        try:
+            events = [
+                r["event_type"]
+                for r in sup_audit.db.query(
+                    "SELECT event_type FROM audit_events WHERE job_id=?",
+                    (draft["job_id"],),
+                )
+            ]
+            self.assertIn("CANCELLATION_REQUESTED", events)
+            self.assertIn("CANCELLATION_DEFERRED", events)
+        finally:
+            sup_audit.close()
+
         # Simulate unverified process cleanup -> PAUSED_NEEDS_RECONCILIATION
         sup2 = Supervisor(
             self.repo_root,
@@ -387,7 +405,13 @@ class OperatorApprovalSecurityTests(unittest.TestCase):
                 job_id=draft["job_id"],
                 payload={"reason": "descendant_pid_alive"},
             )
-            # Requeue must be blocked while cleanup is unverified
+            # Re-running emergency_stop must still report reconciliation_required & not quiesced
+            stop_again = self.svc.emergency_stop(actor="operator", reason="verify_still_unverified")
+            self.assertFalse(stop_again["fully_quiesced"])
+            self.assertIn(draft["job_id"], stop_again["reconciliation_required_jobs"])
+
+            # Requeue must remain blocked even after resume while cleanup is unverified
+            self.svc.resume(actor="operator")
             status = self.svc.get_operator_status()
             self.assertFalse(status["fully_quiesced"])
             self.assertEqual(
@@ -398,6 +422,9 @@ class OperatorApprovalSecurityTests(unittest.TestCase):
                 self.svc.approve_draft_job(
                     draft["job_id"], draft["snapshot_hash"], "nonce_requeue_000001"
                 )
+            # Direct FSM requeue via supervisor.cancel_job must also fail closed while unverified
+            with self.assertRaises(fsm.FSMError):
+                sup2.cancel_job(draft["job_id"], actor="operator")
         finally:
             sup2.close()
 
@@ -462,6 +489,61 @@ class OperatorApprovalSecurityTests(unittest.TestCase):
                 f.result(timeout=5)
 
         self.assertEqual(post_stop_successes, [])
+
+    def test_14b_race_approval_fsm_transition_vs_emergency_stop_never_leaves_dispatchable_job(self):
+        """Multi-interleaving race test: approve_draft_job vs emergency_stop across 12 rounds.
+
+        Regardless of which thread acquires the serialized ledger lock first, after
+        emergency_stop() completes no job may ever remain in QUEUED, PLAN_APPROVED, or LEASED.
+        """
+        for i in range(12):
+            if i > 0:
+                self.svc.resume(actor="operator")
+            job_id = f"JOB-RACE-STOP-{i:02d}"
+            draft = self._create_draft(job_id, goal=f"Race interleaving round {i}")
+            barrier = threading.Barrier(2)
+            outcomes: dict[str, str] = {}
+
+            def run_approve():
+                barrier.wait(timeout=5)
+                try:
+                    self.svc.approve_draft_job(
+                        draft["job_id"],
+                        draft["snapshot_hash"],
+                        f"nonce_race_stop_{i:04d}",
+                        approved_by="operator",
+                    )
+                    outcomes["approve"] = "approved"
+                except PermissionError:
+                    outcomes["approve"] = "denied"
+
+            def run_stop():
+                barrier.wait(timeout=5)
+                res = self.svc.emergency_stop(actor="operator", reason=f"race_round_{i}")
+                outcomes["stop"] = "quiesced" if res["fully_quiesced"] else "pending"
+
+            # Alternate thread start order across rounds
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                if i % 2 == 0:
+                    f1 = pool.submit(run_approve)
+                    f2 = pool.submit(run_stop)
+                else:
+                    f2 = pool.submit(run_stop)
+                    f1 = pool.submit(run_approve)
+                f1.result(timeout=10)
+                f2.result(timeout=10)
+
+            # Invariant: after emergency_stop completes, job MUST be CANCELLED, never QUEUED/PLAN_APPROVED/LEASED
+            sup = Supervisor(self.repo_root, runtime_root=self.runtime_root)
+            try:
+                final_state = sup.fsm.state(job_id)
+                self.assertEqual(
+                    final_state,
+                    fsm.CANCELLED,
+                    f"Round {i} ({outcomes}): job escaped into {final_state} after emergency_stop",
+                )
+            finally:
+                sup.close()
 
     # ------------------------------------------------------------------ 15. End-to-End Dashboard HTTP Flow
     def test_15_dashboard_http_operator_approve_session_and_stop_flow(self):
