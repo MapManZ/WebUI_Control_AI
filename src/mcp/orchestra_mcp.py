@@ -29,6 +29,7 @@ from src.orchestra.supervisor import Supervisor
 from src.orchestra.action_policy import ActionPolicy
 from src.orchestra.operator_approval import OperatorApprovalService
 from src.orchestra.collaboration_contract import SharedCollaborationStore, SharedContractAdapter
+from src.orchestra.context_continuity import ContextCapacityMonitor, ContextContinuityManager
 from src.mcp.proxy_mcp import ExternalMCPProxy
 from src.qa.runner import redact
 from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
@@ -343,6 +344,7 @@ MCP_TOOLS = [
                 "proxy_arguments": {"type": "object"},
                 "workspace": {"type": "string"},
                 "worker": {"type": "string"},
+                "acting_context_id": {"type": "string"},
             },
             "required": ["task_id", "session_grant_id", "action_nonce", "proxy_tool_name", "proxy_arguments"],
         },
@@ -387,6 +389,96 @@ MCP_TOOLS = [
                 "rework_instructions": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["task_id", "reviewed_by", "decision", "expected_evidence_hash"],
+        },
+    },
+    {
+        "name": "orchestra_context_check_capacity",
+        "description": "Assess provider context capacity (honest estimation with is_estimated flag) and evaluate migration threshold.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "context_id": {"type": "string"},
+                "provider": {"type": "string"},
+                "message_turns": {"type": "integer"},
+                "total_chars": {"type": "integer"},
+                "attachment_bytes": {"type": "integer"},
+                "provider_warning": {"type": "boolean"},
+                "reported_ratio": {"type": "number"},
+                "warn_threshold": {"type": "number"},
+                "migrate_threshold": {"type": "number"},
+            },
+            "required": ["context_id", "provider"],
+        },
+    },
+    {
+        "name": "orchestra_context_create_handoff",
+        "description": "Create a verifiable Context Continuity Handoff Package (v1.0) anchored to live Shared Task State and Evidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "project_id": {"type": "string"},
+                "source_context_id": {"type": "string"},
+                "completed_work": {"type": "array", "items": {"type": "string"}},
+                "pending_work": {"type": "array", "items": {"type": "string"}},
+                "blockers": {"type": "array", "items": {"type": "string"}},
+                "project_instructions": {"type": "array", "items": {"type": "string"}},
+                "decisions": {"type": "array", "items": {"type": "string"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "important_findings": {"type": "array", "items": {"type": "string"}},
+                "conversation_summary": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "references": {"type": "array"},
+                "next_action": {"type": "string"},
+                "verification_required": {"type": "boolean"},
+                "source_session_grant_id": {"type": "string"},
+            },
+            "required": ["task_id", "project_id", "source_context_id", "next_action"],
+        },
+    },
+    {
+        "name": "orchestra_context_confirm_handoff",
+        "description": "Validate Handoff Package integrity, Task/Evidence hashes, and non-escalating target scope, then atomically transfer authority and retire source context.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "target_context_id": {"type": "string"},
+                "target_provider": {"type": "string"},
+                "expected_handoff_sha256": {"type": "string"},
+                "verified_task_snapshot_hash": {"type": "string"},
+                "verified_evidence_hash": {"type": ["string", "null"]},
+                "target_scope": {"type": "object"},
+            },
+            "required": [
+                "handoff_id",
+                "target_context_id",
+                "target_provider",
+                "expected_handoff_sha256",
+                "verified_task_snapshot_hash",
+                "target_scope",
+            ],
+        },
+    },
+    {
+        "name": "orchestra_context_abort_handoff",
+        "description": "Safely abort a PENDING handoff and retain Source Context as ACTIVE.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["handoff_id"],
+        },
+    },
+    {
+        "name": "orchestra_context_get_lineage",
+        "description": "Inspect full Context Registry lineage and handoff chain for a collaboration task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
         },
     },
 ]
@@ -1551,6 +1643,7 @@ class OrchestraMCPServer:
                 proxy_arguments=proxy_args,
                 workspace=args.get("workspace"),
                 worker=args.get("worker"),
+                acting_context_id=args.get("acting_context_id"),
                 actor="operator",
             )
 
@@ -1583,6 +1676,73 @@ class OrchestraMCPServer:
                 rework_instructions=args.get("rework_instructions"),
             )
             return {"ok": True, "contract": updated}
+
+        if name == "orchestra_context_check_capacity":
+            monitor = ContextCapacityMonitor(
+                warn_threshold=float(args.get("warn_threshold", 0.75)),
+                migrate_threshold=float(args.get("migrate_threshold", 0.85)),
+            )
+            return {
+                "ok": True,
+                **monitor.evaluate(
+                    context_id=str(args.get("context_id") or "").strip(),
+                    provider=str(args.get("provider") or "").strip(),
+                    message_turns=int(args.get("message_turns", 0)),
+                    total_chars=int(args.get("total_chars", 0)),
+                    attachment_bytes=int(args.get("attachment_bytes", 0)),
+                    provider_warning=bool(args.get("provider_warning", False)),
+                    reported_ratio=args.get("reported_ratio"),
+                ),
+            }
+
+        if name == "orchestra_context_create_handoff":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            pkg = mgr.create_handoff_package(
+                task_id=str(args.get("task_id") or "").strip(),
+                project_id=str(args.get("project_id") or "").strip(),
+                source_context_id=str(args.get("source_context_id") or "").strip(),
+                completed_work=args.get("completed_work"),
+                pending_work=args.get("pending_work"),
+                blockers=args.get("blockers"),
+                project_instructions=args.get("project_instructions"),
+                decisions=args.get("decisions"),
+                constraints=args.get("constraints"),
+                important_findings=args.get("important_findings"),
+                conversation_summary=str(args.get("conversation_summary") or ""),
+                files=args.get("files"),
+                references=args.get("references"),
+                next_action=str(args.get("next_action") or ""),
+                verification_required=bool(args.get("verification_required", True)),
+                source_session_grant_id=args.get("source_session_grant_id"),
+            )
+            return {"ok": True, "handoff": pkg}
+
+        if name == "orchestra_context_confirm_handoff":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            target_scope = args.get("target_scope")
+            if not isinstance(target_scope, dict):
+                raise ValueError("target_scope must be an object")
+            res = mgr.confirm_handoff_restore(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                target_context_id=str(args.get("target_context_id") or "").strip(),
+                target_provider=str(args.get("target_provider") or "").strip(),
+                expected_handoff_sha256=str(args.get("expected_handoff_sha256") or "").strip(),
+                verified_task_snapshot_hash=str(args.get("verified_task_snapshot_hash") or "").strip(),
+                verified_evidence_hash=args.get("verified_evidence_hash"),
+                target_scope=target_scope,
+            )
+            return res
+
+        if name == "orchestra_context_abort_handoff":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            return mgr.abort_handoff(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                reason=str(args.get("reason") or "restore_failed").strip(),
+            )
+
+        if name == "orchestra_context_get_lineage":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime())
+            return {"ok": True, **mgr.get_lineage(str(args.get("task_id") or "").strip())}
 
         raise ValueError(f"Unknown tool: {name}")
 

@@ -28,6 +28,7 @@ from typing import Any
 import uuid
 
 from src.mcp.proxy_mcp import ExternalMCPProxy
+from src.orchestra.context_continuity import ContextContinuityManager
 from src.orchestra.operator_approval import (
     ALLOWED_SESSION_ACTIONS,
     ALLOWED_SESSION_WORKERS,
@@ -133,6 +134,7 @@ class SharedCollaborationStore:
         self.runtime_root = Path(runtime_root).resolve()
         self.db_path = self.runtime_root / "state" / "collaboration_tasks.sqlite3"
         self._init_db()
+        self.continuity = ContextContinuityManager(self.runtime_root)
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,6 +294,20 @@ class SharedCollaborationStore:
                     now_iso,
                 ),
             )
+        self.continuity.register_context(
+            context_id=src["context_id"],
+            provider=src["provider"],
+            task_id=tid,
+            role="source",
+            generation=1,
+        )
+        self.continuity.register_context(
+            context_id=tgt["context_id"],
+            provider=tgt["provider"],
+            task_id=tid,
+            role="target",
+            generation=1,
+        )
         return contract
 
     def get_task(self, task_id: str, *, include_history: bool = False) -> dict[str, Any]:
@@ -423,6 +439,7 @@ class SharedCollaborationStore:
                 raise PermissionError(f"Cannot submit evidence for terminal task ({cur_status})")
             if cur_status != "DISPATCHED":
                 raise PermissionError(f"Task must be DISPATCHED before submitting evidence (current: {cur_status})")
+            self.continuity.assert_context_active(sub, task_id=task_id)
             if sub != contract["target"]["context_id"]:
                 raise PermissionError("Only the assigned target context may submit evidence for this task")
 
@@ -490,7 +507,10 @@ class SharedCollaborationStore:
             if cur_status != "EVIDENCE_SUBMITTED":
                 raise PermissionError(f"Task has no submitted evidence ready for review (current: {cur_status})")
 
-            # Strict separation of duties: Context B cannot self-review or self-accept.
+            # Strict separation of duties + retired context fencing:
+            # Context B cannot self-review, and a retired source context cannot act.
+            if reviewer != "operator":
+                self.continuity.assert_context_active(reviewer, task_id=task_id)
             if reviewer == contract["target"]["context_id"]:
                 raise PermissionError("Target context cannot review or accept its own task")
             if reviewer not in (contract["source"]["context_id"], "operator"):
@@ -562,11 +582,21 @@ class SharedContractAdapter:
         proxy_arguments: dict[str, Any],
         workspace: str | Path | None = None,
         worker: str | None = None,
+        acting_context_id: str | None = None,
         actor: str = "operator",
     ) -> dict[str, Any]:
         """Authorize a Shared Task Contract delegation and deliver it via ExternalMCPProxy."""
         contract = self.store.get_task(task_id)
         live_snap = self.store.verify_contract_snapshot(contract)
+
+        # Single Active Execution Authority fencing: retired source contexts cannot re-dispatch.
+        caller_ctx = str(acting_context_id).strip() if acting_context_id is not None else contract["source"]["context_id"]
+        self.store.continuity.assert_context_active(caller_ctx, task_id=task_id)
+        if caller_ctx != contract["source"]["context_id"]:
+            raise PermissionError(
+                f"Context {caller_ctx} is not the active source context ({contract['source']['context_id']}) for task {task_id}"
+            )
+
         cur_status = contract["execution"]["status"]
         if cur_status not in DISPATCHABLE_STATUSES:
             raise PermissionError(f"Task {task_id} is not dispatchable (status: {cur_status})")
