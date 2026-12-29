@@ -179,7 +179,7 @@ function Find-InstalledExtensionId {
             foreach ($prop in $settings.PSObject.Properties) {
                 $id = $prop.Name
                 $entry = $prop.Value
-                if ($id -match '^[a-p]{32}$' -and $entry.path) {
+                if ($id -match '^[a-p]{32}$' -and $null -ne $entry -and $entry.PSObject.Properties['path'] -and $entry.path) {
                     $entryPath = ([System.IO.Path]::GetFullPath([string]$entry.path)).TrimEnd('\').ToLowerInvariant()
                     if ($entryPath -eq $normExtDir) {
                         return $id

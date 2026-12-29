@@ -4,9 +4,9 @@
 const PROFILES = {
   "chatgpt": {
     "selectors": {
-      "input": "#prompt-textarea",
-      "send": "button[data-testid='send-button']",
-      "assistant": "div[data-message-author-role='assistant']"
+      "input": "#prompt-textarea, div.ProseMirror[contenteditable='true'], div[role='textbox'][contenteditable='true'], textarea[name='prompt-textarea'], textarea[placeholder*='ChatGPT'], [contenteditable='true'][data-placeholder], [contenteditable='true'][aria-label]",
+      "send": "button[data-testid='send-button'], button#composer-submit-button, button[aria-label='Send prompt'], button[aria-label='Send message'], button[aria-label*='Send'], form button[type='submit']",
+      "assistant": "div[data-message-author-role='assistant'], [data-chatgpt-assistant-response] [data-response-body], div[data-response-body], [data-turn-response='answer'], [data-message-author-role='assistant']"
     },
     "auth_selectors": "input[type='password']",
     "auth_url_keywords": [
@@ -38,9 +38,9 @@ const PROFILES = {
   },
   "gemini": {
     "selectors": {
-      "input": "div.ql-editor[contenteditable='true']",
-      "send": "button.send-button",
-      "assistant": "message-content.model-response-text"
+      "input": "div.ql-editor[contenteditable='true'], rich-textarea div[contenteditable='true'], div[role='textbox'][contenteditable='true']",
+      "send": "button.send-button, button[aria-label='Send message'], button[aria-label*='Send']",
+      "assistant": "message-content.model-response-text, model-response message-content, .model-response-text"
     },
     "auth_selectors": "input[type='password']",
     "auth_url_keywords": [
@@ -138,7 +138,10 @@ function build(name, args, expectedUrl) {
   const dropdownSelector = profile.dropdown, toggleSelector = profile.toggle;
   const step = {id: args.modelId, label: GLM_LABELS[args.modelId]};
   const wantDeepThink = args.want, prompt = args.prompt, baseline = args;
-  const composerGuard = "const inp=document.querySelector(" + JSON.stringify(sel.input) + ");" +
+  const queryFirstHelper = "const qFirst=(s)=>{for(const p of String(s||'').split(',')){const t=p.trim();if(!t)continue;const el=document.querySelector(t);if(el)return el;}return null;};" +
+    "const qAll=(s)=>{for(const p of String(s||'').split(',')){const t=p.trim();if(!t)continue;const els=Array.from(document.querySelectorAll(t));if(els.length)return els;}return [];};" +
+    "const findAssistantMsgs=()=>qAll(" + JSON.stringify(sel.assistant) + ").filter((el)=>!el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));";
+  const composerGuard = queryFirstHelper + "const inp=qFirst(" + JSON.stringify(sel.input) + ");" +
     "if (!inp || !(inp.tagName==='TEXTAREA' || inp.isContentEditable) || inp.disabled || inp.readOnly || document.querySelector('input[type=password]')) return false;";
   function expression() {
     switch(name) {
@@ -275,16 +278,18 @@ function build(name, args, expectedUrl) {
     );
     case "snapshot": return (
       "(() => {" +
+      queryFirstHelper +
       "const url = String(location.href || '');" +
-      "const ready = Boolean(document.querySelector(" + JSON.stringify(sel.input) + "));" +
-      "const authEl = " + JSON.stringify(authSelectors) + " ? Boolean(document.querySelector(" + JSON.stringify(authSelectors) + ")) : false;" +
+      "const ready = Boolean(qFirst(" + JSON.stringify(sel.input) + "));" +
+      "const authEl = " + JSON.stringify(authSelectors) + " ? Boolean(qFirst(" + JSON.stringify(authSelectors) + ")) : false;" +
       "const urlLower = url.toLowerCase();" +
       "const kws = " + JSON.stringify(authUrlKeywords) + ";" +
       "const authUrl = kws.some((k) => urlLower.includes('/' + k) || urlLower.includes('?' + k) || urlLower.includes('#' + k));" +
-      "const msgs = Array.from(document.querySelectorAll(" + JSON.stringify(sel.assistant) + ")).filter((el) => !el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));" +
+      "const msgs = findAssistantMsgs();" +
       "const lastEl = msgs.length ? msgs[msgs.length - 1] : null;" +
       "const lastWrap = lastEl && lastEl.closest ? lastEl.closest('[id^=\"message-\"]') : null;" +
-      "const lastMsgId = lastWrap ? (lastWrap.id || '').slice(0,1024) : '';" +
+      "const lastAttrId = lastEl && lastEl.getAttribute ? (lastEl.getAttribute('data-response-body') || lastEl.getAttribute('data-message-id') || '') : '';" +
+      "const lastMsgId = (lastAttrId || (lastWrap ? (lastWrap.id || '') : '')).slice(0,1024);" +
       "const uMsgs = Array.from(document.querySelectorAll('.chat-user, [class*=\"user-message\"]'));" +
       "const lastUserText = uMsgs.length ? (uMsgs[uMsgs.length - 1].textContent || '').trim().slice(0,65536) : '';" +
       "return {" +
@@ -306,32 +311,56 @@ function build(name, args, expectedUrl) {
       return "(() => {" + composerGuard +
         "if(document.activeElement !== inp) return false;" +
         "const promptVal=" + JSON.stringify(prompt) + ";" +
-        "const existing=(inp.value || inp.innerText || inp.textContent || ''); if(existing.trim() && existing !== promptVal) return false;" +
+        "const norm=(t)=>String(t||'').replace(/\\r\\n/g,'\\n').replace(/\\n+/g,'\\n').trim();" +
+        "const existing=(inp.value || inp.innerText || inp.textContent || ''); if(existing.trim() && norm(existing) !== norm(promptVal)) return false;" +
         "if (inp.tagName === 'TEXTAREA') {" +
         "const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;" +
         "if(inp._valueTracker) inp._valueTracker.setValue(''); setter.call(inp,promptVal);" +
-        "} else { inp.textContent=promptVal; }" +
         "inp.dispatchEvent(new InputEvent('input',{bubbles:true,data:promptVal,inputType:'insertText'}));" +
         "inp.dispatchEvent(new Event('change',{bubbles:true}));" +
-        "return (inp.value || inp.innerText || inp.textContent || '').replace(/\\r\\n/g,'\\n') === promptVal.replace(/\\r\\n/g,'\\n'); })()";
+        "} else {" +
+        "let ok=false;" +
+        "try { if(typeof document.execCommand==='function'){ inp.focus(); ok=Boolean(document.execCommand('insertText',false,promptVal)); } } catch(_) {}" +
+        "if(!ok || norm(inp.innerText || inp.textContent) !== norm(promptVal)){" +
+        "inp.textContent=promptVal;" +
+        "inp.dispatchEvent(new InputEvent('input',{bubbles:true,data:promptVal,inputType:'insertText'}));" +
+        "inp.dispatchEvent(new Event('change',{bubbles:true}));" +
+        "}" +
+        "}" +
+        "return norm(inp.value || inp.innerText || inp.textContent) === norm(promptVal); })()";
     case "submit_prompt":
       return "(() => {" + composerGuard +
+        "const norm=(t)=>String(t||'').replace(/\\r\\n/g,'\\n').replace(/\\n+/g,'\\n').trim();" +
         "const expected=" + JSON.stringify(prompt) + ";" +
-        "if ((inp.value || inp.innerText || inp.textContent || '').replace(/\\r\\n/g,'\\n') !== expected.replace(/\\r\\n/g,'\\n')) return false;" +
-        "const btn=document.querySelector(" + JSON.stringify(sel.send) + ");" +
-        "if(!btn || btn.disabled || btn.getAttribute('aria-disabled')==='true' || (inp.form && btn.form !== inp.form)) return false;" +
-        "btn.click(); return true; })()";
+        "if (norm(inp.value || inp.innerText || inp.textContent) !== norm(expected)) return false;" +
+        "let btn=qFirst(" + JSON.stringify(sel.send) + ");" +
+        "if(!btn && typeof inp.closest==='function'){" +
+        "const frm=inp.closest('form');" +
+        "if(frm){" +
+        "btn=frm.querySelector(\"button[data-testid*='send'], button[type='submit'], button[aria-label*='Send' i], button[aria-label*='Submit' i], button[aria-label*='ส่ง']\");" +
+        "if(!btn){const bs=Array.from(frm.querySelectorAll('button')).filter(b=>!b.disabled && b.getAttribute('aria-disabled')!=='true'); if(bs.length) btn=bs[bs.length-1];}" +
+        "}" +
+        "}" +
+        "if(btn && !btn.disabled && btn.getAttribute('aria-disabled')!=='true' && !(inp.form && btn.form !== inp.form)){ btn.click(); return true; }" +
+        "if(inp.isContentEditable && typeof KeyboardEvent==='function'){" +
+        "inp.focus();" +
+        "inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
+        "return true;" +
+        "}" +
+        "return false; })()";
     case "poll_reply": return (
       "(() => {" +
-      "const msgs = Array.from(document.querySelectorAll(" + JSON.stringify(sel.assistant) + ")).filter((el) => !el.closest('.ds-think-content, [class*=\"think-content\"], .thinking-block') && !el.querySelector('.ds-think-content, [class*=\"think-content\"], .thinking-block'));" +
+      queryFirstHelper +
+      "const msgs = findAssistantMsgs();" +
       "if (msgs.length > " + baseline.count + ") {" +
       "return String(msgs[msgs.length - 1].textContent || '').slice(0,65537);" +
       "}" +
       "if (msgs.length > 0) {" +
       "const lastEl = msgs[msgs.length - 1];" +
       "const wrap = lastEl && lastEl.closest ? lastEl.closest('[id^=\"message-\"]') : null;" +
+      "const curId = (lastEl && lastEl.getAttribute ? (lastEl.getAttribute('data-response-body') || lastEl.getAttribute('data-message-id') || '') : '') || (wrap ? (wrap.id || '') : '');" +
       "const baseId = " + JSON.stringify(baseline.lastMsgId || "") + ";" +
-      "if (baseId && wrap && wrap.id && wrap.id !== baseId) {" +
+      "if (baseId && curId && curId !== baseId) {" +
       "return String(msgs[msgs.length - 1].textContent || '').slice(0,65537);" +
       "}" +
       "const uMsgs = Array.from(document.querySelectorAll('.chat-user, [class*=\"user-message\"]'));" +
@@ -357,9 +386,10 @@ function build(name, args, expectedUrl) {
     );
     case "verify_restore": return (
       "(() => {" +
+      queryFirstHelper +
       "const url = String(location.href || '');" +
-      "const ready = Boolean(document.querySelector(" + JSON.stringify(sel.input) + "));" +
-      "const authEl = " + JSON.stringify(authSelectors) + " ? Boolean(document.querySelector(" + JSON.stringify(authSelectors) + ")) : false;" +
+      "const ready = Boolean(qFirst(" + JSON.stringify(sel.input) + "));" +
+      "const authEl = " + JSON.stringify(authSelectors) + " ? Boolean(qFirst(" + JSON.stringify(authSelectors) + ")) : false;" +
       "const urlLower = url.toLowerCase();" +
       "const kws = " + JSON.stringify(authUrlKeywords) + ";" +
       "const authUrl = kws.some((k) => urlLower.includes('/' + k) || urlLower.includes('?' + k) || urlLower.includes('#' + k));" +

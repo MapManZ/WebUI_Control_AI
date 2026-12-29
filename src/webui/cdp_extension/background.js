@@ -24,6 +24,40 @@ function isAllowedWebUiUrl(rawUrl) {
   }
 }
 
+// Same-document SPA transition check: only permits a provider's new-chat landing
+// URL to transition one-way into a newly created conversation URL on the exact
+// same allowlisted origin. Full reloads or conv-A -> conv-B switches are denied.
+function isAllowedSpaTransition(expectedUrl, actualUrl) {
+  if (typeof expectedUrl !== "string" || typeof actualUrl !== "string") return false;
+  if (expectedUrl === actualUrl) return true;
+  if (!isAllowedWebUiUrl(expectedUrl) || !isAllowedWebUiUrl(actualUrl)) return false;
+  try {
+    const a = new URL(expectedUrl);
+    const b = new URL(actualUrl);
+    if (a.origin !== b.origin || a.hostname !== b.hostname) return false;
+    const host = a.hostname.toLowerCase();
+    if (host === "chatgpt.com") {
+      return (a.pathname === "/" || a.pathname === "") && /^\/c\/[A-Za-z0-9_-]{8,}$/.test(b.pathname);
+    }
+    if (host === "gemini.google.com") {
+      return (a.pathname === "/" || a.pathname === "/app" || a.pathname === "/app/") &&
+        /^\/app\/[A-Za-z0-9_-]{6,}$/.test(b.pathname);
+    }
+    if (host === "claude.ai") {
+      return (a.pathname === "/" || a.pathname === "/new") && /^\/chat\/[A-Za-z0-9_-]{8,}$/.test(b.pathname);
+    }
+    if (host === "chat.deepseek.com") {
+      return (a.pathname === "/" || a.pathname === "") && /^\/a\/chat\/s\/[A-Za-z0-9_-]{8,}$/.test(b.pathname);
+    }
+    if (host === "chat.z.ai" || host === "chatglm.cn" || host.endsWith(".chatglm.cn")) {
+      return (a.pathname === "/" || a.pathname === "") && /^\/c\/[A-Za-z0-9_-]{6,}$/.test(b.pathname);
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
 let ws = null;
 let connecting = false;
 let configGeneration = 0;
@@ -112,11 +146,16 @@ async function bindDocument(tabId, bindingId, expectedUrl) {
     throw new Error("Browser main document identity unavailable or changed");
   }
   if (previous && previous.bindingId === bindingId) {
+    const urlMatches = previous.url === expectedUrl || isAllowedSpaTransition(previous.url, expectedUrl);
     if (previous.invalid || previous.uniqueId !== context.uniqueId ||
         previous.frameId !== frame.id || previous.loaderId !== frame.loaderId ||
-        previous.url !== expectedUrl) {
+        !urlMatches) {
       previous.invalid = true;
       throw new Error("Browser document changed within bound session");
+    }
+    // One-way ratchet after verified same-document SPA new-chat -> conversation transition
+    if (previous.url !== expectedUrl) {
+      previous.url = expectedUrl;
     }
     return previous;
   }
@@ -189,8 +228,8 @@ async function handleAction(action, payload) {
     if (!tab || !isAllowedWebUiUrl(tab.url)) {
       throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
     }
-    if (typeof payload.expectedUrl !== "string" || payload.expectedUrl !== tab.url ||
-        (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+    if (!isAllowedSpaTransition(payload.expectedUrl, tab.url) ||
+        (tab.pendingUrl && !isAllowedSpaTransition(payload.expectedUrl, tab.pendingUrl))) {
       throw new Error("Browser target binding missing or changed during verify_restore");
     }
     const bound = await bindDocument(tabId, payload.bindingId, tab.url);
@@ -243,8 +282,8 @@ async function handleAction(action, payload) {
     if (!tab || !isAllowedWebUiUrl(tab.url)) {
       throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
     }
-    if (typeof payload.expectedUrl !== "string" || payload.expectedUrl !== tab.url ||
-        (tab.pendingUrl && tab.pendingUrl !== tab.url)) {
+    if (!isAllowedSpaTransition(payload.expectedUrl, tab.url) ||
+        (tab.pendingUrl && !isAllowedSpaTransition(payload.expectedUrl, tab.pendingUrl))) {
       throw new Error("Browser target binding missing or changed");
     }
 

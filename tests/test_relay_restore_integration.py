@@ -588,6 +588,121 @@ class RelayRestoreRealIntegrationTests(unittest.TestCase):
         self.assertEqual(confirmed["retired_context_id"], "context-a")
         self.assertEqual(confirmed["active_context_id"], "context-a2")
 
+    def test_04_spa_one_way_transition_and_prosemirror_selectors(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node unavailable")
+        ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
+        driver = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ext = process.argv[1];
+const actions = require(path.join(ext, 'browser_actions.js'));
+
+// 1. Verify ChatGPT fallback ProseMirror contenteditable selector + submit
+let clicks = 0;
+const pm = {
+  tagName: 'DIV',
+  isContentEditable: true,
+  textContent: '',
+  innerText: '',
+  form: null,
+  focus() { doc.activeElement = this; },
+  dispatchEvent() {},
+};
+const sendBtn = { click() { clicks++; }, getAttribute() { return null; } };
+const doc = {
+  activeElement: null,
+  execCommand(_cmd, _ui, val) { pm.textContent = val; pm.innerText = val + '\n'; return true; },
+  querySelector(s) {
+    if (s === "div.ProseMirror[contenteditable='true']") return pm;
+    if (s === "button#composer-submit-button") return sendBtn;
+    return null;
+  },
+  querySelectorAll() { return []; },
+};
+const domCtx = vm.createContext({
+  document: doc,
+  location: { href: 'https://chatgpt.com/' },
+  HTMLTextAreaElement: class {},
+  Event: class {},
+  InputEvent: class {},
+});
+const runDom = (name, args, url) => vm.runInContext(actions.build(name, args, url).params.expression, domCtx);
+assert.equal(runDom('snapshot', {}, 'https://chatgpt.com/').ready, true);
+assert.equal(runDom('prepare_composer', {}, 'https://chatgpt.com/'), true);
+assert.equal(runDom('write_prompt', { prompt: 'hello live e2e' }, 'https://chatgpt.com/'), true);
+assert.equal(runDom('submit_prompt', { prompt: 'hello live e2e' }, 'https://chatgpt.com/'), true);
+assert.equal(clicks, 1);
+
+// 2. Verify One-Way Same-Document SPA Transition in background.js
+const noop = { addListener() {} };
+const ev = () => { let fn; return { addListener(f) { fn = f; }, emit(...a) { fn(...a); } }; };
+const events = ev(), detach = ev(), removed = ev();
+let curUrl = 'https://chatgpt.com/';
+let loader = 'loader-spa-1', unique = 'unique-spa-1', attached = false;
+const source = { tabId: 42 };
+const emitCtx = () => events.emit(source, 'Runtime.executionContextCreated', {
+  context: { id: 1, uniqueId: unique, auxData: { isDefault: true, frameId: 'main' } }
+});
+const chrome = {
+  debugger: {
+    onEvent: events, onDetach: detach,
+    async attach() { attached = true; },
+    async detach() { attached = false; detach.emit(source); },
+    async sendCommand(_s, method, params) {
+      if (method === 'Runtime.enable') { emitCtx(); return {}; }
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: curUrl, loaderId: loader } } };
+      if (method === 'Runtime.evaluate') {
+        assert.equal(params.uniqueContextId, unique);
+        return { result: { value: { url: curUrl, ready: true } } };
+      }
+      throw Error('Unexpected ' + method);
+    }
+  },
+  tabs: { onRemoved: removed, async get() { return { id: 42, url: curUrl, status: 'complete' }; } },
+  alarms: { create() {}, onAlarm: noop },
+  runtime: { onInstalled: noop, onStartup: noop },
+};
+const bgCtx = vm.createContext({ chrome, URL, setTimeout, clearTimeout, OrchestraBrowserActions: actions });
+vm.runInContext(fs.readFileSync(path.join(ext, 'background.js'), 'utf8'), bgCtx);
+const bid = 'd'.repeat(48);
+const call = (expectedUrl) => bgCtx.handleAction('cdp_command', {
+  tabId: 42, expectedUrl, bindingId: bid, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+});
+(async () => {
+  // Initial bind at new-chat landing
+  await call('https://chatgpt.com/');
+  // SPA pushState -> /c/conv123456 with SAME frameId/loaderId/uniqueId MUST succeed and ratchet
+  curUrl = 'https://chatgpt.com/c/conv123456';
+  await call('https://chatgpt.com/');
+  await call('https://chatgpt.com/c/conv123456');
+  // Switching to a SECOND conversation /c/evil999999 MUST be DENIED even if caller passes /
+  curUrl = 'https://chatgpt.com/c/evil999999';
+  await assert.rejects(call('https://chatgpt.com/'), /document changed/);
+  // Gemini /app?utm=1 -> /app/gem123456 with SAME loader/unique MUST succeed, reload MUST fail
+  const bid2 = 'e'.repeat(48);
+  curUrl = 'https://gemini.google.com/app?utm_source=test';
+  await bgCtx.handleAction('cdp_command', {
+    tabId: 42, expectedUrl: curUrl, bindingId: bid2, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+  });
+  curUrl = 'https://gemini.google.com/app/gem123456';
+  await bgCtx.handleAction('cdp_command', {
+    tabId: 42, expectedUrl: 'https://gemini.google.com/app?utm_source=test', bindingId: bid2, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+  });
+  loader = 'loader-spa-2'; unique = 'unique-spa-2'; emitCtx();
+  await assert.rejects(bgCtx.handleAction('cdp_command', {
+    tabId: 42, expectedUrl: curUrl, bindingId: bid2, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+  }), /document changed/);
+  console.log('SPA_AND_PROSEMIRROR_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("SPA_AND_PROSEMIRROR_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

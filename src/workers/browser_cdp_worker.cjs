@@ -799,6 +799,20 @@ async function run(rawArgs) {
         candidate = JSON.parse(cleaned);
       } catch (_) {
         candidate = null;
+        // Handle WebUI code-block wrappers like "jsonCopy code{...}" while still enforcing strict job_id correlation.
+        const firstBrace = cleaned.indexOf("{");
+        const lastBrace = cleaned.lastIndexOf("}");
+        if (firstBrace !== -1 && lastBrace > firstBrace) {
+          try {
+            const sliced = cleaned.slice(firstBrace, lastBrace + 1);
+            const parsedSlice = JSON.parse(sliced);
+            if (parsedSlice && typeof parsedSlice === "object" && !Array.isArray(parsedSlice)) {
+              candidate = parsedSlice;
+            }
+          } catch (_) {
+            candidate = null;
+          }
+        }
       }
 
       if (candidate && typeof candidate === "object") {
