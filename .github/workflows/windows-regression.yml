@@ -103,8 +103,19 @@ jobs:
         working-directory: extensions/cross_context
         run: |
           $python = Join-Path (Get-Location) ".runtime\mcp-venv\Scripts\python.exe"
-          & $python verify_cross_context.py 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\cross-context-http.log"
+          $sources = @("task_store.py", "cross_context_mcp.py", "cross_context_http.py", "benchmark_http_protocol.py", "test_support_http_fixture.py", "test_production_startup.py")
+          & $python -m py_compile @sources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $modules = @("test_task_store", "test_cross_context_mcp", "test_jwt_verifier", "test_cross_context_http", "test_production_startup", "test_signed_http")
+          & $python -W default -m unittest @modules -v 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\cross-context-http.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bridgeTest = Get-Content "test_orchestra_proxy_bridge.py" -Raw
+          if ($bridgeTest.Contains("action_runtime")) {
+            & $python -W default -m unittest test_orchestra_proxy_bridge -v 2>&1 | Tee-Object -Append -FilePath "$env:GITHUB_WORKSPACE\cross-context-http.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Output "SKIP test_orchestra_proxy_bridge: this baseline predates the enrolled cross-transport/action-grant fixture added in PR #7; the legacy fixture fails closed without an operator action grant."
+          }
       - name: Upload HTTP test log
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
