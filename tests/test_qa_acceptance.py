@@ -363,7 +363,25 @@ class GateTests(unittest.TestCase):
         self.sup.fault_hooks["before_gate"] = lambda state: self.sup.fsm.fence("A", "test fence")
         out = self._run("A", MockWorker())
         self.assertNotEqual(out.final_state, "ACCEPTED")
-        self.assertTrue(any(r.startswith("G1") for r in out.reasons), out.reasons)
+        # Supervisor's check_running() lease fence rejects mid-flight before gate evaluation.
+        self.assertTrue(
+            any(r.startswith("G1") or "fenced" in r.lower() or "no active lease" in r.lower() for r in out.reasons),
+            out.reasons,
+        )
+        # Defense-in-depth: AcceptanceGate.evaluate() also independently fails G1 on a fenced lease.
+        gate_res = self.sup.gate.evaluate(
+            "A",
+            out.attempt_id,
+            lease_token="fenced-stale-token",
+            lease_generation=1,
+            pre_manifest={},
+            post_manifest={},
+            qa_report=None,
+            record=False,
+        )
+        self.assertEqual(gate_res.verdict, "REJECTED")
+        self.assertFalse(gate_res.gates["G1"]["ok"])
+        self.assertTrue(any(r.startswith("G1") for r in gate_res.reasons), gate_res.reasons)
 
     def test_g5_role_d_required(self):
         self.env.job("A", role_d_review_required=True)

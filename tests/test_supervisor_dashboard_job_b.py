@@ -11,7 +11,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -45,6 +45,64 @@ def _fake_agy_probe() -> dict:
         "version": "agy 1.5.9",
         "executable": r"C:\fake\agy.exe",
     }
+
+
+def _make_fake_owned_worker(proc_or_fn):
+    """Fake OwnedWorker for mocked agy.exe tests that preserves real dispatch_scope & running_guard."""
+    class _FakeOwnedWorker:
+        def __init__(self, cmd, *, cwd, env, scope=None):
+            self.cleanup_verified = False
+            self.closed = False
+            with (scope or nullcontext)():
+                if callable(proc_or_fn) and not isinstance(proc_or_fn, MagicMock):
+                    self.proc = proc_or_fn(cmd, cwd=cwd, env=env)
+                else:
+                    self.proc = proc_or_fn
+
+        def communicate(self, *, timeout, running_guard):
+            if running_guard is not None:
+                running_guard()
+            out, err = self.proc.communicate(timeout=timeout)
+            if running_guard is not None:
+                running_guard()
+            return out, err
+
+        def close(self):
+            self.closed = True
+            self.cleanup_verified = True
+
+    return _FakeOwnedWorker
+
+
+def _seed_handoff_verified_runtime(base_dir: Path, job_id: str = "JOB-SEEDED-HANDOFF-VERIFIED-1") -> Path:
+    """Create a hermetic Supervisor runtime containing a HANDOFF_VERIFIED CLI job."""
+    ws = base_dir / "ws_seeded"
+    ws.mkdir(parents=True, exist_ok=True)
+    rt = base_dir / "rt_seeded"
+    sup = Supervisor(ws, runtime_root=rt)
+    try:
+        sup.submit_contract(_make_contract(job_id, batch_id="BATCH-SEEDED-HV", batch_ordinal=1))
+        sup.approve_contract(job_id, "qa-lead")
+        mp = MagicMock(pid=4999, returncode=0)
+        mp.communicate.return_value = (
+            json.dumps({"status": "SUCCESS", "model": "gemini-4-hydrogen-medium", "response": "seeded ok"}),
+            "",
+        )
+
+        def _popen_write(cmd, **kw):
+            Path(kw["cwd"], "proof.txt").write_text("seeded-proof", encoding="utf-8")
+            return mp
+
+        with patch("src.workers.cli_harness_worker.probe_harness", return_value=_fake_agy_probe()), \
+             patch("src.workers.cli_harness_worker.subprocess.Popen", side_effect=_mock_agy_only_popen(_popen_write)):
+            from src.workers.cli_harness_worker import CLIHarnessWorker
+
+            out = sup.run_job_attempt(job_id, CLIHarnessWorker(harness_name="antigravity"))
+        assert out.accepted, f"Seeded handoff fixture attempt failed: {out.reasons}"
+        sup.finalize_handoff(job_id, f"{job_id}-NEXT")
+    finally:
+        sup.close()
+    return rt
 
 
 def _make_contract(job_id: str, **overrides) -> dict:
@@ -162,15 +220,15 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
             err_missing, _ = self._call_tool(srv, "orchestra_get_supervisor_job", {"job_id": "DOES-NOT-EXIST"})
             self.assertTrue(err_missing)
 
-        # Default runtime reads live .runtime/state/orchestra.db including JOB-A-AGY-HYDROGEN-PASS-20261114
-        live_db = REPO_ROOT / ".runtime" / "state" / "orchestra.db"
-        if live_db.is_file():
-            live_srv = OrchestraMCPServer()
-            err_live, live_list = self._call_tool(live_srv, "orchestra_list_jobs", {"limit": 50})
-            self.assertFalse(err_live)
-            assert isinstance(live_list, dict)
-            match = [j for j in live_list["db_jobs"] if j["job_id"] == "JOB-A-AGY-HYDROGEN-PASS-20261114"]
-            self.assertTrue(match, "Expected JOB-A-AGY-HYDROGEN-PASS-20261114 in live orchestra.db")
+        # Hermetic seeded runtime verifies HANDOFF_VERIFIED listing without relying on workstation-local DB state
+        with tempfile.TemporaryDirectory() as td_seeded:
+            seeded_rt = _seed_handoff_verified_runtime(Path(td_seeded), "JOB-B-HANDOFF-VERIFIED-1")
+            seeded_srv = OrchestraMCPServer(hub_store_dir=seeded_rt / "webui_hub")
+            err_seeded, seeded_list = self._call_tool(seeded_srv, "orchestra_list_jobs", {"limit": 50})
+            self.assertFalse(err_seeded)
+            assert isinstance(seeded_list, dict)
+            match = [j for j in seeded_list["db_jobs"] if j["job_id"] == "JOB-B-HANDOFF-VERIFIED-1"]
+            self.assertTrue(match, "Expected JOB-B-HANDOFF-VERIFIED-1 in seeded orchestra.db")
             self.assertEqual(match[0]["current_state"], "HANDOFF_VERIFIED")
             self.assertEqual(match[0]["source_type"], "supervisor_cli")
 
@@ -243,6 +301,7 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
                     "",
                 )
                 with patch("src.workers.cli_harness_worker.probe_harness", return_value=_fake_agy_probe()), \
+                     patch("src.workers.cli_harness_worker.OwnedWorker", _make_fake_owned_worker(mp_noop)), \
                      patch("src.workers.cli_harness_worker.subprocess.Popen", side_effect=_mock_agy_only_popen(mp_noop)):
                     err_noop, res_noop = self._call_tool(
                         srv,
@@ -276,6 +335,7 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
                     return mp_ok
 
                 with patch("src.workers.cli_harness_worker.probe_harness", return_value=_fake_agy_probe()), \
+                     patch("src.workers.cli_harness_worker.OwnedWorker", _make_fake_owned_worker(_popen_create)), \
                      patch("src.workers.cli_harness_worker.subprocess.Popen", side_effect=_mock_agy_only_popen(_popen_create)):
                     err_ok, res_ok = self._call_tool(
                         srv,
@@ -439,17 +499,6 @@ class TestOrchestraMCPHardeningJobB(unittest.TestCase):
                     conn.close()
                 fb_fail = _query_supervisor_job_fallback(custom_rt, "CUSTOM-HUB-FAIL-1")
                 self.assertNotIn("sk-secret-9876543210abcdef", json.dumps(fb_fail))
-
-                # Live fallback handoff discovery on JOB-A-AGY-HYDROGEN-PASS-20261114
-                live_rt = REPO_ROOT / ".runtime"
-                if (live_rt / "state" / "orchestra.db").is_file():
-                    try:
-                        live_fb = _query_supervisor_job_fallback(live_rt, "JOB-A-AGY-HYDROGEN-PASS-20261114")
-                        self.assertTrue(live_fb["handoff"]["exists"])
-                        self.assertTrue(bool(live_fb["handoff"]["handoff_md_preview"]))
-                        self.assertIsNotNone(live_fb["handoff"]["handoff_json"])
-                    except FileNotFoundError:
-                        pass
             finally:
                 import shutil
 
@@ -478,7 +527,10 @@ class TestSupervisorDashboardAndBridgeJobB(unittest.TestCase):
             with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"Authorization": operator_auth_header(os.environ["ORCHESTRA_DASHBOARD_OPERATOR_TOKEN"])}), timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
 
     def test_supervisor_api_live_and_isolated_redaction_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -563,26 +615,25 @@ class TestSupervisorDashboardAndBridgeJobB(unittest.TestCase):
             finally:
                 srv.shutdown()
 
-        # Live .runtime/state/orchestra.db check (JOB-A-AGY-HYDROGEN-PASS-20261114)
-        live_rt = REPO_ROOT / ".runtime"
-        if (live_rt / "state" / "orchestra.db").is_file():
-            with tempfile.TemporaryDirectory() as td_hub:
-                live_srv, _ = self._start_server(Path(td_hub), live_rt)
-                try:
-                    code_l, data_l = self._http_get_json(live_srv.port, "/api/supervisor/jobs/JOB-A-AGY-HYDROGEN-PASS-20261114")
-                    self.assertEqual(code_l, 200)
-                    self.assertEqual(data_l["current_state"], "HANDOFF_VERIFIED")
-                    self.assertEqual(data_l["status_badge"], "HANDOFF_VERIFIED")
-                    self.assertIs(data_l["handoff_verified"], True)
-                    self.assertTrue(data_l["handoff"]["exists"])
-                    self.assertIsNotNone(data_l["handoff"]["handoff_json"])
-                    self.assertTrue(bool(data_l["handoff"]["handoff_md_preview"]))
-                    if data_l.get("attempts"):
-                        self.assertNotIn(str(REPO_ROOT.resolve()), str(data_l["attempts"][0].get("sandbox_path", "")))
-                    self.assertEqual(data_l["model_provider_id"], "gemini-4-hydrogen-medium")
-                    self.assertIs(data_l["model_selection_verified"], True)
-                finally:
-                    live_srv.shutdown()
+        # Hermetic seeded runtime verifies HANDOFF_VERIFIED dashboard API without workstation-local DB state
+        with tempfile.TemporaryDirectory() as td_seeded:
+            seeded_rt = _seed_handoff_verified_runtime(Path(td_seeded), "JOB-B-API-HV-1")
+            seeded_srv, _ = self._start_server(Path(td_seeded) / "hub_hv", seeded_rt)
+            try:
+                code_l, data_l = self._http_get_json(seeded_srv.port, "/api/supervisor/jobs/JOB-B-API-HV-1")
+                self.assertEqual(code_l, 200)
+                self.assertEqual(data_l["current_state"], "HANDOFF_VERIFIED")
+                self.assertEqual(data_l["status_badge"], "HANDOFF_VERIFIED")
+                self.assertIs(data_l["handoff_verified"], True)
+                self.assertTrue(data_l["handoff"]["exists"])
+                self.assertIsNotNone(data_l["handoff"]["handoff_json"])
+                self.assertTrue(bool(data_l["handoff"]["handoff_md_preview"]))
+                if data_l.get("attempts"):
+                    self.assertNotIn(str(seeded_rt.resolve()), str(data_l["attempts"][0].get("sandbox_path", "")))
+                self.assertEqual(data_l["model_provider_id"], "gemini-4-hydrogen-medium")
+                self.assertIs(data_l["model_selection_verified"], True)
+            finally:
+                seeded_srv.shutdown()
 
     def test_restart_persistence_and_bridge_csrf_rotation_and_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
