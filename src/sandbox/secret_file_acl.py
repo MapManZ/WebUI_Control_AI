@@ -36,6 +36,23 @@ import tempfile
 DEFAULT_MAX_SECRET_BYTES = 4096
 _SID_RE = re.compile(r"^S-1-\d+(?:-\d+)+$")
 _ACE_RE = re.compile(r"\(([^()]+)\)")
+_SDDL_ALIAS_TO_SID: dict[str, str] = {
+    "WD": "S-1-1-0",        # Everyone
+    "CO": "S-1-3-0",        # Creator Owner
+    "CG": "S-1-3-1",        # Creator Group
+    "OW": "S-1-3-4",        # Owner Rights
+    "IU": "S-1-5-4",        # Interactive
+    "AN": "S-1-5-7",        # Anonymous
+    "AU": "S-1-5-11",       # Authenticated Users
+    "SY": "S-1-5-18",       # Local System
+    "LS": "S-1-5-19",       # Local Service
+    "NS": "S-1-5-20",       # Network Service
+    "BA": "S-1-5-32-544",   # Built-in Administrators
+    "BU": "S-1-5-32-545",   # Built-in Users
+    "BG": "S-1-5-32-546",   # Built-in Guests
+    "PU": "S-1-5-32-547",   # Power Users
+    "AC": "S-1-15-2-1",     # All Application Packages
+}
 _CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CACHED_WINDOWS_SID: str | None = None
 
@@ -243,19 +260,9 @@ def harden_owner_only_acl(path: str | os.PathLike[str]) -> dict[str, str]:
     if os.name == "nt":
         sid = get_current_windows_sid()
         icacls = _system32_exe("icacls.exe")
-        # Strip inherited ACEs AND any explicit default-DACL principals (e.g. SY/BA/BU/AU/WD
-        # added by Windows DefaultDacl under AppData\Local\Temp) before granting owner-only.
-        strip_sids = [
-            s
-            for s in ("S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-11", "S-1-1-0")
-            if s != sid
-        ]
-        cmd = [icacls, str(resolved), "/inheritance:r"]
-        for s in strip_sids:
-            cmd.extend(["/remove:g", f"*{s}"])
-        cmd.extend(["/grant:r", f"*{sid}:(F)", "/c"])
+        # Step 1: disable inheritance and ensure owner has Full Control.
         proc = subprocess.run(
-            cmd,
+            [icacls, str(resolved), "/inheritance:r", "/grant:r", f"*{sid}:(F)", "/c"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -268,6 +275,40 @@ def harden_owner_only_acl(path: str | os.PathLike[str]) -> dict[str, str]:
             raise SecretFileACLError(
                 f"icacls hardening failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
             )
+        # Step 2: dynamically inspect remaining explicit ACEs (e.g., SY/OW/BA/BU from Windows
+        # DefaultDacl under AppData\Local\Temp) and strip every non-owner principal.
+        accepted_owner = _accepted_owner_sddl_sids(sid)
+        _, aces = parse_sddl_dacl(_read_windows_sddl(resolved))
+        remove_targets: list[str] = []
+        seen_remove: set[str] = set()
+        for ace in aces:
+            ace_sid = ace["sid"]
+            if ace_sid in accepted_owner:
+                continue
+            resolved_sid = _SDDL_ALIAS_TO_SID.get(ace_sid, ace_sid)
+            if _SID_RE.fullmatch(resolved_sid) and resolved_sid not in seen_remove:
+                seen_remove.add(resolved_sid)
+                remove_targets.append(resolved_sid)
+        if remove_targets:
+            rm_cmd = [icacls, str(resolved)]
+            for target_sid in remove_targets:
+                rm_cmd.extend(["/remove:g", f"*{target_sid}"])
+            rm_cmd.extend(["/grant:r", f"*{sid}:(F)", "/c"])
+            proc2 = subprocess.run(
+                rm_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                creationflags=_CREATION_FLAGS,
+            )
+            if proc2.returncode != 0:
+                raise SecretFileACLError(
+                    f"icacls strip non-owner ACEs failed (rc={proc2.returncode}): "
+                    f"{(proc2.stderr or proc2.stdout).strip()}"
+                )
         return verify_owner_only_acl(resolved)
 
     os.chmod(resolved, 0o600)

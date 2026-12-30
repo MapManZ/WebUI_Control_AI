@@ -87,9 +87,10 @@ class SecretFileACLTests(unittest.TestCase):
             with self.assertRaises(SecretFileACLError):
                 read_secret_file_verified(plain)
 
-            # Explicit SYSTEM (*S-1-5-18) ACE (Windows DefaultDacl under Temp) is stripped by hardening
+            # Explicit SYSTEM (*S-1-5-18) + OWNER RIGHTS (*S-1-3-4) ACEs (Windows Temp DefaultDacl)
+            # are dynamically stripped by harden_owner_only_acl()
             proc_sy = subprocess.run(
-                [icacls, str(plain), "/grant", "*S-1-5-18:(F)", "/c"],
+                [icacls, str(plain), "/grant", "*S-1-5-18:(F)", "*S-1-3-4:(F)", "/c"],
                 capture_output=True,
                 text=True,
                 check=False,
