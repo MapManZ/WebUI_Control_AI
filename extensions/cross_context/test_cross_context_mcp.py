@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from task_store import TaskStore
+
 
 SCRIPT = Path(__file__).with_name("cross_context_mcp.py")
 
@@ -16,11 +18,22 @@ class MCPProtocolTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = str(Path(self.tmp.name) / "bridge.db")
         self.request_id = 0
+        store = TaskStore(self.db)
+        created = store.create_pair_enrollment(
+            "chat.a", "local:chat.a", "chat.b", "local:chat.b", session_ttl_seconds=3600
+        )
+        conf_a = store.confirm_pair_enrollment("chat.a", "local:chat.a", created["enrollment_id"], created["challenge_a"])
+        conf_b = store.confirm_pair_enrollment("chat.b", "local:chat.b", created["enrollment_id"], created["challenge_b"])
+        self.session_id = created["session_id"]
+        self.bindings = {
+            "chat.a": conf_a["session_binding"],
+            "chat.b": conf_b["session_binding"],
+        }
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def transport(self, actor, requests, *, set_actor=True):
+    def transport(self, actor, requests, *, set_actor=True, pin_session=True):
         env = os.environ.copy()
         env["CROSS_CONTEXT_DB_PATH"] = self.db
         env["CROSS_CONTEXT_LOCAL_TARGETS"] = json.dumps(["chat.b"] if actor == "chat.a" else ["chat.a"] if actor == "chat.b" else [])
@@ -28,6 +41,12 @@ class MCPProtocolTests(unittest.TestCase):
             env["CROSS_CONTEXT_ACTOR_SCOPE"] = actor
         else:
             env.pop("CROSS_CONTEXT_ACTOR_SCOPE", None)
+        if pin_session and actor in self.bindings:
+            env["CROSS_CONTEXT_SESSION_ID"] = self.session_id
+            env["CROSS_CONTEXT_SESSION_BINDING"] = self.bindings[actor]
+        else:
+            env.pop("CROSS_CONTEXT_SESSION_ID", None)
+            env.pop("CROSS_CONTEXT_SESSION_BINDING", None)
         payload = "".join(json.dumps(m, ensure_ascii=False) + "\n" for m in requests)
         proc = subprocess.run(
             [sys.executable, str(SCRIPT)],
@@ -41,12 +60,13 @@ class MCPProtocolTests(unittest.TestCase):
         )
         return proc, [json.loads(line) for line in proc.stdout.splitlines() if line]
 
-    def invoke(self, actor, name, arguments=None):
+    def invoke(self, actor, name, arguments=None, *, pin_session=True):
         self.request_id += 1
         p, r = self.transport(
             actor, [{"jsonrpc": "2.0", "id": self.request_id,
                      "method": "tools/call",
-                     "params": {"name": name, "arguments": arguments or {}}}]
+                     "params": {"name": name, "arguments": arguments or {}}}],
+            pin_session=pin_session,
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(len(r), 1)
@@ -69,12 +89,15 @@ class MCPProtocolTests(unittest.TestCase):
         tools = {tool["name"]: tool for tool in results[1]["result"]["tools"]}
         self.assertEqual(set(tools), {
             "submit_task", "list_pending", "claim_task",
-            "publish_result", "fail_task", "read_task", "cancel_task"
+            "publish_result", "fail_task", "read_task", "cancel_task",
+            "confirm_enrollment", "enrollment_status",
         })
         self.assertFalse(tools["submit_task"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["publish_result"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["confirm_enrollment"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["read_task"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["list_pending"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["enrollment_status"]["annotations"]["readOnlyHint"])
 
     def test_two_contexts_exchange_task_and_result(self):
         sent = self.invoke(
@@ -83,7 +106,7 @@ class MCPProtocolTests(unittest.TestCase):
              "message": "Provide analysis using prior context of chat B",
              "idempotency_key": "roundtrip-1"},
         )
-        self.assertFalse(sent["isError"])
+        self.assertFalse(sent["isError"], sent)
         task = json.loads(sent["content"][0]["text"])
         inbox = self.invoke("chat.b", "list_pending")
         self.assertFalse(inbox["isError"])
@@ -105,6 +128,15 @@ class MCPProtocolTests(unittest.TestCase):
         self.assertEqual(json.loads(read["content"][0]["text"])["result"],
                          "Answer from existing chat B")
 
+    def test_unbound_stdio_call_fails_closed_by_default(self):
+        res = self.invoke(
+            "chat.a", "submit_task",
+            {"target_scope": "chat.b", "message": "unbound", "idempotency_key": "unbound-1"},
+            pin_session=False,
+        )
+        self.assertTrue(res["isError"])
+        self.assertEqual(json.loads(res["content"][0]["text"])["error"], "session_binding_required")
+
     def test_scopes_not_model_arguments(self):
         task_result = self.invoke("chat.a", "submit_task", {
             "target_scope": "chat.b", "message": "m", "idempotency_key": "a",
@@ -121,7 +153,7 @@ class MCPProtocolTests(unittest.TestCase):
         tid = json.loads(sent["content"][0]["text"])["task_id"]
         untrusted = self.invoke("chat.other", "read_task", {"task_id": tid})
         self.assertTrue(untrusted["isError"])
-        self.assertEqual(json.loads(untrusted["content"][0]["text"])["error"], "not_found")
+        self.assertEqual(json.loads(untrusted["content"][0]["text"])["error"], "session_binding_required")
 
     def test_forbidden_recipient(self):
         res = self.invoke("chat.a", "submit_task", {

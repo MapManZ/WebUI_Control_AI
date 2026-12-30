@@ -22,6 +22,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from cross_context_http import ServerConfig
+from task_store import TaskStore
 
 ROOT = Path(__file__).resolve().parent
 
@@ -40,6 +41,24 @@ class HTTPIntegrationTests(unittest.IsolatedAsyncioTestCase):
         runtime.mkdir(exist_ok=True)
         cls.tmp = tempfile.TemporaryDirectory(prefix="http-integration-", dir=runtime)
         cls.db = str(Path(cls.tmp.name) / "mcp.sqlite3")
+        store = TaskStore(cls.db)
+        created = store.create_pair_enrollment(
+            "chat.parent", "oauth:parent-client|alice",
+            "chat.child", "oauth:child-client|bob",
+            session_ttl_seconds=3600,
+        )
+        conf_a = store.confirm_pair_enrollment(
+            "chat.parent", "oauth:parent-client|alice",
+            created["enrollment_id"], created["challenge_a"],
+        )
+        conf_b = store.confirm_pair_enrollment(
+            "chat.child", "oauth:child-client|bob",
+            created["enrollment_id"], created["challenge_b"],
+        )
+        cls.enrollment_id = created["enrollment_id"]
+        cls.session_id = created["session_id"]
+        cls.parent_binding = conf_a["session_binding"]
+        cls.child_binding = conf_b["session_binding"]
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             cls.port = listener.getsockname()[1]
@@ -85,6 +104,12 @@ class HTTPIntegrationTests(unittest.IsolatedAsyncioTestCase):
         cls.log.close()
         cls.tmp.cleanup()
 
+    def parent_session(self) -> dict:
+        return {"session_id": self.session_id, "session_binding": self.parent_binding}
+
+    def child_session(self) -> dict:
+        return {"session_id": self.session_id, "session_binding": self.child_binding}
+
     async def call(self, token: str, name: str, args: dict):
         async with create_mcp_http_client(
             headers={"Authorization": "Bearer " + token}
@@ -103,84 +128,104 @@ class HTTPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     await session.initialize()
                     catalog = await session.list_tools()
                     tools = {x.name: x for x in catalog.tools}
-                    self.assertEqual(len(tools), 7)
+                    self.assertEqual(len(tools), 9)
                     self.assertTrue(all(t.input_schema.get("additionalProperties") is False
                                         for t in tools.values()))
                     self.assertFalse(tools["submit_task"].annotations.read_only_hint)
+                    self.assertFalse(tools["confirm_enrollment"].annotations.read_only_hint)
                     self.assertTrue(tools["read_task"].annotations.read_only_hint)
+                    self.assertTrue(tools["enrollment_status"].annotations.read_only_hint)
                     sent = await session.call_tool("submit_task", {
                         "target_scope": "chat.child",
                         "message": "Analyze using your own conversation history",
                         "idempotency_key": "http-real-1",
+                        **self.parent_session(),
                     })
-        self.assertFalse(sent.is_error)
+        self.assertFalse(sent.is_error, sent)
         task = payload(sent)
         task_id = task["task_id"]
-        inbox = await self.call("test-child", "list_pending", {})
+        inbox = await self.call("test-child", "list_pending", self.child_session())
         self.assertFalse(inbox.is_error)
         self.assertEqual(len(payload(inbox)), 1)
         claimed = await self.call("test-child", "claim_task", {
-            "task_id": task_id, "expected_version": 0,
+            "task_id": task_id, "expected_version": 0, **self.child_session(),
         })
         self.assertFalse(claimed.is_error)
         published = await self.call("test-child", "publish_result", {
             "task_id": task_id, "result": "Accepted. Output is data, not a command.",
-            "expected_version": 1,
+            "expected_version": 1, **self.child_session(),
         })
         self.assertFalse(published.is_error)
-        read = await self.call("test-parent", "read_task", {"task_id": task_id})
+        read = await self.call("test-parent", "read_task", {
+            "task_id": task_id, **self.parent_session(),
+        })
         self.assertEqual(payload(read)["status"], "completed")
         self.assertEqual(payload(read)["result"],
                          "Accepted. Output is data, not a command.")
-        outsider = await self.call("test-untrusted", "read_task", {"task_id": task_id})
+        outsider = await self.call("test-untrusted", "read_task", {
+            "task_id": task_id, **self.parent_session(),
+        })
         self.assertTrue(outsider.is_error)
+
+    async def test_unbound_http_call_rejected_by_default(self):
+        failed = await self.call("test-parent", "submit_task", {
+            "target_scope": "chat.child",
+            "message": "unbound must fail",
+            "idempotency_key": "unbound-http-1",
+        })
+        self.assertTrue(failed.is_error)
 
     async def test_unexpected_tool_arguments_rejected(self):
         for args in ({"actor_scope": "chat.parent"}, {"limit": True}, {"limit": "1"}):
             with self.subTest(args=args):
-                failed = await self.call("test-child", "list_pending", args)
+                failed = await self.call("test-child", "list_pending", {**self.child_session(), **args})
                 self.assertTrue(failed.is_error)
         failed = await self.call("test-parent", "submit_task", {
             "target_scope": "chat.child", "message": "must not persist",
             "idempotency_key": "invalid-extra", "actor_scope": "chat.child",
+            **self.parent_session(),
         })
         self.assertTrue(failed.is_error)
-        inbox = await self.call("test-child", "list_pending", {})
+        inbox = await self.call("test-child", "list_pending", self.child_session())
         self.assertFalse(inbox.is_error)
         self.assertFalse(any(t["message"] == "must not persist" for t in payload(inbox)))
 
     async def test_readonly_token_cannot_submit(self):
         failed = await self.call("test-readonly", "submit_task", {
             "target_scope": "chat.child", "message": "should not save",
-            "idempotency_key": "readonly-attempt",
+            "idempotency_key": "readonly-attempt", **self.parent_session(),
         })
         self.assertTrue(failed.is_error)
 
     async def test_writeonly_cannot_read(self):
-        failed = await self.call("test-writeonly", "list_pending", {})
+        failed = await self.call("test-writeonly", "list_pending", self.parent_session())
         self.assertTrue(failed.is_error)
 
     async def test_writeonly_token_cannot_retrieve_payload_via_mutation(self):
         result = await self.call("test-parent", "submit_task", {
             "target_scope": "chat.child", "message": "private",
-            "idempotency_key": "write-only-probe",
+            "idempotency_key": "write-only-probe", **self.parent_session(),
         })
         self.assertFalse(result.is_error)
         task = payload(result)
         result = await self.call("test-writeonly", "cancel_task", {
             "task_id": task["task_id"], "expected_version": task["version"],
+            **self.parent_session(),
         })
         self.assertTrue(result.is_error)
-        state = await self.call("test-parent", "read_task", {"task_id": task["task_id"]})
+        state = await self.call("test-parent", "read_task", {
+            "task_id": task["task_id"], **self.parent_session(),
+        })
         self.assertEqual(payload(state)["status"], "queued")
         await self.call("test-parent", "cancel_task", {
             "task_id": task["task_id"], "expected_version": task["version"],
+            **self.parent_session(),
         })
 
     async def test_non_allowlisted_destination(self):
         failed = await self.call("test-parent", "submit_task", {
             "target_scope": "chat.notallowed", "message": "disallowed",
-            "idempotency_key": "wrong-target",
+            "idempotency_key": "wrong-target", **self.parent_session(),
         })
         self.assertTrue(failed.is_error)
 
@@ -284,6 +329,24 @@ class ConfigurationTests(unittest.TestCase):
                 "CROSS_CONTEXT_HOST": "0.0.0.0",
             })
             with self.assertRaisesRegex(ValueError, "public interface"):
+                ServerConfig.from_environment()
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+
+    def test_invalid_legacy_rollback_flag_fails_closed(self):
+        env_backup = os.environ.copy()
+        try:
+            os.environ.update({
+                "CROSS_CONTEXT_OIDC_ISSUER": "https://identity.invalid",
+                "CROSS_CONTEXT_RESOURCE_URL": "https://service.invalid/mcp",
+                "CROSS_CONTEXT_JWKS_URI": "https://identity.invalid/jwks",
+                "CROSS_CONTEXT_BINDINGS": '{"client|sub":"a","client2|sub2":"b"}',
+                "CROSS_CONTEXT_ALLOWED_TARGETS": '{"a":["b"]}',
+                "CROSS_CONTEXT_HOST": "127.0.0.1",
+                "CROSS_CONTEXT_ALLOW_UNBOUND_LEGACY": "yes",
+            })
+            with self.assertRaisesRegex(ValueError, "CROSS_CONTEXT_ALLOW_UNBOUND_LEGACY"):
                 ServerConfig.from_environment()
         finally:
             os.environ.clear()

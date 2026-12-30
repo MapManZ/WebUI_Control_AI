@@ -18,10 +18,16 @@ No result automatically runs a shell command or writes workspace files.
                              <- cross_context_http.py (optional OAuth HTTP)
        <- read_task                       <- authorized external WebUI
 
-The local operator binds an actor scope in process configuration. HTTP validates
-JWTs via configured JWKS and maps an OAuth client+subject to an allowed logical
-scope. Both transports use the same ledger path. No second Supervisor, browser
-service, worker loop, polling daemon, UI, Redis or WebSocket is introduced.
+The local operator binds an actor scope and local principal in process
+configuration. HTTP validates JWTs via configured JWKS and maps an OAuth
+`client_id|subject` to an allowed logical scope (`oauth:client_id|subject`).
+Both transports share the same SQLite ledger and **fail closed by default**
+unless an operator-initiated, bilaterally confirmed conversation-pair enrollment
+and endpoint session binding are active. See
+[THREAT_MODEL_PAIR_ENROLLMENT.md](THREAT_MODEL_PAIR_ENROLLMENT.md) for the exact
+protocol design, security proofs, and what this mechanism cannot prove. No second
+Supervisor, browser service, worker loop, polling daemon, UI, Redis or WebSocket
+is introduced.
 
 ## Install and verify
 
@@ -72,10 +78,59 @@ Use the existing Orchestra External MCP Proxy with external tool discovery
 enabled (tools/list params: discover_external=true). The tool names are
 cross_context__submit_task, cross_context__list_pending, cross_context__claim_task,
 cross_context__publish_result, cross_context__read_task, cross_context__fail_task,
-and cross_context__cancel_task. The same registry is available via the dashboard.
+cross_context__cancel_task, cross_context__confirm_enrollment, and
+cross_context__enrollment_status. The same registry is available via the dashboard.
 Restart the dashboard if needed. For a purely local two-client pilot, a second
 trusted client can launch cross_context_mcp.py directly with its own actor
-environment, the same database path and an explicit recipient allowlist.
+environment, the same database path, an explicit recipient allowlist, and its
+enrolled session binding.
+
+## Explicit conversation-pair enrollment and revocation (required by default)
+
+Logical scope mappings alone are **not** silently trusted. Before exchanging
+tasks between two endpoints (stdio↔stdio, HTTP↔HTTP, or stdio↔HTTP), the
+operator must explicitly enroll the pair and confirm **both** sides using
+distinct single-use challenges:
+
+1. **Create pending enrollment (operator out-of-band CLI):**
+
+       py -3.14 extensions/cross_context/enroll_pair.py create `
+         --endpoint-a chat.parent --principal-a local:chat.parent `
+         --endpoint-b chat.child  --principal-b "oauth:client-B|subject-B" `
+         --challenge-ttl 300 --session-ttl 3600
+
+   This prints `enrollment_id`, `session_id`, `challenge_a`, and `challenge_b`
+   **once** (only SHA-256 digests are stored in SQLite). Never commit or log
+   challenges or bearer tokens.
+
+2. **Confirm Side A (local stdio endpoint — writes one-time binding to a restricted file):**
+
+       "CHALLENGE_A_VALUE" | py -3.14 extensions/cross_context/enroll_pair.py confirm `
+         --enrollment-id enr_... --endpoint chat.parent --principal local:chat.parent `
+         --challenge-stdin --write-binding-file extensions/cross_context/.runtime/parent.binding
+
+   Optionally pin that session in `make_proxy_config.py` using
+   `--session-id ccs_... --session-binding-file extensions/cross_context/.runtime/parent.binding`
+   (keeps the binding secret out of `external.json` and model context).
+
+3. **Confirm Side B (remote HTTP or second stdio endpoint):**
+   Call MCP tool `confirm_enrollment` with `enrollment_id` and `challenge_b`
+   using Endpoint B's authenticated principal. Both sides must confirm before
+   `status` transitions from `pending` to `active`. Side B receives its own
+   one-time `session_binding` token and supplies `(session_id, session_binding)`
+   on subsequent exchange tool calls.
+
+4. **Inspect or revoke at any time (takes effect immediately):**
+
+       py -3.14 extensions/cross_context/enroll_pair.py list
+       py -3.14 extensions/cross_context/enroll_pair.py revoke --enrollment-id enr_... --reason operator_revoked
+
+**Honest proof boundary:** Bilateral enrollment proves deliberate operator
+opt-in and binds every exchange call to both the verified principal and the
+endpoint's one-time session binding secret. It does **not** establish
+provider-attested cryptographic identity of a specific WebUI chat thread unless
+the provider itself supplies verifiable conversation-bound identity claims. See
+[THREAT_MODEL_PAIR_ENROLLMENT.md](THREAT_MODEL_PAIR_ENROLLMENT.md).
 
 External MCP processes receive only base runtime environment variables and
 explicitly registered environment values. If a trusted connector previously
@@ -184,9 +239,25 @@ Actual ChatGPT/Claude/Gemini connector compatibility and original context reuse
 remain unverified until the above real-account test succeeds. Local loopback
 tests do not establish production readiness.
 
-## Rollback
+## Migration and Rollback
 
-Stop only the optional HTTP foreground process with Ctrl+C, remove only the
+**Migration from pre-enrollment deployments (fail-closed, no silent trust):**
+1. Pre-existing SQLite ledgers automatically add nullable `enrollment_id` and
+   `session_id` columns on startup; pre-existing unbound rows are **not** trusted
+   in default bound mode.
+2. Operators using the Orchestra proxy must review the updated 9-tool manifest
+   and explicitly re-approve it (`make_proxy_config.py ... --approve-existing`).
+3. Create and bilaterally confirm a pair enrollment via `enroll_pair.py` before
+   resuming exchanges.
+
+**Rollback:**
+Stop only the optional HTTP foreground process with Ctrl+C, revoke active
+enrollments (`enroll_pair.py revoke --enrollment-id ...`), remove only the
 newly registered Cross Context entry in the existing registry, unregister only
 its remote connector/tunnel and retain the database per local retention policy.
+If temporary emergency rollback to legacy scope-only routing is explicitly
+required by the operator, set `CROSS_CONTEXT_ALLOW_UNBOUND_LEGACY=1` in the
+gateway process environment; note that this explicitly degrades security back to
+account/client-level OAuth scoping only and still prevents unbound callers from
+accessing tasks created under enrolled sessions.
 No change is needed to Supervisor or its SQLite schema. Never change port 9121.

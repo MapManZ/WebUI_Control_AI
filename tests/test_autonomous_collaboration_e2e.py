@@ -59,6 +59,27 @@ class AutonomousCrossContextCollaborationE2ETests(unittest.TestCase):
         self.settings_db = self.runtime_root / "settings.db"
         self.cc_db = self.runtime_root / "cross_context_tasks.sqlite3"
 
+        # Enroll local pair (context-a <-> context-b) with real bilateral confirmation
+        cc_store = TaskStore(str(self.cc_db))
+        enr = cc_store.create_pair_enrollment(
+            "context-a", "local:context-a", "context-b", "local:context-b",
+            session_ttl_seconds=3600,
+        )
+        conf_a = cc_store.confirm_pair_enrollment(
+            "context-a", "local:context-a", enr["enrollment_id"], enr["challenge_a"]
+        )
+        conf_b = cc_store.confirm_pair_enrollment(
+            "context-b", "local:context-b", enr["enrollment_id"], enr["challenge_b"]
+        )
+        self.cc_session_id = enr["session_id"]
+        self.cc_binding_a_file = self.runtime_root / "context_a.binding"
+        self.cc_binding_a_file.write_text(conf_a["session_binding"] + "\n", encoding="utf-8")
+        self.cc_auth_b = {
+            "principal": "local:context-b",
+            "session_id": enr["session_id"],
+            "session_binding": conf_b["session_binding"],
+        }
+
         # Register and operator-approve the real cross_context_mcp.py stdio server
         proxy = ExternalMCPProxy(
             config_path=self.external_cfg,
@@ -70,6 +91,8 @@ class AutonomousCrossContextCollaborationE2ETests(unittest.TestCase):
             "context-a",
             ["context-b"],
             db_path=self.cc_db,
+            session_id=self.cc_session_id,
+            session_binding_file=self.cc_binding_a_file,
         )
         proxy.registry.register_server(cfg)
         proxy.policy.approve(cfg["name"], CROSS_CONTEXT_TOOLS)
@@ -177,14 +200,14 @@ class AutonomousCrossContextCollaborationE2ETests(unittest.TestCase):
 
         # Step 2: Context B receives the exact delegated task directly from Cross-Context TaskStore (0% human copy-paste)
         cc_store = TaskStore(str(self.cc_db))
-        pending_b = cc_store.list_pending("context-b")
+        pending_b = cc_store.list_pending("context-b", **self.cc_auth_b)
         self.assertEqual(len(pending_b), 1)
         cc_task_1 = pending_b[0]
         received_msg_1 = json.loads(cc_task_1["message"])
         self.assertEqual(received_msg_1["task_id"], task_id)
         self.assertEqual(received_msg_1["snapshot_hash"], contract["task"]["snapshot_hash"])
-        claimed_1 = cc_store.claim_task("context-b", cc_task_1["task_id"], cc_task_1["version"])
-        cc_store.publish_result("context-b", cc_task_1["task_id"], "Attempt 1 completed with 1 warning", claimed_1["version"])
+        claimed_1 = cc_store.claim_task("context-b", cc_task_1["task_id"], cc_task_1["version"], **self.cc_auth_b)
+        cc_store.publish_result("context-b", cc_task_1["task_id"], "Attempt 1 completed with 1 warning", claimed_1["version"], **self.cc_auth_b)
 
         # Step 3: Context B submits structured Evidence (attempt 1 has a warning -> fails criterion #2)
         ev_1 = self._call_mcp(
@@ -244,13 +267,13 @@ class AutonomousCrossContextCollaborationE2ETests(unittest.TestCase):
         self.assertEqual(delegated_2["contract"]["execution"]["status"], "DISPATCHED")
 
         # Context B claims attempt 2, fixes the warning, publishes result, submits attempt 2 Evidence
-        pending_b2 = cc_store.list_pending("context-b")
+        pending_b2 = cc_store.list_pending("context-b", **self.cc_auth_b)
         self.assertEqual(len(pending_b2), 1)
         cc_task_2 = pending_b2[0]
         received_msg_2 = json.loads(cc_task_2["message"])
         self.assertEqual(received_msg_2["rework_instructions"], ["Eliminate ResourceWarning so zero_warnings == true"])
-        claimed_2 = cc_store.claim_task("context-b", cc_task_2["task_id"], cc_task_2["version"])
-        cc_store.publish_result("context-b", cc_task_2["task_id"], "Attempt 2 clean: 0 warnings", claimed_2["version"])
+        claimed_2 = cc_store.claim_task("context-b", cc_task_2["task_id"], cc_task_2["version"], **self.cc_auth_b)
+        cc_store.publish_result("context-b", cc_task_2["task_id"], "Attempt 2 clean: 0 warnings", claimed_2["version"], **self.cc_auth_b)
 
         ev_2 = self._call_mcp(
             "orchestra_collab_submit_evidence",

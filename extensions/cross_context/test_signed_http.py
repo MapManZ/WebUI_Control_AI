@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
+from task_store import TaskStore
 from test_cross_context_http import payload
 
 ROOT = Path(__file__).resolve().parent
@@ -61,6 +62,24 @@ class SignedHTTPTests(unittest.IsolatedAsyncioTestCase):
         runtime.mkdir(exist_ok=True)
         cls.tmp = tempfile.TemporaryDirectory(prefix="signed-http-", dir=runtime)
         cls.addClassCleanup(cls.tmp.cleanup)
+        cls.db_path = str(Path(cls.tmp.name) / "test.sqlite3")
+        store = TaskStore(cls.db_path)
+        created = store.create_pair_enrollment(
+            "chat.parent", "oauth:parent-client|alice",
+            "chat.child", "oauth:child-client|bob",
+            session_ttl_seconds=3600,
+        )
+        conf_a = store.confirm_pair_enrollment(
+            "chat.parent", "oauth:parent-client|alice",
+            created["enrollment_id"], created["challenge_a"],
+        )
+        conf_b = store.confirm_pair_enrollment(
+            "chat.child", "oauth:child-client|bob",
+            created["enrollment_id"], created["challenge_b"],
+        )
+        cls.session_id = created["session_id"]
+        cls.parent_session = {"session_id": cls.session_id, "session_binding": conf_a["session_binding"]}
+        cls.child_session = {"session_id": cls.session_id, "session_binding": conf_b["session_binding"]}
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -68,7 +87,7 @@ class SignedHTTPTests(unittest.IsolatedAsyncioTestCase):
         env = os.environ.copy()
         env.update(
             CROSS_CONTEXT_TEST_FIXTURE="1",
-            CROSS_CONTEXT_TEST_DB=str(Path(cls.tmp.name) / "test.sqlite3"),
+            CROSS_CONTEXT_TEST_DB=cls.db_path,
             CROSS_CONTEXT_TEST_PORT=str(port),
             CROSS_CONTEXT_TEST_AUDIENCE=cls.url,
             CROSS_CONTEXT_TEST_JWKS_URI=f"http://127.0.0.1:{cls.jwks.server_port}/jwks",
@@ -126,25 +145,27 @@ class SignedHTTPTests(unittest.IsolatedAsyncioTestCase):
         child = self.token("child-client", "bob")
         sent = await self.call(parent, "submit_task", {
             "target_scope": "chat.child", "message": "signed task",
-            "idempotency_key": "signed-http",
+            "idempotency_key": "signed-http", **self.parent_session,
         })
-        self.assertFalse(sent.is_error)
+        self.assertFalse(sent.is_error, sent)
         task = payload(sent)
         args = {"task_id": task["task_id"]}
-        unauthorized = await self.call(self.token("unknown-client", "alice"), "read_task", args)
+        unauthorized = await self.call(
+            self.token("unknown-client", "alice"), "read_task", {**args, **self.parent_session}
+        )
         self.assertTrue(unauthorized.is_error)
-        claim = await self.call(child, "claim_task", {**args, "expected_version": 0})
+        claim = await self.call(child, "claim_task", {**args, "expected_version": 0, **self.child_session})
         self.assertFalse(claim.is_error)
         # Replay an old version; it must not overwrite state.
         stale = await self.call(child, "publish_result", {
-            **args, "result": "old result", "expected_version": 0,
+            **args, "result": "old result", "expected_version": 0, **self.child_session,
         })
         self.assertTrue(stale.is_error)
         completed = await self.call(child, "publish_result", {
-            **args, "result": "signed result", "expected_version": 1,
+            **args, "result": "signed result", "expected_version": 1, **self.child_session,
         })
         self.assertFalse(completed.is_error)
-        read = await self.call(parent, "read_task", args)
+        read = await self.call(parent, "read_task", {**args, **self.parent_session})
         self.assertEqual(payload(read)["result"], "signed result")
         self.assertEqual(payload(read)["status"], "completed")
 
@@ -153,11 +174,11 @@ class SignedHTTPTests(unittest.IsolatedAsyncioTestCase):
         child = self.token("child-client", "bob")
         sent = await self.call(parent, "submit_task", {
             "target_scope": "chat.child", "message": "race test",
-            "idempotency_key": "signed-race",
+            "idempotency_key": "signed-race", **self.parent_session,
         })
         self.assertFalse(sent.is_error)
         tid = payload(sent)["task_id"]
-        args = {"task_id": tid, "expected_version": 0}
+        args = {"task_id": tid, "expected_version": 0, **self.child_session}
         results = await asyncio.gather(
             self.call(child, "claim_task", args),
             self.call(child, "claim_task", args),
@@ -165,13 +186,13 @@ class SignedHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(not result.is_error for result in results), 1)
         # A bool must not be coerced into a valid version number.
         invalid = await self.call(child, "publish_result", {
-            "task_id": tid, "expected_version": True, "result": "invalid",
+            "task_id": tid, "expected_version": True, "result": "invalid", **self.child_session,
         })
         self.assertTrue(invalid.is_error)
-        read = await self.call(parent, "read_task", {"task_id": tid})
+        read = await self.call(parent, "read_task", {"task_id": tid, **self.parent_session})
         self.assertEqual(payload(read)["status"], "running")
         result = await self.call(child, "publish_result", {
-            "task_id": tid, "expected_version": 1, "result": "valid",
+            "task_id": tid, "expected_version": 1, "result": "valid", **self.child_session,
         })
         self.assertFalse(result.is_error)
 

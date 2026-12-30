@@ -57,7 +57,7 @@ def server_process_stats(pid: int):
         return None
 
 
-async def benchmark(url: str, rounds: int = 50):
+async def benchmark(url: str, parent_session: dict, child_session: dict, rounds: int = 50):
     timings = []
     async with AsyncExitStack() as stack:
         parent_client = await stack.enter_async_context(
@@ -83,20 +83,22 @@ async def benchmark(url: str, rounds: int = 50):
                 "target_scope": "chat.child",
                 "message": f"independent sample {index}",
                 "idempotency_key": f"benchmark-real-http-{index}",
+                **parent_session,
             })
             assert not task.is_error
             task_id = payload(task)["task_id"]
             claimed = await child.call_tool(
-                "claim_task", {"task_id": task_id, "expected_version": 0}
+                "claim_task", {"task_id": task_id, "expected_version": 0, **child_session}
             )
             assert not claimed.is_error
             published = await child.call_tool("publish_result", {
                 "task_id": task_id,
                 "result": f"finished sample {index}",
                 "expected_version": 1,
+                **child_session,
             })
             assert not published.is_error
-            fetched = await parent.call_tool("read_task", {"task_id": task_id})
+            fetched = await parent.call_tool("read_task", {"task_id": task_id, **parent_session})
             assert not fetched.is_error
             assert payload(fetched)["result"] == f"finished sample {index}"
             timings.append(1000 * (time.perf_counter() - started))
@@ -118,7 +120,15 @@ def main():
     HTTPIntegrationTests.setUpClass()
     try:
         before = server_process_stats(HTTPIntegrationTests.server.pid)
-        result = asyncio.run(benchmark(HTTPIntegrationTests.url))
+        parent_session = {
+            "session_id": HTTPIntegrationTests.session_id,
+            "session_binding": HTTPIntegrationTests.parent_binding,
+        }
+        child_session = {
+            "session_id": HTTPIntegrationTests.session_id,
+            "session_binding": HTTPIntegrationTests.child_binding,
+        }
+        result = asyncio.run(benchmark(HTTPIntegrationTests.url, parent_session, child_session))
         after = server_process_stats(HTTPIntegrationTests.server.pid)
         result["http_server_process_before"] = before
         result["http_server_process_after"] = after
