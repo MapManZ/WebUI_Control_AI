@@ -334,9 +334,10 @@ function build(name, args, expectedUrl) {
         "const expected=" + JSON.stringify(prompt) + ";" +
         "if (norm(inp.value || inp.innerText || inp.textContent) !== norm(expected)) return false;" +
         "const qFirstIn=(root,s)=>{if(!root||typeof root.querySelector!=='function')return null;for(const p of String(s||'').split(',')){const t=p.trim();if(!t)continue;const el=root.querySelector(t);if(el)return el;}return null;};" +
+        "const hasDomTree=typeof inp.closest==='function'||Boolean(inp.parentElement);" +
         "const composerForm=inp.form||(typeof inp.closest==='function'?inp.closest('form'):null);" +
-        "const composerRoot=composerForm||(typeof inp.closest==='function'?inp.closest('[data-testid*=\"composer\"], [class*=\"composer\"], input-area-v2, .input-area-container, [role=\"form\"]'):null);" +
-        "const isOwnedByComposer=(b)=>{if(!b)return false;const bf=b.form||(typeof b.closest==='function'?b.closest('form'):null);if(composerForm){if(bf&&bf!==composerForm)return false;if(typeof composerForm.contains==='function'&&!composerForm.contains(b)&&b.form!==composerForm)return false;return true;}if(bf)return false;if(composerRoot&&typeof composerRoot.contains==='function'&&!composerRoot.contains(b))return false;return true;};" +
+        "const composerRoot=composerForm||(typeof inp.closest==='function'?inp.closest('[data-testid*=\"composer\"], [class*=\"composer\"], input-area-v2, .input-area-container, .text-input-field, [role=\"form\"]'):null);" +
+        "const isOwnedByComposer=(b)=>{if(!b)return false;const bf=b.form||(typeof b.closest==='function'?b.closest('form'):null);if(composerForm){if(bf&&bf!==composerForm)return false;if(typeof composerForm.contains==='function'&&!composerForm.contains(b)&&b.form!==composerForm)return false;return true;}if(composerRoot){if(bf)return false;if(typeof composerRoot.contains==='function'&&!composerRoot.contains(b))return false;return true;}return !hasDomTree && inp.tagName==='TEXTAREA' && !bf && typeof b.closest!=='function';};" +
         "let btn=null;" +
         "if(composerForm){" +
         "btn=qFirstIn(composerForm," + JSON.stringify(sel.send) + ");" +
@@ -345,7 +346,7 @@ function build(name, args, expectedUrl) {
         "}" +
         "}else if(composerRoot){" +
         "btn=qFirstIn(composerRoot," + JSON.stringify(sel.send) + ");" +
-        "}else{" +
+        "}else if(!hasDomTree && inp.tagName==='TEXTAREA'){" +
         "btn=qFirst(" + JSON.stringify(sel.send) + ");" +
         "}" +
         "if(btn && !btn.disabled && btn.getAttribute('aria-disabled')!=='true' && isOwnedByComposer(btn)){ btn.click(); return true; }" +

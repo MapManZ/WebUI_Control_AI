@@ -601,24 +601,34 @@ const vm = require('node:vm');
 const ext = process.argv[1];
 const actions = require(path.join(ext, 'browser_actions.js'));
 
-// 1. Verify ChatGPT fallback ProseMirror contenteditable selector + submit
+// 1. Verify ChatGPT fallback ProseMirror contenteditable selector + scoped composer submit
 let clicks = 0;
+const sendBtn = {
+  click() { clicks++; },
+  getAttribute() { return null; },
+  closest(sel) { return sel === 'form' ? composerForm : null; },
+};
+const composerForm = {
+  id: 'chatgpt-composer',
+  contains(el) { return el === pm || el === sendBtn; },
+  querySelector(s) { return s === 'button#composer-submit-button' ? sendBtn : null; },
+};
+sendBtn.form = composerForm;
 const pm = {
   tagName: 'DIV',
   isContentEditable: true,
   textContent: '',
   innerText: '',
   form: null,
+  closest(sel) { return sel === 'form' ? composerForm : null; },
   focus() { doc.activeElement = this; },
   dispatchEvent() {},
 };
-const sendBtn = { click() { clicks++; }, getAttribute() { return null; } };
 const doc = {
   activeElement: null,
   execCommand(_cmd, _ui, val) { pm.textContent = val; pm.innerText = val + '\n'; return true; },
   querySelector(s) {
     if (s === "div.ProseMirror[contenteditable='true']") return pm;
-    if (s === "button#composer-submit-button") return sendBtn;
     return null;
   },
   querySelectorAll() { return []; },
@@ -918,6 +928,112 @@ const actions = require(path.join(process.argv[1], 'browser_actions.js'));
   assert.equal(res, true);
   assert.equal(geminiClicks, 1);
   assert.equal(unrelatedSubmitClicks, 0);
+}
+
+// Case 5: Residual P1 adversarial probe — form-less ProseMirror, NO composerRoot, unrelated NON-FORM button[data-testid='send-button']
+{
+  let unrelatedNonFormButtonClicks = 0;
+  const unrelatedBtn = {
+    form: null,
+    closest() { return null; },
+    click() { unrelatedNonFormButtonClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'no global fallback',
+    innerText: 'no global fallback',
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  // 5a: without KeyboardEvent -> must fail closed (false, 0 clicks)
+  const ctxNoKb = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const resNoKb = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'no global fallback' }, 'https://chatgpt.com/').params.expression,
+    ctxNoKb
+  );
+  assert.equal(resNoKb, false, 'Must fail closed when no composerForm/composerRoot exists');
+  assert.equal(unrelatedNonFormButtonClicks, 0, 'Unrelated non-form button must NEVER be clicked');
+
+  // 5b: with KeyboardEvent -> Enter fires on composer only, 0 clicks on unrelated non-form button
+  let enterDispatched = 0;
+  pm.dispatchEvent = (ev) => { if (ev && ev.key === 'Enter') enterDispatched++; };
+  class FakeKeyboardEvent {
+    constructor(type, init) { this.type = type; Object.assign(this, init || {}); }
+  }
+  const ctxKb = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+    KeyboardEvent: FakeKeyboardEvent,
+  });
+  const resKb = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'no global fallback' }, 'https://chatgpt.com/').params.expression,
+    ctxKb
+  );
+  assert.equal(resKb, true);
+  assert.equal(unrelatedNonFormButtonClicks, 0, 'Unrelated non-form button must NEVER be clicked even with KeyboardEvent');
+  assert.equal(enterDispatched, 1, 'ProseMirror Enter fallback must dispatch on composer');
+}
+
+// Case 6: Real-DOM form-less <textarea> (has closest) + NO composerRoot + unrelated non-form send button -> fail closed
+{
+  let unrelatedNonFormButtonClicks = 0;
+  const unrelatedBtn = {
+    form: null,
+    closest() { return null; },
+    click() { unrelatedNonFormButtonClicks++; },
+    getAttribute() { return null; },
+  };
+  const ta = {
+    tagName: 'TEXTAREA',
+    value: 'textarea no root',
+    form: null,
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: ta,
+    querySelector(s) {
+      if (s === '#prompt-textarea') return ta;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'textarea no root' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, false, 'Real-DOM textarea without composerForm/composerRoot must fail closed');
+  assert.equal(unrelatedNonFormButtonClicks, 0, 'Unrelated non-form button must NEVER be clicked');
 }
 
 console.log('P1_SCOPED_SUBMIT_OK');
