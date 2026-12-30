@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -39,24 +40,67 @@ if str(ROOT) not in sys.path:
 from task_store import TaskError, TaskStore  # noqa: E402
 
 
-def _percentiles(samples_ms: list[float]) -> dict[str, float | int]:
+def _percentiles(samples_ms: list[float]) -> dict[str, float | int | str]:
+    """Compute latency summary using the standard nearest-rank percentile method.
+
+    For sorted 1-indexed samples of length n, percentile p in (0, 1] selects
+    index ceil(p * n) - 1 (clamped to [0, n - 1]), avoiding floor-based
+    understatement of tail latency on small sample sizes.
+    """
     if not samples_ms:
-        return {"count": 0, "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0}
+        return {
+            "method": "nearest_rank",
+            "count": 0,
+            "mean_ms": 0.0,
+            "p50_ms": 0.0,
+            "p95_ms": 0.0,
+            "p99_ms": 0.0,
+            "max_ms": 0.0,
+        }
     ordered = sorted(samples_ms)
     n = len(ordered)
 
-    def pct(p: float) -> float:
-        idx = min(n - 1, max(0, int((n - 1) * p)))
+    def nearest_rank(p: float) -> float:
+        idx = min(n - 1, max(0, math.ceil(p * n) - 1))
         return round(ordered[idx], 3)
 
     return {
+        "method": "nearest_rank",
         "count": n,
         "mean_ms": round(statistics.fmean(ordered), 3),
-        "p50_ms": pct(0.50),
-        "p95_ms": pct(0.95),
-        "p99_ms": pct(0.99),
+        "p50_ms": nearest_rank(0.50),
+        "p95_ms": nearest_rank(0.95),
+        "p99_ms": nearest_rank(0.99),
         "max_ms": round(ordered[-1], 3),
     }
+
+
+def _classify_successful_read(
+    *,
+    started_mono: float,
+    linearized_mono: float,
+    completed_mono: float,
+    revoke_completed_mono: float,
+) -> tuple[bool, bool]:
+    """Classify a successful read relative to revocation completion.
+
+    Returns ``(is_leak, completed_after_revoke_return)``:
+    - ``linearized_mono`` is captured inside ``TaskStore._visible()`` while
+      ``_serialized_read()`` STILL holds SQLite's ``BEGIN IMMEDIATE`` lock
+      (strictly before ``ROLLBACK`` releases it).
+    - If ``revoke_completed_mono > 0`` and either ``started_mono >= revoke_completed_mono``
+      OR ``linearized_mono >= revoke_completed_mono``, the read observed or completed
+      its SQLite transaction after revocation returned -> classified as a **leak**.
+    - ``completed_after_revoke_return`` additionally tracks reads whose SQLite
+      transaction linearized before revocation (``linearized_mono < revoke_completed_mono``)
+      but whose Python thread return timestamp occurred after revocation returned due to
+      post-ROLLBACK OS thread scheduling.
+    """
+    if revoke_completed_mono <= 0.0:
+        return False, False
+    is_leak = (started_mono >= revoke_completed_mono) or (linearized_mono >= revoke_completed_mono)
+    completed_after = (not is_leak) and (completed_mono >= revoke_completed_mono)
+    return is_leak, completed_after
 
 
 def _enroll_pair(store: TaskStore, ep_a: str, ep_b: str, *, label: str = "bench") -> dict[str, Any]:
@@ -270,6 +314,7 @@ def bench_revocation_under_active_readers(
     pre_revoke_reads_total = 0
     post_revoke_rejected_total = 0
     post_revoke_leaks = 0
+    pre_revoke_linearized_returned_after_revoke = 0
     unexpected_errors: list[str] = []
 
     for rep in range(repetitions):
@@ -286,28 +331,48 @@ def bench_revocation_under_active_readers(
         rep_pre = 0
         rep_rej = 0
         rep_leaks = 0
+        rep_post_return = 0
 
         def active_reader(idx: int) -> None:
-            nonlocal rep_pre, rep_rej, rep_leaks
+            nonlocal rep_pre, rep_rej, rep_leaks, rep_post_return
             rstore = TaskStore(db_path)
+            last_linearized = [0.0]
+            orig_visible = rstore._visible
+
+            def tracked_visible(row):
+                # Runs inside _serialized_read() (BEGIN IMMEDIATE) strictly before ROLLBACK.
+                last_linearized[0] = time.perf_counter()
+                return orig_visible(row)
+
+            rstore._visible = tracked_visible
             readers_active.wait(timeout=15)
             i = 0
             local_pre = 0
             local_rej = 0
             local_leaks = 0
+            local_post_return = 0
             while not stop_event.is_set():
+                last_linearized[0] = 0.0
                 started = time.perf_counter()
                 try:
                     if i % 2 == 0:
                         rstore.read_task("bench.parent", tid, **pair["auth_a"])
                     else:
                         rstore.list_pending("bench.child", limit=10, **pair["auth_b"])
-                    # If revocation already completed BEFORE this read even started,
-                    # a successful read would be a post-revocation leak!
-                    if revoked_at_mono[0] > 0.0 and started > revoked_at_mono[0]:
+                    completed = time.perf_counter()
+                    lin_ts = last_linearized[0] or completed
+                    is_leak, returned_after = _classify_successful_read(
+                        started_mono=started,
+                        linearized_mono=lin_ts,
+                        completed_mono=completed,
+                        revoke_completed_mono=revoked_at_mono[0],
+                    )
+                    if is_leak:
                         local_leaks += 1
                     else:
                         local_pre += 1
+                        if returned_after:
+                            local_post_return += 1
                 except TaskError as exc:
                     if exc.code == "enrollment_revoked":
                         local_rej += 1
@@ -322,6 +387,7 @@ def bench_revocation_under_active_readers(
                 rep_pre += local_pre
                 rep_rej += local_rej
                 rep_leaks += local_leaks
+                rep_post_return += local_post_return
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=reader_threads) as pool:
             futs = [pool.submit(active_reader, i) for i in range(reader_threads)]
@@ -330,8 +396,8 @@ def bench_revocation_under_active_readers(
             time.sleep(0.03)
             t0 = time.perf_counter()
             revoked = store.revoke_pair_enrollment(pair["enrollment_id"], reason=f"bench_rep_{rep}")
-            dt_ms = (time.perf_counter() - t0) * 1000.0
             revoked_at_mono[0] = time.perf_counter()
+            dt_ms = (revoked_at_mono[0] - t0) * 1000.0
             if revoked["status"] != "revoked":
                 unexpected_errors.append(f"rep{rep}:unexpected_status:{revoked['status']}")
             # Keep readers running briefly after revocation to prove immediate fail-closed
@@ -344,13 +410,22 @@ def bench_revocation_under_active_readers(
         pre_revoke_reads_total += rep_pre
         post_revoke_rejected_total += rep_rej
         post_revoke_leaks += rep_leaks
+        pre_revoke_linearized_returned_after_revoke += rep_post_return
 
     return {
         "scenario": "revocation_latency_under_active_readers",
         "active_reader_threads": reader_threads,
         "repetitions": repetitions,
+        "classification_rule": (
+            "Each read records start, in-transaction linearization (inside _visible() before "
+            "BEGIN IMMEDIATE ROLLBACK), and return timestamps. A successful read with "
+            "start >= revoke_completed or linearized >= revoke_completed is classified as a leak; "
+            "reads linearized strictly before revocation whose Python return was scheduled after "
+            "revoke returned are counted separately in pre_revoke_linearized_returned_after_revoke."
+        ),
         "revocation_latency": _percentiles(revoke_ms),
         "pre_revoke_successful_reads": pre_revoke_reads_total,
+        "pre_revoke_linearized_returned_after_revoke": pre_revoke_linearized_returned_after_revoke,
         "post_revoke_rejected_reads": post_revoke_rejected_total,
         "post_revoke_leaks": post_revoke_leaks,
         "unexpected_error_count": len(unexpected_errors),
@@ -574,30 +649,54 @@ def bench_multiprocess_contention(
 # ---------------------------------------------------------------------------
 
 def bench_wal_growth_and_checkpoint(base_dir: Path, *, sustained_cycles: int, payload_bytes: int) -> dict[str, Any]:
+    """Measure real WAL growth under load using an active read-snapshot observer connection.
+
+    Because TaskStore opens and closes a SQLite connection per operation, SQLite
+    normally auto-checkpoints/truncates the WAL when the last connection closes.
+    Holding a separate read-only observer snapshot open during the write load
+    prevents last-connection close truncation so sampled WAL growth reflects real
+    in-flight WAL frames, followed by observer release and explicit TRUNCATE checkpoint.
+    """
     db_path = base_dir / "s5_wal_growth.sqlite3"
     store = TaskStore(db_path, max_pending_per_owner=2000, max_retained_per_owner=10000)
     pair = _enroll_pair(store, "bench.parent", "bench.child", label="s5")
     body = "x" * payload_bytes
     before = _sqlite_file_sizes(db_path)
 
-    peak_wal_bytes = before["wal_bytes"]
-    peak_total_bytes = before["total_bytes"]
-    samples: list[dict[str, int]] = []
-    sample_every = max(1, sustained_cycles // 5)
+    # Anchor read-only observer snapshot so WAL frames accumulate during load instead of
+    # being truncated on every per-call TaskStore connection close.
+    observer = sqlite3.connect(str(db_path), timeout=5, isolation_level=None)
+    try:
+        observer.execute("PRAGMA busy_timeout=5000")
+        observer.execute("BEGIN DEFERRED")
+        observer.execute("SELECT 1 FROM pair_enrollments LIMIT 1").fetchall()
 
-    t0 = time.perf_counter()
-    for i in range(sustained_cycles):
-        t = store.submit_task("bench.parent", "bench.child", body, f"s5-{i}", **pair["auth_a"])
-        c = store.claim_task("bench.child", t["task_id"], t["version"], **pair["auth_b"])
-        store.publish_result("bench.child", t["task_id"], body, c["version"], **pair["auth_b"])
-        store.read_task("bench.parent", t["task_id"], **pair["auth_a"])
-        if (i + 1) % sample_every == 0 or i == sustained_cycles - 1:
-            sz = _sqlite_file_sizes(db_path)
-            peak_wal_bytes = max(peak_wal_bytes, sz["wal_bytes"])
-            peak_total_bytes = max(peak_total_bytes, sz["total_bytes"])
-            samples.append({"cycle": i + 1, **sz})
-    load_s = time.perf_counter() - t0
-    after_load = _sqlite_file_sizes(db_path)
+        sampled_peak_wal_bytes = before["wal_bytes"]
+        sampled_peak_total_bytes = before["total_bytes"]
+        samples: list[dict[str, int]] = []
+        sample_every = max(1, sustained_cycles // 5)
+
+        t0 = time.perf_counter()
+        for i in range(sustained_cycles):
+            t = store.submit_task("bench.parent", "bench.child", body, f"s5-{i}", **pair["auth_a"])
+            c = store.claim_task("bench.child", t["task_id"], t["version"], **pair["auth_b"])
+            store.publish_result("bench.child", t["task_id"], body, c["version"], **pair["auth_b"])
+            store.read_task("bench.parent", t["task_id"], **pair["auth_a"])
+            if (i + 1) % sample_every == 0 or i == sustained_cycles - 1:
+                sz = _sqlite_file_sizes(db_path)
+                sampled_peak_wal_bytes = max(sampled_peak_wal_bytes, sz["wal_bytes"])
+                sampled_peak_total_bytes = max(sampled_peak_total_bytes, sz["total_bytes"])
+                samples.append({"cycle": i + 1, **sz})
+        load_s = time.perf_counter() - t0
+        after_load_with_observer = _sqlite_file_sizes(db_path)
+        sampled_peak_wal_bytes = max(sampled_peak_wal_bytes, after_load_with_observer["wal_bytes"])
+        sampled_peak_total_bytes = max(sampled_peak_total_bytes, after_load_with_observer["total_bytes"])
+    finally:
+        if observer.in_transaction:
+            observer.execute("ROLLBACK")
+        observer.close()
+
+    after_observer_close = _sqlite_file_sizes(db_path)
 
     con = sqlite3.connect(str(db_path), timeout=5, isolation_level=None)
     try:
@@ -613,11 +712,18 @@ def bench_wal_growth_and_checkpoint(base_dir: Path, *, sustained_cycles: int, pa
         "scenario": "wal_growth_and_checkpoint_sustained_load",
         "sustained_cycles": sustained_cycles,
         "payload_bytes_per_message_and_result": payload_bytes,
+        "measurement_note": (
+            "A read-only observer snapshot remained open during load to prevent SQLite "
+            "last-connection close auto-checkpointing; sampled_peak_wal_bytes reflects "
+            "observed WAL growth under active-reader retention, distinct from post-close "
+            "and post-checkpoint sizes."
+        ),
         "load_seconds": round(load_s, 3),
         "sizes_before_load": before,
-        "peak_wal_bytes": peak_wal_bytes,
-        "peak_total_bytes": peak_total_bytes,
-        "sizes_after_load": after_load,
+        "sampled_peak_wal_bytes_with_active_observer": sampled_peak_wal_bytes,
+        "sampled_peak_total_bytes_with_active_observer": sampled_peak_total_bytes,
+        "sizes_after_load_with_observer": after_load_with_observer,
+        "sizes_after_observer_close": after_observer_close,
         "wal_checkpoint_truncate": {
             "busy": busy,
             "log_frames": log_frames,
