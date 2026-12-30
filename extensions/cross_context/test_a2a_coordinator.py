@@ -26,11 +26,17 @@ import unittest
 import uuid
 
 from a2a_coordinator import (
+    A2AControlPlane,
     A2ACoordinator,
+    AgentRuntimeFacade,
     CONTRACT_VERSION,
     CoordinatorError,
+    OwnerAuthenticator,
     OwnerAuthorityIssuer,
+    TransportAuthenticator,
     TransportIdentityIssuer,
+    VerifiedOwnerPrincipal,
+    VerifiedTransportPrincipal,
     normalize_repo_path,
     paths_overlap,
 )
@@ -42,6 +48,8 @@ REPO = "MapManZ/WebUI_Control_AI"
 OWNER_KEY = "O" * 44
 TRANSPORT_KEY = "T" * 44
 ATTACKER_KEY = "X" * 44
+ALICE_SECRET = "alice_owner_secret_0123456789abcdef"
+BOB_SECRET = "bob_owner_secret_0123456789abcdef"
 
 
 class _ManualClock:
@@ -71,9 +79,28 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
             owner_signing_key=OWNER_KEY,
             transport_signing_key=TRANSPORT_KEY,
         )
+        self.owner_auth = OwnerAuthenticator.from_plaintext_secrets(
+            {"owner.alice": ALICE_SECRET, "owner.bob": BOB_SECRET}
+        )
         self.owner_issuer = OwnerAuthorityIssuer(OWNER_KEY, audience=self.coord.audience, clock=self.clock)
         self.transport_issuer = TransportIdentityIssuer(
             TRANSPORT_KEY, audience=self.coord.audience, clock=self.clock
+        )
+
+        # Enroll real TaskStore bilateral pair for TransportAuthenticator
+        enr = self.store.create_pair_enrollment(
+            "ep.agy", "local:ep.agy", "ep.webui", "oauth:webui|gatekeeper", session_ttl_seconds=3600
+        )
+        ca = self.store.confirm_pair_enrollment("ep.agy", "local:ep.agy", enr["enrollment_id"], enr["challenge_a"])
+        cb = self.store.confirm_pair_enrollment(
+            "ep.webui", "oauth:webui|gatekeeper", enr["enrollment_id"], enr["challenge_b"]
+        )
+        self.enr_id = enr["enrollment_id"]
+        self.enr_session_id = enr["session_id"]
+        self.agy_binding = ca["session_binding"]
+        self.webui_binding = cb["session_binding"]
+        self.transport_auth = TransportAuthenticator(
+            self.store, {"ep.agy": "agy", "ep.webui": "webui"}
         )
 
         self.coord.register_agent(
@@ -91,15 +118,28 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
             owner_grant=self._owner_grant("register_agent", "webui"),
         )
 
-    def _owner_grant(self, action: str, target: str = "", *, owner_id: str = "owner.alice", ttl: int = 120) -> str:
-        return self.owner_issuer.issue_owner_grant(
-            owner_id=owner_id, action=action, target=target, ttl_seconds=ttl
-        )
+    def _owner_grant(self, action: str, target: str = "", *, owner_secret: str = ALICE_SECRET, ttl: int = 120) -> str:
+        verified = self.owner_auth.authenticate(owner_secret)
+        return self.owner_issuer.issue_owner_grant(verified, action=action, target=target, ttl_seconds=ttl)
 
     def _sender_auth(self, agent_id: str, transport_id: str = "github", *, ttl: int = 120) -> str:
-        return self.transport_issuer.issue_sender_attestation(
-            agent_id=agent_id, transport_id=transport_id, ttl_seconds=ttl
-        )
+        if agent_id == "agy":
+            verified = self.transport_auth.authenticate(
+                endpoint="ep.agy",
+                principal="local:ep.agy",
+                session_id=self.enr_session_id,
+                session_binding=self.agy_binding,
+                transport_id=transport_id,
+            )
+        else:
+            verified = self.transport_auth.authenticate(
+                endpoint="ep.webui",
+                principal="oauth:webui|gatekeeper",
+                session_id=self.enr_session_id,
+                session_binding=self.webui_binding,
+                transport_id=transport_id,
+            )
+        return self.transport_issuer.issue_sender_attestation(verified, ttl_seconds=ttl)
 
     def _make_envelope(
         self,
@@ -481,7 +521,7 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
         # 2) Attacker signing with wrong key cannot register/revoke/stop
         attacker_issuer = OwnerAuthorityIssuer(ATTACKER_KEY, audience=self.coord.audience, clock=self.clock)
         forged_grant = attacker_issuer.issue_owner_grant(
-            owner_id="owner.spoof", action="register_agent", target="evil"
+            self.owner_auth.authenticate(ALICE_SECRET), action="register_agent", target="evil"
         )
         with self.assertRaises(CoordinatorError) as e_forged:
             self.coord.register_agent(
@@ -508,7 +548,7 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
         task = self.coord.create_task(
             task_id="T-SPOOF-1", repo=REPO, owner_agent_id="agy", pr_number=27, exact_sha=SHA_1
         )
-        stop_grant = self._owner_grant("stop_task", task["task_id"], owner_id="owner.bob")
+        stop_grant = self._owner_grant("stop_task", task["task_id"], owner_secret=BOB_SECRET)
         self.coord.stop_task(task_id=task["task_id"], owner_grant=stop_grant)
 
         # Replay of exact same stop_grant MUST fail with authority_replay
@@ -539,7 +579,13 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
             (self._owner_grant("submit_message", "agy"), "authority_denied"),
             (
                 TransportIdentityIssuer(ATTACKER_KEY, audience=self.coord.audience, clock=self.clock).issue_sender_attestation(
-                    agent_id="agy", transport_id="github"
+                    self.transport_auth.authenticate(
+                        endpoint="ep.agy",
+                        principal="local:ep.agy",
+                        session_id=self.enr_session_id,
+                        session_binding=self.agy_binding,
+                        transport_id="github",
+                    )
                 ),
                 "authority_denied",
             ),
@@ -548,6 +594,128 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
             with self.assertRaises(CoordinatorError) as e_send:
                 self.coord.submit_message(env, sender_attestation=bad_att)
             self.assertEqual(e_send.exception.code, expected_code)
+
+    def test_08_trusted_composition_boundary_blocks_unauthorized_issuance_and_key_access(self):
+        """P1 composition-boundary regression (Gatekeeper Review #6564536422):
+        1) Issuers reject unverified raw/forged principals.
+        2) A2AControlPlane authenticates owners via OwnerAuthenticator and agents via
+           TaskStore bilateral enrollment (TransportAuthenticator).
+        3) AgentRuntimeFacade exposes zero signing keys, zero issuers, and zero owner
+           operations; revocation of TaskStore enrollment immediately blocks the facade.
+        """
+        # 1) Direct issuer calls reject raw strings or unsealed principal objects
+        with self.assertRaises(CoordinatorError):
+            VerifiedOwnerPrincipal(owner_id="owner.spoof", _seal=object())
+        with self.assertRaises(CoordinatorError):
+            VerifiedTransportPrincipal(agent_id="agy", transport_id="github", session_id="s1", _seal=object())
+        with self.assertRaises(CoordinatorError):
+            self.owner_issuer.issue_owner_grant("owner.alice", action="register_agent", target="x")  # type: ignore[arg-type]
+        with self.assertRaises(CoordinatorError):
+            self.transport_issuer.issue_sender_attestation("agy")  # type: ignore[arg-type]
+
+        # 2) Build a fresh A2AControlPlane (host-only signing keys & issuers)
+        cp_db = Path(self._tmp.name) / "control_plane.sqlite3"
+        cp_store = TaskStore(cp_db, clock=self.clock)
+        enr = cp_store.create_pair_enrollment(
+            "ep.agy", "local:ep.agy", "ep.webui", "oauth:webui|gatekeeper", session_ttl_seconds=3600
+        )
+        ca = cp_store.confirm_pair_enrollment("ep.agy", "local:ep.agy", enr["enrollment_id"], enr["challenge_a"])
+        cb = cp_store.confirm_pair_enrollment(
+            "ep.webui", "oauth:webui|gatekeeper", enr["enrollment_id"], enr["challenge_b"]
+        )
+        cp = A2AControlPlane(
+            cp_store,
+            owner_authenticator=OwnerAuthenticator.from_plaintext_secrets({"owner.alice": ALICE_SECRET}),
+            transport_authenticator=TransportAuthenticator(cp_store, {"ep.agy": "agy", "ep.webui": "webui"}),
+        )
+
+        # Wrong owner secret cannot mint owner grant or register agent
+        with self.assertRaises(CoordinatorError) as bad_sec:
+            cp.owner_register_agent(
+                owner_secret="wrong_secret_0123456789abcdef",
+                agent_id="evil",
+                display_name="Evil",
+                transport_ids=["github"],
+                capabilities=["implement"],
+            )
+        self.assertEqual(bad_sec.exception.code, "authority_denied")
+
+        # Valid owner secret registers agy and webui; audit actor_id is verified "owner.alice"
+        cp.owner_register_agent(
+            owner_secret=ALICE_SECRET,
+            agent_id="agy",
+            display_name="AGY",
+            transport_ids=["github"],
+            capabilities=["implement"],
+        )
+        cp.owner_register_agent(
+            owner_secret=ALICE_SECRET,
+            agent_id="webui",
+            display_name="WebUI",
+            transport_ids=["github"],
+            capabilities=["review"],
+        )
+        reg_events = [e for e in cp.coordinator.list_audit_events() if e["event_type"] == "agent_registered"]
+        self.assertEqual([e["actor_id"] for e in reg_events], ["owner.alice", "owner.alice"])
+
+        # Wrong TaskStore session_binding cannot bind an AgentRuntimeFacade
+        with self.assertRaises(CoordinatorError) as bad_bind:
+            cp.bind_agent_facade(
+                endpoint="ep.agy",
+                principal="local:ep.agy",
+                session_id=enr["session_id"],
+                session_binding="forged_binding_0123456789abcdef",
+                transport_id="github",
+            )
+        self.assertEqual(bad_bind.exception.code, "authority_denied")
+
+        # Legitimate binding returns a narrow AgentRuntimeFacade with ZERO keys/issuers/owner methods
+        agy_facade = cp.bind_agent_facade(
+            endpoint="ep.agy",
+            principal="local:ep.agy",
+            session_id=enr["session_id"],
+            session_binding=ca["session_binding"],
+            transport_id="github",
+        )
+        self.assertIsInstance(agy_facade, AgentRuntimeFacade)
+        for forbidden in (
+            "register_agent",
+            "revoke_agent",
+            "update_agent_capabilities",
+            "set_global_stop",
+            "stop_task",
+            "issue_owner_grant",
+            "issue_sender_attestation",
+            "owner_signing_key",
+            "transport_signing_key",
+        ):
+            self.assertFalse(hasattr(agy_facade, forbidden), f"Facade must not expose {forbidden}")
+
+        # Agent facade can submit for itself ("agy") but CANNOT impersonate "webui"
+        task = cp.coordinator.create_task(
+            task_id="T-CP-1", repo=REPO, owner_agent_id="agy", pr_number=27, exact_sha=SHA_1
+        )
+        forged_env = self._make_envelope(
+            task_id=task["task_id"], correlation_id=task["correlation_id"], sender_id="webui", target_id="agy", sequence=1
+        )
+        with self.assertRaises(CoordinatorError) as imp:
+            agy_facade.submit_message(forged_env)
+        self.assertEqual(imp.exception.code, "sender_mismatch")
+
+        legit_env = self._make_envelope(
+            task_id=task["task_id"], correlation_id=task["correlation_id"], sender_id="agy", target_id="webui", sequence=1
+        )
+        sent = agy_facade.submit_message(legit_env)
+        self.assertEqual(sent["status"], "ACCEPTED")
+
+        # Revoking TaskStore bilateral enrollment immediately blocks subsequent facade calls
+        cp_store.revoke_pair_enrollment(enr["enrollment_id"], reason="session_compromised")
+        env2 = self._make_envelope(
+            task_id=task["task_id"], correlation_id=task["correlation_id"], sender_id="agy", target_id="webui", sequence=2
+        )
+        with self.assertRaises(CoordinatorError) as rev_err:
+            agy_facade.submit_message(env2)
+        self.assertEqual(rev_err.exception.code, "authority_denied")
 
 
 if __name__ == "__main__":

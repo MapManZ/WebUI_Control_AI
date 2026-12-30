@@ -7,8 +7,17 @@ serialization; zero parallel task database, zero breaking changes to existing
 
 Security & trust invariants enforced:
 - Identity, Capability, and Authority are strictly separated.
-- Registry mutations, turn-budget resets, and global/task stops require
-  explicit Project Owner authority (`actor_role="project_owner"`).
+- Registry mutations, turn-budget resets, and global/task stops require a
+  cryptographically verified, single-use, action- and target-scoped HMAC-SHA256
+  `owner_grant` minted exclusively by `A2AControlPlane` after verifying an
+  authenticated Project Owner credential (`OwnerAuthenticator` ->
+  `VerifiedOwnerPrincipal`).
+- Agent message submission requires a cryptographically verified HMAC-SHA256
+  `sender_attestation` minted exclusively by `A2AControlPlane` /
+  `AgentRuntimeFacade` after verifying a real `TaskStore` bilateral enrollment
+  (`TransportAuthenticator` -> `VerifiedTransportPrincipal`).
+- Untrusted agents receive only `AgentRuntimeFacade`, which holds no signing
+  keys, no issuer references, and no privileged owner operations.
 - Closed-schema A2A Message Envelope v1.0; payloads are inert untrusted data.
 - At-least-once idempotency by `message_id` and `(task_id, sequence)`.
 - Bounded turns (default `max_turns=5`) and expiry fail closed to `BLOCKED`/`EXPIRED`.
@@ -20,6 +29,7 @@ Security & trust invariants enforced:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import base64
 import hashlib
@@ -222,10 +232,135 @@ def _verify_signed_token(key: str, token: Any, *, expected_kind: str, expected_a
     return claims
 
 
+_INTERNAL_AUTH_SEAL = object()
+
+
+@dataclass(frozen=True)
+class VerifiedOwnerPrincipal:
+    """Non-forgeable authenticated Project Owner principal produced by `OwnerAuthenticator`."""
+
+    owner_id: str
+    _seal: object = _INTERNAL_AUTH_SEAL
+
+    def __post_init__(self) -> None:
+        if self._seal is not _INTERNAL_AUTH_SEAL:
+            raise CoordinatorError(
+                "authority_denied", "VerifiedOwnerPrincipal can only be created by OwnerAuthenticator"
+            )
+        if not isinstance(self.owner_id, str) or not _AGENT_ID_RE.fullmatch(self.owner_id):
+            raise CoordinatorError("authority_denied", f"Invalid verified owner_id: {self.owner_id!r}")
+
+
+@dataclass(frozen=True)
+class VerifiedTransportPrincipal:
+    """Non-forgeable authenticated agent transport principal produced by `TransportAuthenticator`."""
+
+    agent_id: str
+    transport_id: str
+    session_id: str
+    _seal: object = _INTERNAL_AUTH_SEAL
+
+    def __post_init__(self) -> None:
+        if self._seal is not _INTERNAL_AUTH_SEAL:
+            raise CoordinatorError(
+                "authority_denied",
+                "VerifiedTransportPrincipal can only be created by TransportAuthenticator",
+            )
+        if not isinstance(self.agent_id, str) or not _AGENT_ID_RE.fullmatch(self.agent_id):
+            raise CoordinatorError("authority_denied", f"Invalid verified agent_id: {self.agent_id!r}")
+        if not isinstance(self.transport_id, str) or not self.transport_id.strip():
+            raise CoordinatorError("authority_denied", "Invalid verified transport_id")
+
+
+class OwnerAuthenticator:
+    """Host-side Project Owner credential verifier (stores only SHA-256 digests)."""
+
+    def __init__(self, owner_secret_hashes: dict[str, str]):
+        if not isinstance(owner_secret_hashes, dict) or not owner_secret_hashes:
+            raise CoordinatorError("invalid_authority_config", "owner_secret_hashes must be non-empty")
+        cleaned: dict[str, str] = {}
+        for oid, digest in owner_secret_hashes.items():
+            if not isinstance(oid, str) or not _AGENT_ID_RE.fullmatch(oid):
+                raise CoordinatorError("invalid_authority_config", f"Invalid owner_id: {oid!r}")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise CoordinatorError("invalid_authority_config", f"Invalid SHA-256 digest for {oid!r}")
+            cleaned[oid] = digest
+        self._hashes = cleaned
+
+    @classmethod
+    def from_plaintext_secrets(cls, owner_secrets: dict[str, str]) -> "OwnerAuthenticator":
+        hashes: dict[str, str] = {}
+        for oid, secret in owner_secrets.items():
+            if not isinstance(secret, str) or len(secret) < 16:
+                raise CoordinatorError("invalid_authority_config", f"Owner secret for {oid!r} too short")
+            hashes[oid] = _sha256_text(secret)
+        return cls(hashes)
+
+    def authenticate(self, owner_secret: str) -> VerifiedOwnerPrincipal:
+        """Authenticate an owner credential and derive the verified owner_id."""
+        if not isinstance(owner_secret, str) or len(owner_secret) < 16:
+            raise CoordinatorError("authority_denied", "Invalid or missing Project Owner credential")
+        candidate = _sha256_text(owner_secret)
+        matched_owner: str | None = None
+        for oid, expected_hash in self._hashes.items():
+            if hmac.compare_digest(candidate, expected_hash):
+                matched_owner = oid
+        if matched_owner is None:
+            raise CoordinatorError("authority_denied", "Project Owner credential verification failed")
+        return VerifiedOwnerPrincipal(owner_id=matched_owner, _seal=_INTERNAL_AUTH_SEAL)
+
+
+class TransportAuthenticator:
+    """Host-side transport session verifier backed by `TaskStore` bilateral pair enrollment."""
+
+    def __init__(self, task_store: TaskStore, endpoint_to_agent_id: dict[str, str]):
+        self._store = task_store
+        if not isinstance(endpoint_to_agent_id, dict) or not endpoint_to_agent_id:
+            raise CoordinatorError("invalid_authority_config", "endpoint_to_agent_id must be non-empty")
+        for ep, aid in endpoint_to_agent_id.items():
+            if not isinstance(ep, str) or not ep.strip() or not _AGENT_ID_RE.fullmatch(aid):
+                raise CoordinatorError("invalid_authority_config", f"Invalid endpoint mapping {ep!r}->{aid!r}")
+        self._map = dict(endpoint_to_agent_id)
+
+    def authenticate(
+        self,
+        *,
+        endpoint: str,
+        principal: str,
+        session_id: str,
+        session_binding: str,
+        transport_id: str,
+    ) -> VerifiedTransportPrincipal:
+        """Verify active `TaskStore` bilateral enrollment + 256-bit session_binding and
+        derive the authenticated agent_id."""
+        agent_id = self._map.get(endpoint)
+        if agent_id is None:
+            raise CoordinatorError("authority_denied", f"Unmapped transport endpoint: {endpoint!r}")
+        try:
+            with self._store._serialized_read() as db:
+                self._store._verify_bound_session(
+                    db,
+                    actor=endpoint,
+                    principal=principal,
+                    session_id=session_id,
+                    session_binding=session_binding,
+                    now=float(self._store.clock()),
+                )
+        except TaskError as exc:
+            raise CoordinatorError("authority_denied", f"Transport enrollment auth failed: {exc.code}") from exc
+        return VerifiedTransportPrincipal(
+            agent_id=agent_id,
+            transport_id=transport_id,
+            session_id=session_id,
+            _seal=_INTERNAL_AUTH_SEAL,
+        )
+
+
 class OwnerAuthorityIssuer:
     """Trusted control-plane issuer for single-use, action-bound Project Owner grants.
 
-    NEVER expose an instance of this class or its signing key to untrusted agents.
+    Requires a `VerifiedOwnerPrincipal` produced by `OwnerAuthenticator` — never accepts
+    a raw caller-supplied `owner_id` string.
     """
 
     def __init__(self, signing_key: str, *, audience: str, clock=None):
@@ -237,14 +372,14 @@ class OwnerAuthorityIssuer:
 
     def issue_owner_grant(
         self,
+        verified_owner: VerifiedOwnerPrincipal,
         *,
-        owner_id: str,
         action: str,
         target: str = "",
         ttl_seconds: int = 120,
     ) -> str:
-        if not isinstance(owner_id, str) or not _AGENT_ID_RE.fullmatch(owner_id):
-            raise CoordinatorError("invalid_input", f"Invalid owner_id: {owner_id!r}")
+        if not isinstance(verified_owner, VerifiedOwnerPrincipal) or verified_owner._seal is not _INTERNAL_AUTH_SEAL:
+            raise CoordinatorError("authority_denied", "Owner grant issuance requires VerifiedOwnerPrincipal")
         if not isinstance(action, str) or not action.strip():
             raise CoordinatorError("invalid_input", "action must be non-empty")
         if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_GRANT_TTL_SECONDS:
@@ -253,7 +388,7 @@ class OwnerAuthorityIssuer:
             "v": 1,
             "kind": "owner_grant",
             "aud": self.audience,
-            "owner_id": owner_id,
+            "owner_id": verified_owner.owner_id,
             "action": action,
             "target": target,
             "nonce": secrets.token_hex(16),
@@ -265,9 +400,8 @@ class OwnerAuthorityIssuer:
 class TransportIdentityIssuer:
     """Trusted authenticated-transport adapter issuer for agent sender attestations.
 
-    Populated exclusively by an authenticated transport layer (e.g., verified stdio
-    process identity, verified OAuth/JWT principal, or authenticated relay session)
-    — NEVER from untrusted message payloads or caller-controlled strings.
+    Requires a `VerifiedTransportPrincipal` produced by `TransportAuthenticator` — never
+    accepts raw caller-supplied `agent_id` or `transport_id` strings.
     """
 
     def __init__(self, signing_key: str, *, audience: str, clock=None):
@@ -279,23 +413,25 @@ class TransportIdentityIssuer:
 
     def issue_sender_attestation(
         self,
+        verified_transport: VerifiedTransportPrincipal,
         *,
-        agent_id: str,
-        transport_id: str,
         ttl_seconds: int = 120,
     ) -> str:
-        if not isinstance(agent_id, str) or not _AGENT_ID_RE.fullmatch(agent_id):
-            raise CoordinatorError("invalid_agent_id", f"Invalid agent_id: {agent_id!r}")
-        if not isinstance(transport_id, str) or not transport_id.strip():
-            raise CoordinatorError("invalid_input", "transport_id must be non-empty")
+        if (
+            not isinstance(verified_transport, VerifiedTransportPrincipal)
+            or verified_transport._seal is not _INTERNAL_AUTH_SEAL
+        ):
+            raise CoordinatorError(
+                "authority_denied", "Sender attestation issuance requires VerifiedTransportPrincipal"
+            )
         if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_GRANT_TTL_SECONDS:
             raise CoordinatorError("invalid_input", f"ttl_seconds must be 1..{MAX_GRANT_TTL_SECONDS}")
         claims = {
             "v": 1,
             "kind": "transport_sender",
             "aud": self.audience,
-            "agent_id": agent_id,
-            "transport_id": transport_id.strip(),
+            "agent_id": verified_transport.agent_id,
+            "transport_id": verified_transport.transport_id.strip(),
             "exp": float(self.clock()) + ttl_seconds,
         }
         return _sign_token(self._key, claims)
@@ -1604,3 +1740,229 @@ class A2ACoordinator:
             else:
                 rows = db.execute("SELECT * FROM a2a_audit_events ORDER BY event_seq ASC").fetchall()
             return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 7. Trusted Composition Boundary (Host Control Plane vs Untrusted Agent Facade)
+# ---------------------------------------------------------------------------
+
+class AgentRuntimeFacade:
+    """Narrow, capability-bounded interface exposed to an enrolled agent runtime.
+
+    - Holds NO signing keys, NO `OwnerAuthorityIssuer`, NO `TransportIdentityIssuer`,
+      and NO privileged owner operations (`register_agent`, `revoke_agent`,
+      `update_agent_capabilities`, `set_global_stop`, `stop_task`).
+    - Every outbound message is attested strictly for the bound `agent_id` and
+      `transport_id` established by `TransportAuthenticator` against `TaskStore`'s
+      active bilateral enrollment.
+    """
+
+    __slots__ = ("agent_id", "transport_id", "_submit_fn", "_get_task_fn", "_acquire_claim_fn", "_renew_claim_fn")
+
+    def __init__(
+        self,
+        *,
+        agent_id: str,
+        transport_id: str,
+        submit_fn,
+        get_task_fn,
+        acquire_claim_fn,
+        renew_claim_fn,
+    ):
+        self.agent_id = agent_id
+        self.transport_id = transport_id
+        self._submit_fn = submit_fn
+        self._get_task_fn = get_task_fn
+        self._acquire_claim_fn = acquire_claim_fn
+        self._renew_claim_fn = renew_claim_fn
+
+    def submit_message(self, envelope: dict[str, Any]) -> dict[str, Any]:
+        return self._submit_fn(envelope)
+
+    def get_task(self, task_id: str) -> dict[str, Any]:
+        return self._get_task_fn(task_id)
+
+    def acquire_claim(
+        self, *, task_id: str, repo: str, branch: str, paths: list[str], base_sha: str, lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS
+    ) -> dict[str, Any]:
+        return self._acquire_claim_fn(
+            task_id=task_id, repo=repo, branch=branch, paths=paths, base_sha=base_sha, lease_seconds=lease_seconds
+        )
+
+    def renew_claim(
+        self, *, claim_id: str, expected_epoch: int, lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS
+    ) -> dict[str, Any]:
+        return self._renew_claim_fn(
+            claim_id=claim_id, expected_epoch=expected_epoch, lease_seconds=lease_seconds
+        )
+
+
+class A2AControlPlane:
+    """Trusted host composition boundary owning signing keys and token issuers.
+
+    Separates:
+    - Host-only signing keys & issuers (private, never exposed to agents)
+    - Authenticated Project Owner operations (require `owner_secret` verified by
+      `OwnerAuthenticator` -> `VerifiedOwnerPrincipal` -> single-use `owner_grant`)
+    - Authenticated Agent Facade binding (requires active `TaskStore` bilateral
+      enrollment verified by `TransportAuthenticator` -> `AgentRuntimeFacade`)
+    """
+
+    def __init__(
+        self,
+        task_store: TaskStore,
+        *,
+        owner_authenticator: OwnerAuthenticator,
+        transport_authenticator: TransportAuthenticator,
+        owner_signing_key: str | None = None,
+        transport_signing_key: str | None = None,
+    ):
+        own_key = owner_signing_key or secrets.token_urlsafe(36)
+        tr_key = transport_signing_key or secrets.token_urlsafe(36)
+        self.coordinator = A2ACoordinator(
+            task_store,
+            owner_signing_key=own_key,
+            transport_signing_key=tr_key,
+        )
+        self.__owner_auth = owner_authenticator
+        self.__transport_auth = transport_authenticator
+        self.__owner_issuer = OwnerAuthorityIssuer(
+            own_key, audience=self.coordinator.audience, clock=task_store.clock
+        )
+        self.__transport_issuer = TransportIdentityIssuer(
+            tr_key, audience=self.coordinator.audience, clock=task_store.clock
+        )
+
+    def owner_register_agent(
+        self,
+        *,
+        owner_secret: str,
+        agent_id: str,
+        display_name: str,
+        transport_ids: list[str],
+        capabilities: list[str],
+        trust_domain: str = "project_agent",
+    ) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="register_agent", target=agent_id
+        )
+        return self.coordinator.register_agent(
+            agent_id=agent_id,
+            display_name=display_name,
+            transport_ids=transport_ids,
+            capabilities=capabilities,
+            owner_grant=grant,
+            trust_domain=trust_domain,
+        )
+
+    def owner_update_agent_capabilities(
+        self, *, owner_secret: str, agent_id: str, capabilities: list[str]
+    ) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="update_agent_capabilities", target=agent_id
+        )
+        return self.coordinator.update_agent_capabilities(
+            agent_id=agent_id, capabilities=capabilities, owner_grant=grant
+        )
+
+    def owner_revoke_agent(
+        self, *, owner_secret: str, agent_id: str, reason: str = "owner_revoked"
+    ) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="revoke_agent", target=agent_id
+        )
+        return self.coordinator.revoke_agent(agent_id=agent_id, owner_grant=grant, reason=reason)
+
+    def owner_set_global_stop(self, *, owner_secret: str, stopped: bool) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="set_global_stop", target="stop" if stopped else "resume"
+        )
+        return self.coordinator.set_global_stop(stopped=stopped, owner_grant=grant)
+
+    def owner_stop_task(
+        self, *, owner_secret: str, task_id: str, reason: str = "owner_stopped"
+    ) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="stop_task", target=task_id
+        )
+        return self.coordinator.stop_task(task_id=task_id, owner_grant=grant, reason=reason)
+
+    def bind_agent_facade(
+        self,
+        *,
+        endpoint: str,
+        principal: str,
+        session_id: str,
+        session_binding: str,
+        transport_id: str,
+    ) -> AgentRuntimeFacade:
+        """Authenticate an agent via `TaskStore` bilateral enrollment and return a narrow facade."""
+        verified = self.__transport_auth.authenticate(
+            endpoint=endpoint,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+            transport_id=transport_id,
+        )
+        coord = self.coordinator
+        transport_auth = self.__transport_auth
+        transport_issuer = self.__transport_issuer
+
+        def _submit(envelope: dict[str, Any]) -> dict[str, Any]:
+            # Re-verify active enrollment on every send so revocation takes effect immediately
+            live_verified = transport_auth.authenticate(
+                endpoint=endpoint,
+                principal=principal,
+                session_id=session_id,
+                session_binding=session_binding,
+                transport_id=transport_id,
+            )
+            att = transport_issuer.issue_sender_attestation(live_verified)
+            return coord.submit_message(envelope, sender_attestation=att)
+
+        def _acquire(*, task_id, repo, branch, paths, base_sha, lease_seconds):
+            live_verified = transport_auth.authenticate(
+                endpoint=endpoint,
+                principal=principal,
+                session_id=session_id,
+                session_binding=session_binding,
+                transport_id=transport_id,
+            )
+            return coord.acquire_claim(
+                task_id=task_id,
+                agent_id=live_verified.agent_id,
+                repo=repo,
+                branch=branch,
+                paths=paths,
+                base_sha=base_sha,
+                lease_seconds=lease_seconds,
+            )
+
+        def _renew(*, claim_id, expected_epoch, lease_seconds):
+            live_verified = transport_auth.authenticate(
+                endpoint=endpoint,
+                principal=principal,
+                session_id=session_id,
+                session_binding=session_binding,
+                transport_id=transport_id,
+            )
+            return coord.renew_claim(
+                claim_id=claim_id,
+                agent_id=live_verified.agent_id,
+                expected_epoch=expected_epoch,
+                lease_seconds=lease_seconds,
+            )
+
+        return AgentRuntimeFacade(
+            agent_id=verified.agent_id,
+            transport_id=verified.transport_id,
+            submit_fn=_submit,
+            get_task_fn=coord.get_task,
+            acquire_claim_fn=_acquire,
+            renew_claim_fn=_renew,
+        )
