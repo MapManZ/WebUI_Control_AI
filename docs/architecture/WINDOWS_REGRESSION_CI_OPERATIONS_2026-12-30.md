@@ -57,6 +57,10 @@ For each PR head update:
 7. Compare the run's tested SHA with the PR's current head again before publishing the result. If they differ, label the run historical/superseded.
 8. Record any rerun as a separate run ID; never overwrite the earlier failure in the evidence history.
 
+### Push / pull-request concurrency
+
+The workflow concurrency group is keyed by the PR head branch name for `pull_request` events and `github.ref_name` for `push` events. These resolve to the same branch key for the same PR branch, so the later event cancels the earlier duplicate run. Treat the cancelled run as `CANCELLED`, not as partial evidence; use the surviving run's exact SHA and inspect all required jobs. Branches without a PR continue to use their own push branch key.
+
 ### Required lane checks
 
 **Core Orchestra + Relay**
