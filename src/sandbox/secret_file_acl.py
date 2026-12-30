@@ -453,11 +453,15 @@ if os.name == "nt":
             )
         return info
 
-    def _win_mark_handle_delete_on_close(handle: int) -> None:
+    def _win_mark_handle_delete_on_close(handle: int) -> tuple[bool, int]:
         disp = _FILE_DISPOSITION_STRUCT(DeleteFile=1)
-        _kernel32.SetFileInformationByHandle(
-            handle, _FILE_DISPOSITION_INFO, ctypes.byref(disp), ctypes.sizeof(disp)
+        ok = bool(
+            _kernel32.SetFileInformationByHandle(
+                handle, _FILE_DISPOSITION_INFO, ctypes.byref(disp), ctypes.sizeof(disp)
+            )
         )
+        err = 0 if ok else int(ctypes.get_last_error())
+        return ok, err
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +611,8 @@ def write_secret_file_owner_only(
             )
 
         succeeded = False
+        primary_exc: BaseException | None = None
+        cleanup_err: SecretFileACLError | None = None
         try:
             if _test_after_create_hook is not None:
                 _test_after_create_hook(target)
@@ -620,16 +626,28 @@ def write_secret_file_owner_only(
             )
             if not ok or written.value != len(payload_bytes):
                 err = ctypes.get_last_error()
-                raise SecretFileACLError(f"WriteFile failed (winerr={err}): {target}")
+                raise SecretFileACLError(
+                    f"WriteFile failed or partial write (ok={bool(ok)}, written={written.value}/{len(payload_bytes)}, winerr={err}): {target}"
+                )
             if not _kernel32.FlushFileBuffers(handle):
                 err = ctypes.get_last_error()
                 raise SecretFileACLError(f"FlushFileBuffers failed (winerr={err}): {target}")
             succeeded = True
             return {"platform": "windows", "owner_sid": sid, "sddl": sddl}
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
             if not succeeded:
-                _win_mark_handle_delete_on_close(handle)
+                disp_ok, disp_err = _win_mark_handle_delete_on_close(handle)
+                if not disp_ok:
+                    cleanup_err = SecretFileACLError(
+                        f"Delete-on-close cleanup failed (SetFileInformationByHandle winerr={disp_err}) "
+                        f"after primary error ({primary_exc!r}): {target}"
+                    )
             _kernel32.CloseHandle(handle)
+            if cleanup_err is not None:
+                raise cleanup_err from primary_exc
 
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:

@@ -339,6 +339,70 @@ class SecretFileACLTests(unittest.TestCase):
             # FILE_SHARE_READ prevents attacker rename/overwrite while handle is open
             self.assertEqual(swap_events[0], "blocked_by_os_handle_share")
 
+    @unittest.skipUnless(os.name == "nt", "Windows Win32 handle disposition fault-injection test")
+    def test_08_cleanup_disposition_api_failure_is_surfaced_without_hiding_primary_error(self):
+        """P1 regression: when SetFileInformationByHandle(FileDispositionInfo) returns FALSE,
+        write_secret_file_owner_only surfaces cleanup failure while chaining the primary error."""
+        import src.sandbox.secret_file_acl as acl_mod
+
+        doomed = self.tmp / "disposition_fail.binding"
+        try:
+            with patch(
+                "src.sandbox.secret_file_acl.validate_owner_only_sddl",
+                side_effect=SecretFileACLError("primary_acl_validation_error"),
+            ), patch.object(acl_mod._kernel32, "SetFileInformationByHandle", return_value=0):
+                with self.assertRaises(SecretFileACLError) as ctx:
+                    write_secret_file_owner_only(doomed, "must-never-be-treated-as-valid")
+            self.assertIn("Delete-on-close cleanup failed", str(ctx.exception))
+            self.assertIn("primary_acl_validation_error", str(ctx.exception))
+            self.assertIsNotNone(ctx.exception.__cause__)
+            self.assertIn("primary_acl_validation_error", str(ctx.exception.__cause__))
+            # Because disposition API was forced to fail, empty residual file exists on disk
+            # and contains zero secret bytes.
+            self.assertTrue(doomed.exists())
+            self.assertEqual(doomed.stat().st_size, 0)
+        finally:
+            doomed.unlink(missing_ok=True)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Win32 I/O failure-path test")
+    def test_09_win32_write_flush_and_read_failure_paths(self):
+        """P2 regression: deterministic failure coverage for WriteFile (fail & partial),
+        FlushFileBuffers, and ReadFile."""
+        import src.sandbox.secret_file_acl as acl_mod
+
+        # 1) WriteFile returns FALSE -> fails closed and deletes created file on close
+        f_write_fail = self.tmp / "write_fail.binding"
+        with patch.object(acl_mod._kernel32, "WriteFile", return_value=0):
+            with self.assertRaisesRegex(SecretFileACLError, "WriteFile failed"):
+                write_secret_file_owner_only(f_write_fail, "secret-write-fail")
+        self.assertFalse(f_write_fail.exists())
+
+        # 2) WriteFile partial write (returns TRUE with fewer bytes written) -> fails closed & deletes
+        f_partial = self.tmp / "write_partial.binding"
+
+        def _partial_write(_h, _buf, _n, written_ptr, _ov):
+            written_ptr._obj.value = 3
+            return 1
+
+        with patch.object(acl_mod._kernel32, "WriteFile", side_effect=_partial_write):
+            with self.assertRaisesRegex(SecretFileACLError, "partial write"):
+                write_secret_file_owner_only(f_partial, "secret-partial-write")
+        self.assertFalse(f_partial.exists())
+
+        # 3) FlushFileBuffers returns FALSE -> fails closed and deletes created file on close
+        f_flush_fail = self.tmp / "flush_fail.binding"
+        with patch.object(acl_mod._kernel32, "FlushFileBuffers", return_value=0):
+            with self.assertRaisesRegex(SecretFileACLError, "FlushFileBuffers failed"):
+                write_secret_file_owner_only(f_flush_fail, "secret-flush-fail")
+        self.assertFalse(f_flush_fail.exists())
+
+        # 4) ReadFile returns FALSE -> fails closed with SecretFileACLError
+        f_read_fail = self.tmp / "read_fail.binding"
+        write_secret_file_owner_only(f_read_fail, "secret-read-fail")
+        with patch.object(acl_mod._kernel32, "ReadFile", return_value=0):
+            with self.assertRaisesRegex(SecretFileACLError, "ReadFile failed"):
+                read_secret_file_verified(f_read_fail)
+
 
 if __name__ == "__main__":
     unittest.main()
