@@ -30,9 +30,11 @@ class _FakeProcess:
         *,
         write_error: BaseException | None = None,
         communicate_error: BaseException | None = None,
+        cleanup_communicate_error: BaseException | None = None,
     ):
         self.stdin = _FakeStdin(write_error=write_error)
         self.communicate_error = communicate_error
+        self.cleanup_communicate_error = cleanup_communicate_error
         self.returncode: int | None = None
         self.terminated = False
         self.killed = False
@@ -56,6 +58,8 @@ class _FakeProcess:
 
     def communicate(self, timeout=None):
         self.communicate_calls += 1
+        if self.communicate_calls > 1 and self.cleanup_communicate_error is not None:
+            raise self.cleanup_communicate_error
         if self.communicate_error is not None:
             raise self.communicate_error
         if self.returncode is None:
@@ -106,6 +110,22 @@ class BenchmarkWorkerCleanupFailureTests(unittest.TestCase):
         self.assertTrue(failed.terminated)
         self.assertTrue(sibling.terminated)
         self.assertGreaterEqual(failed.communicate_calls, 2)
+        self.assertGreaterEqual(sibling.communicate_calls, 1)
+
+    def test_cleanup_decode_error_does_not_mask_original_worker_error(self):
+        failed = _FakeProcess(
+            communicate_error=OSError("primary pipe failure"),
+            cleanup_communicate_error=ValueError("cleanup decode failure"),
+        )
+        sibling = _FakeProcess()
+
+        with self.assertRaisesRegex(OSError, "primary pipe failure"):
+            benchmark_contention._communicate_workers(
+                [failed, sibling], timeout_seconds=0.01
+            )
+
+        self.assertTrue(failed.terminated)
+        self.assertTrue(sibling.terminated)
         self.assertGreaterEqual(sibling.communicate_calls, 1)
 
 
