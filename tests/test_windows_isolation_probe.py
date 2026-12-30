@@ -137,6 +137,70 @@ class WindowsIsolationProbeTests(unittest.TestCase):
             self.assertEqual(res["status"], "FIXTURE_FAIL")
             self.assertIn("tampered", res["reason"].lower())
 
+    def test_duplicate_and_unexpected_xml_elements_and_attributes_rejected(self):
+        """P2 regression: closed XML schema rejects duplicate/conflicting policy elements,
+        unexpected elements, and unexpected XML attributes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            wsb = prepare_probe(Path(tmp))
+            orig = wsb.read_text(encoding="utf-8")
+
+            # 1) Duplicate conflicting <Networking> element
+            dup_net = orig.replace(
+                "<Networking>Disable</Networking>",
+                "<Networking>Disable</Networking><Networking>Enable</Networking>",
+            )
+            wsb.write_text(dup_net, encoding="utf-8")
+            with self.assertRaisesRegex(IsolationProbeError, "Duplicate WSB policy element"):
+                validate_wsb_config(wsb)
+
+            # 2) Unexpected top-level element
+            extra_el = orig.replace("</Configuration>", "<MemoryInMB>4096</MemoryInMB></Configuration>")
+            wsb.write_text(extra_el, encoding="utf-8")
+            with self.assertRaisesRegex(IsolationProbeError, "Unexpected WSB policy element"):
+                validate_wsb_config(wsb)
+
+            # 3) Unexpected XML attribute on policy element
+            attr_el = orig.replace("<Networking>Disable</Networking>", '<Networking x="1">Disable</Networking>')
+            wsb.write_text(attr_el, encoding="utf-8")
+            with self.assertRaisesRegex(IsolationProbeError, "Unexpected XML attributes"):
+                validate_wsb_config(wsb)
+
+    def test_windows_reparse_point_and_exclusive_write_guards(self):
+        """P1/P2 regression: NTFS junction in output/path fails closed at handle level,
+        and _write_exclusive_regular_bytes refuses to overwrite existing files."""
+        import subprocess
+        from src.sandbox.windows_isolation_probe import _write_exclusive_regular_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wsb = prepare_probe(Path(tmp))
+            # Exclusive write refuses existing file
+            with self.assertRaises(IsolationProbeError):
+                _write_exclusive_regular_bytes(wsb, b"overwrite")
+
+            if os.name == "nt":
+                # Replace output dir with an NTFS junction pointing elsewhere -> check_probe fails closed
+                other = Path(tmp) / "other_output"
+                other.mkdir()
+                self._write_valid_guest_result(wsb)
+                result_copy = (wsb.parent / "output" / "result.json").read_bytes()
+                (other / "result.json").write_bytes(result_copy)
+                (wsb.parent / "output" / "result.json").unlink()
+                (wsb.parent / "output").rmdir()
+                mk = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(wsb.parent / "output"), str(other)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(mk.returncode, 0, mk.stderr or mk.stdout)
+                try:
+                    res = check_probe(wsb)
+                    self.assertEqual(res["status"], "FIXTURE_FAIL")
+                finally:
+                    if (wsb.parent / "output").exists():
+                        os.rmdir(wsb.parent / "output")
+
 
 if __name__ == "__main__":
     unittest.main()
