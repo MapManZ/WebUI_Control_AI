@@ -86,6 +86,20 @@ class SecretFileACLTests(unittest.TestCase):
                 verify_owner_only_acl(plain)
             with self.assertRaises(SecretFileACLError):
                 read_secret_file_verified(plain)
+
+            # Explicit SYSTEM (*S-1-5-18) ACE (Windows DefaultDacl under Temp) is stripped by hardening
+            proc_sy = subprocess.run(
+                [icacls, str(plain), "/grant", "*S-1-5-18:(F)", "/c"],
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(proc_sy.returncode, 0, proc_sy.stderr or proc_sy.stdout)
+            with self.assertRaisesRegex(SecretFileACLError, "non-owner principal"):
+                verify_owner_only_acl(plain)
+            harden_owner_only_acl(plain)
+            self.assertEqual(read_secret_file_verified(plain), "leaked-if-accepted")
         else:
             os.chmod(plain, 0o644)
             with self.assertRaises(SecretFileACLError):

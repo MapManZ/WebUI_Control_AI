@@ -243,8 +243,19 @@ def harden_owner_only_acl(path: str | os.PathLike[str]) -> dict[str, str]:
     if os.name == "nt":
         sid = get_current_windows_sid()
         icacls = _system32_exe("icacls.exe")
+        # Strip inherited ACEs AND any explicit default-DACL principals (e.g. SY/BA/BU/AU/WD
+        # added by Windows DefaultDacl under AppData\Local\Temp) before granting owner-only.
+        strip_sids = [
+            s
+            for s in ("S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-11", "S-1-1-0")
+            if s != sid
+        ]
+        cmd = [icacls, str(resolved), "/inheritance:r"]
+        for s in strip_sids:
+            cmd.extend(["/remove:g", f"*{s}"])
+        cmd.extend(["/grant:r", f"*{sid}:(F)", "/c"])
         proc = subprocess.run(
-            [icacls, str(resolved), "/inheritance:r", "/grant:r", f"*{sid}:(F)", "/c"],
+            cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
