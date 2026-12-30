@@ -245,7 +245,25 @@ class FaultInjection15Tests(unittest.TestCase):
         self.sup.fault_hooks["before_gate"] = fence_mid_flight
         out = self.sup.run_job_attempt("FJ-11", MockWorker(), source_root=self.env.src)
         self.assertNotEqual(out.final_state, fsm.ACCEPTED)
-        self.assertTrue(any(r.startswith("G1") for r in out.reasons))
+        # Supervisor's check_running() lease fence stops mid-flight before gate evaluation.
+        self.assertTrue(
+            any(r.startswith("G1") or "fenced" in r.lower() or "no active lease" in r.lower() for r in out.reasons),
+            out.reasons,
+        )
+        # Defense-in-depth: AcceptanceGate.evaluate() independently rejects fenced leases at G1.
+        gate_res = self.sup.gate.evaluate(
+            "FJ-11",
+            out.attempt_id,
+            lease_token="fenced-stale-token",
+            lease_generation=1,
+            pre_manifest={},
+            post_manifest={},
+            qa_report=None,
+            record=False,
+        )
+        self.assertEqual(gate_res.verdict, "REJECTED")
+        self.assertFalse(gate_res.gates["G1"]["ok"])
+        self.assertTrue(any(r.startswith("G1") for r in gate_res.reasons), gate_res.reasons)
 
     # -------------------------------------------------------------------------
     # Scenario 12: Crash / power-loss mid-run -> Reconciler marks PAUSED
