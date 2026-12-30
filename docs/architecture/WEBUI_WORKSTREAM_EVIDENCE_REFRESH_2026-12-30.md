@@ -36,7 +36,7 @@ Issue #5 remains OPEN. Its implementation PR #7 is merged, but issue closure and
 | Job | Test evidence from raw job log | Result |
 |---|---:|---|
 | Core Orchestra + Relay (Python 3.14 / Node 24) | 385 tests, 100.174 s; 3 environment-bound acceptance tests explicitly skipped | **PASS** |
-| Cross Context stdlib (Python 3.14) | 40 tests | **PASS** |
+| Cross Context stdlib (Python 3.14) | 40 discovered; 39 passed, 1 optional HTTP-dependent test skipped | **PASS** |
 | Cross Context HTTP + JWT/JWKS (Python 3.13 isolated) | 70 protocol tests + 3 Orchestra proxy bridge tests | **PASS** |
 
 Artifacts were uploaded for all three lanes:
