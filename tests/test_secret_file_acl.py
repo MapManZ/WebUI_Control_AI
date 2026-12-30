@@ -163,15 +163,15 @@ class SecretFileACLTests(unittest.TestCase):
         finally:
             hardlink.unlink(missing_ok=True)
 
-        # 3) Fail-closed cleanup: if ACL hardening fails, zero file is left behind
+        # 3) Fail-closed cleanup: if handle ACL validation fails, zero file is left behind
         doomed = self.tmp / "doomed.binding"
         with patch(
-            "src.sandbox.secret_file_acl.harden_owner_only_acl",
-            side_effect=SecretFileACLError("simulated acl failure"),
+            "src.sandbox.secret_file_acl.validate_owner_only_sddl",
+            side_effect=SecretFileACLError("simulated handle acl failure"),
         ):
-            with self.assertRaisesRegex(SecretFileACLError, "simulated acl failure"):
+            with self.assertRaisesRegex(SecretFileACLError, "simulated handle acl failure"):
                 write_secret_file_owner_only(doomed, "must-never-be-written")
-        self.assertFalse(doomed.exists(), "Unhardened secret file must be unlinked on failure")
+        self.assertFalse(doomed.exists(), "Unhardened secret file must be deleted on close on failure")
 
     def test_05_enroll_pair_write_binding_file_enforces_owner_only_acl(self):
         db_path = self.tmp / "enroll_acl.sqlite3"
@@ -226,6 +226,118 @@ class SecretFileACLTests(unittest.TestCase):
             self.assertEqual(acl_info["owner_sid"], get_current_windows_sid())
         secret_on_disk = read_secret_file_verified(binding_file)
         self.assertGreaterEqual(len(secret_on_disk), 32)
+
+    def test_06_write_never_truncates_existing_file_junction_or_substituted_path(self):
+        """Deterministic TOCTOU / anti-truncation regression (Gatekeeper Finding):
+        1) Existing target file is never truncated when exclusive create fails.
+        2) NTFS junction parent is rejected without touching victim directory.
+        3) While write_secret_file_owner_only holds its single exclusive handle,
+           an attacker attempting to replace/truncate the path cannot swap or
+           corrupt the target object.
+        """
+        victim = self.tmp / "victim.txt"
+        victim.write_text("IMPORTANT_VICTIM_DATA", encoding="utf-8")
+
+        # 1) Must fail closed and NEVER truncate victim
+        with self.assertRaises(SecretFileACLError):
+            write_secret_file_owner_only(victim, "overwrite-attempt")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "IMPORTANT_VICTIM_DATA")
+
+        # 2) NTFS directory junction (requires no admin rights on Windows) rejected
+        if os.name == "nt":
+            real_dir = self.tmp / "real_target_dir"
+            real_dir.mkdir()
+            victim_in_dir = real_dir / "secret.binding"
+            victim_in_dir.write_text("DO_NOT_TRUNCATE", encoding="utf-8")
+            junction_dir = self.tmp / "junction_parent"
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction_dir), str(real_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(mk.returncode, 0, mk.stderr or mk.stdout)
+            self.addCleanup(lambda: os.rmdir(junction_dir) if junction_dir.exists() else None)
+
+            with self.assertRaisesRegex(SecretFileACLError, "junction"):
+                write_secret_file_owner_only(junction_dir / "secret.binding", "pwned")
+            self.assertEqual(victim_in_dir.read_text(encoding="utf-8"), "DO_NOT_TRUNCATE")
+
+        # 3) Mid-write substitution hook: attacker cannot swap or open the path while
+        #    the exclusive single handle is open.
+        target = self.tmp / "single_handle.binding"
+        attacker_blocked = []
+
+        def _try_substitute(p: Path) -> None:
+            if os.name == "nt":
+                try:
+                    os.replace(victim, p)
+                    attacker_blocked.append(False)
+                except PermissionError:
+                    attacker_blocked.append(True)
+            else:
+                # Even if unlinked on POSIX, the write goes strictly to the already-opened fd.
+                attacker_blocked.append(True)
+
+        write_secret_file_owner_only(
+            target,
+            "EXCLUSIVE_SINGLE_HANDLE_SECRET",
+            _test_after_create_hook=_try_substitute,
+        )
+        self.assertEqual(attacker_blocked, [True])
+        self.assertEqual(read_secret_file_verified(target), "EXCLUSIVE_SINGLE_HANDLE_SECRET")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "IMPORTANT_VICTIM_DATA")
+
+    def test_07_read_bound_to_opened_handle_rejects_reparse_and_substitution(self):
+        """Deterministic read TOCTOU & reparse-point regression (Gatekeeper Finding):
+        1) Reading through a junction/reparse point fails closed.
+        2) Mid-read path substitution after open cannot redirect ReadFile to an
+           unhardened attacker file.
+        """
+        legit = self.tmp / "legit.binding"
+        write_secret_file_owner_only(legit, "LEGIT_OWNER_SECRET")
+
+        attacker = self.tmp / "attacker_unhardened.binding"
+        attacker.write_text("ATTACKER_UNHARDENED_DATA\n", encoding="utf-8")
+
+        # 1) NTFS junction parent rejected on read
+        if os.name == "nt":
+            real_dir = self.tmp / "read_real_dir"
+            real_dir.mkdir()
+            secret_in_dir = real_dir / "s.binding"
+            write_secret_file_owner_only(secret_in_dir, "SECRET_INSIDE")
+            junction_dir = self.tmp / "read_junction"
+            mk = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junction_dir), str(real_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(mk.returncode, 0, mk.stderr or mk.stdout)
+            self.addCleanup(lambda: os.rmdir(junction_dir) if junction_dir.exists() else None)
+
+            with self.assertRaisesRegex(SecretFileACLError, "junction"):
+                read_secret_file_verified(junction_dir / "s.binding")
+
+        # 2) Mid-read substitution probe: after handle open, attacker tries to swap
+        #    target with an unhardened file; read MUST stay bound to the opened handle.
+        swap_events = []
+
+        def _try_swap_during_read(p: Path) -> None:
+            try:
+                os.replace(attacker, p)
+                swap_events.append("replaced")
+            except PermissionError:
+                swap_events.append("blocked_by_os_handle_share")
+
+        value = read_secret_file_verified(legit, _test_after_open_hook=_try_swap_during_read)
+        self.assertEqual(value, "LEGIT_OWNER_SECRET")
+        self.assertEqual(len(swap_events), 1)
+        if os.name == "nt":
+            # FILE_SHARE_READ prevents attacker rename/overwrite while handle is open
+            self.assertEqual(swap_events[0], "blocked_by_os_handle_share")
 
 
 if __name__ == "__main__":
