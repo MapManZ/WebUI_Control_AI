@@ -212,3 +212,18 @@ This addendum supersedes conflicting status details in the earlier Section 6 sna
 - The PR #11 Core CI failure remains fail-visible. PR #13 integration and an exact-head PR #11 rerun are still required before a green Core CI claim.
 - The PR #12 findings require a new exact-head review after AGY publishes corrections; prior comments do not establish acceptance of a future head.
 - Project Owner authority over merge, release, deployment, tunnel exposure, and production activation is unchanged.
+
+
+## 10. PR #11 CI hardening refresh — 2026-12-30 11:40 UTC
+
+This addendum supersedes only the PR #11 head and workflow-selection details in Section 9. It does not change the recorded results for the historical tested SHA.
+
+- PR #11 remains OPEN. Updated WebUI-owned branch head: `f8f611351957f1e77de0ce46c291059906fda8bc`.
+- Cross Context stdlib module selection now distinguishes required modules (`test_task_store`, `test_cross_context_mcp`) from the optional PR #7 enrollment module. Missing required modules fail the job; an absent optional module is explicitly logged as an integration-dependent skip.
+- Cross Context HTTP/JWT lane now conditionally includes `test_pair_enrollment` when present, so the enrollment test suite can exercise the HTTP/stdio cross-transport path in both relevant lanes after integration.
+- The workflow file was fetched back from GitHub and inspected. No GitHub Actions run or status was returned for the new exact head at the latest check. No local Windows/PowerShell execution was performed.
+- Historical run `52709809778` applies only to SHA `db539f2f09e596d0eb911e0d515c264e48a1778e`: Cross Context stdlib 32/32 PASS, Cross Context HTTP/JWT/JWKS 60/60 PASS, Core Orchestra + Relay 5 failures / 383 tests. These results are not evidence for the new head.
+- PR #11 description and discussion were updated to preserve exact-SHA evidence provenance. No AGY-owned branch, production code, credential, tunnel, or deployment configuration was changed.
+- PR #13 integration remains a dependency for the next Core regression proof. Do not claim Core CI green until a new run against a revision containing the PR #13 fixes succeeds.
+
+No merge, release, deployment, tunnel exposure, or production activation is authorized by this addendum.
