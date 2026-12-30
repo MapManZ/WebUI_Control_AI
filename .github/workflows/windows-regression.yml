@@ -164,6 +164,13 @@ jobs:
           & $python -m py_compile @sources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $modules = @("test_task_store", "test_cross_context_mcp", "test_jwt_verifier", "test_cross_context_http", "test_production_startup", "test_signed_http")
+          if (Test-Path "test_pair_enrollment.py") {
+            $modules += "test_pair_enrollment"
+            Write-Output "INCLUDE cross-transport enrollment tests in HTTP/JWT lane."
+          } else {
+            Write-Output "SKIP test_pair_enrollment: module is not present in this PR baseline; it will be included automatically when integrated."
+          }
+          Write-Output ("Running Cross Context HTTP modules: " + ($modules -join ", "))
           & $python -W default -m unittest @modules -v 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\cross-context-http.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bridgeTest = Get-Content "test_orchestra_proxy_bridge.py" -Raw
