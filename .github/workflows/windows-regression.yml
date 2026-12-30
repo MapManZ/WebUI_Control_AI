@@ -37,12 +37,13 @@ jobs:
       - name: Prepare isolated workspace temp directory
         shell: pwsh
         run: |
-          $tempRoot = Join-Path $env:GITHUB_WORKSPACE ".runtime\sandboxes"
+          $tempRoot = $env:RUNNER_TEMP
+          if (-not $tempRoot) { throw "RUNNER_TEMP is unavailable; refusing an unsafe temp fallback." }
           New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
           "TEMP=$tempRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TMP=$tempRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PYTHONUTF8=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Output "Isolated TEMP/TMP configured under repository-approved sandbox root."
+          Write-Output "Isolated TEMP/TMP configured at the runner-owned long-path temp root: $tempRoot"
       - name: Run root regression suite
         shell: pwsh
         run: |
