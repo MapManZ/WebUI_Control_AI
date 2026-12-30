@@ -305,10 +305,13 @@ class JobFSM:
             raise IllegalTransition(f"unknown state {to_state}")
         with self.db.transaction() as c:
             if idem:
-                dup = c.execute("SELECT event_seq, from_state, to_state FROM audit_events WHERE idempotency_key=?",
+                dup = c.execute("SELECT event_seq, job_id, event_type, attempt_id, from_state, to_state FROM audit_events WHERE idempotency_key=?",
                                 (idem,)).fetchone()
                 if dup is not None:
-                    cur = self.db.get_state_row(job_id)
+                    if (dup["job_id"] != job_id or dup["event_type"] != "STATE_TRANSITION"
+                            or dup["to_state"] != to_state
+                            or (attempt_id is not None and dup["attempt_id"] != attempt_id)):
+                        raise GuardError("Idempotency key belongs to a different operation")
                     return TransitionResult(job_id, dup["from_state"] or "", dup["to_state"] or to_state, False, True,
                                             dup["event_seq"])
             row = self.db.get_state_row(job_id)
@@ -325,6 +328,16 @@ class JobFSM:
                 raise GuardError(f"{job_id}: contract is not APPROVED")
             if to_state == QUEUED and crow["approval_state"] != "APPROVED":
                 raise GuardError(f"{job_id}: contract is not APPROVED")
+            if to_state == QUEUED and c.execute(
+                "SELECT 1 FROM audit_events WHERE job_id=? AND event_type='PROCESS_CLEANUP_UNVERIFIED' LIMIT 1",
+                (job_id,),
+            ).fetchone():
+                raise GuardError("Process cleanup unverified; requeue is forbidden")
+            if from_state in LEASE_HELD_STATES and to_state == CANCELLED:
+                raise GuardError("Active cancellation requires verified process cleanup")
+            if fence and not (to_state == PAUSED_NEEDS_RECONCILIATION or
+                              (to_state == CANCELLED and from_state not in LEASE_HELD_STATES)):
+                raise GuardError("Fence may only quarantine or cancel a non-active job")
             if from_state in LEASE_HELD_STATES and not fence:
                 ok, why = self.check_lease(job_id, token, generation)
                 if not ok:

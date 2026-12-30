@@ -30,6 +30,7 @@ from src.mcp.proxy_mcp import (
     encrypt_secret_dpapi,
 )
 from src.webui.dashboard_server import DashboardServer, load_or_create_reviewer_token
+from tests.dashboard_auth import auth
 from src.workers.webui_packet_worker import (
     PROTOCOL,
     compute_digest,
@@ -291,7 +292,7 @@ class TestFinding33And315DashboardServerSecurity(unittest.TestCase):
         data: bytes | None = None,
     ) -> tuple[int, dict | str]:
         url = self.base_url + path
-        req = urllib.request.Request(url, headers=headers or {}, data=data, method=method)
+        req = urllib.request.Request(url, headers={**auth(self.server), **(headers or {})}, data=data, method=method)
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 body = r.read().decode("utf-8")
@@ -479,6 +480,7 @@ class TestFinding33And315DashboardServerSecurity(unittest.TestCase):
         req = urllib.request.Request(
             url,
             headers={
+                **auth(self.server),
                 "Content-Type": "application/json",
                 "Content-Length": "-1",
                 "X-Orchestra-CSRF": self.server.csrf_token,

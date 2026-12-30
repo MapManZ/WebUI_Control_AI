@@ -217,6 +217,31 @@ class FsmBehaviourTests(unittest.TestCase):
         self.assertEqual(len([e for e in self.env.db.audit_events("A") if e["idempotency_key"] == "idem-1"]), 1)
         self.assertEqual(self.env.state("A"), F.PREFLIGHT_PASSED)
 
+    def test_idempotency_key_cannot_replay_across_jobs_or_targets(self):
+        self.env.job("A")
+        self.env.job("B", batch="B2", project="other")
+        lease = self.fsm.acquire_lease("A", "w1", 60)
+        self.fsm.transition("A", F.PREFLIGHT_PASSED, lease_token=lease.token,
+                            lease_generation=lease.generation, idempotency_key="bound-operation")
+        with self.assertRaises(GuardError):
+            self.fsm.transition("B", F.CANCELLED, idempotency_key="bound-operation")
+        with self.assertRaises(GuardError):
+            self.fsm.transition("A", F.CANCELLED, lease_token=lease.token,
+                                lease_generation=lease.generation, idempotency_key="bound-operation")
+        self.assertEqual(self.env.state("B"), F.QUEUED)
+        self.assertEqual(self.env.state("A"), F.PREFLIGHT_PASSED)
+
+    def test_fence_cannot_bypass_active_transition_or_cancel(self):
+        self.env.job("A")
+        lease = self.fsm.acquire_lease("A", "fixture", 60)
+        with self.assertRaises(GuardError):
+            self.fsm.transition("A", F.PREFLIGHT_PASSED, fence=True)
+        with self.assertRaises(GuardError):
+            self.fsm.transition("A", F.CANCELLED, lease_token=lease.token,
+                                lease_generation=lease.generation)
+        self.assertTrue(self.fsm.check_lease("A", lease.token, lease.generation)[0])
+        self.assertEqual(self.env.state("A"), F.LEASED)
+
     def test_contract_payload_immutable_by_trigger(self):
         self.env.job("A")
         with self.assertRaises(sqlite3.DatabaseError):

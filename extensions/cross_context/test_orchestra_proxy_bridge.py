@@ -38,6 +38,8 @@ class OrchestraProxyBridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         cfg = make_config("chat.parent", ["chat.child"], db_path=fixture.db)
         proxy.registry.register_server(cfg)
+        from cross_context_mcp import TOOLS
+        proxy.policy.approve(cfg["name"], TOOLS)
         tools = await asyncio.to_thread(proxy.list_all_tools, discover_external=True)
         names = {item["name"] for item in tools}
         self.assertIn("cross_context__submit_task", names)
@@ -84,6 +86,32 @@ class OrchestraProxyBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["result"], "Reviewed as untrusted text")
         denied = await fixture.call("test-untrusted", "read_task", {"task_id": tid})
         self.assertTrue(denied.is_error)
+
+    def test_existing_registration_requires_exact_launch_configuration(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest.mock import patch
+        from make_proxy_config import main
+        from src.mcp.proxy_mcp import ExternalMCPRegistry, ExternalToolPolicy
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = ExternalMCPRegistry(config_path=Path(tmp) / "external.json", workspace_root=REPO)
+            db = Path(tmp) / "tasks.sqlite3"
+            cfg = make_config("chat.parent", ["chat.child"], db_path=db)
+            registry.register_server(cfg)
+            argv = ["make_proxy_config", "--actor", "chat.parent", "--target", "chat.child",
+                    "--db", str(db), "--approve-existing"]
+            with patch("src.mcp.proxy_mcp.ExternalMCPRegistry", return_value=registry), \
+                    patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                main()
+            policy = ExternalToolPolicy(registry, str(REPO))
+            self.assertEqual(len(policy.approved_tools(registry.get_server(cfg["name"]))), 7)
+            registry.register_server(dict(cfg, env=dict(cfg["env"], CROSS_CONTEXT_ACTOR_SCOPE="chat.changed")))
+            with patch("src.mcp.proxy_mcp.ExternalMCPRegistry", return_value=registry), \
+                    patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    main()
+            self.assertEqual(policy.approved_tools(registry.get_server(cfg["name"])), [])
 
     def test_generated_config_has_no_model_supplied_identity(self):
         cfg = make_config("chat.parent", ["chat.child", "chat.child"])

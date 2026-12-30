@@ -16,6 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.orchestra.action_policy import operator_auth_header
+
 JOB_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 ROLES = ("B", "C", "D")
@@ -23,11 +25,21 @@ ROLES = ("B", "C", "D")
 _CSRF_CACHE: Dict[int, str] = {}
 
 
-def fetch_csrf_token(port: int) -> str:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _local_open(req, timeout=10):
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout)
+
+
+def fetch_csrf_token(port: int, operator_token: Optional[str] = None) -> str:
     """Fetch CSRF token from /api/health and cache it for the given port."""
     url = f"http://127.0.0.1:{port}/api/health"
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    token = operator_token if operator_token is not None else os.environ.get("ORCHESTRA_DASHBOARD_OPERATOR_TOKEN", "")
+    req = urllib.request.Request(url, method="GET", headers={"Authorization": operator_auth_header(token)})
+    with _local_open(req) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         token = str(data.get("csrf_token", ""))
         _CSRF_CACHE[port] = token
@@ -41,12 +53,14 @@ def request(
     *,
     csrf_token: Optional[str] = None,
     reviewer_token: Optional[str] = None,
+    operator_token: Optional[str] = None,
 ) -> Any:
     if not 1024 <= port <= 65535:
         raise ValueError("Invalid localhost port")
     root = f"http://127.0.0.1:{port}"
 
-    headers: Dict[str, str] = {}
+    token = operator_token if operator_token is not None else os.environ.get("ORCHESTRA_DASHBOARD_OPERATOR_TOKEN", "")
+    headers: Dict[str, str] = {"Authorization": operator_auth_header(token)}
     if data is not None:
         headers["Content-Type"] = "application/json; charset=utf-8"
         if csrf_token is not None:
@@ -55,7 +69,7 @@ def request(
         else:
             token = _CSRF_CACHE.get(port)
             if not token:
-                token = fetch_csrf_token(port)
+                token = fetch_csrf_token(port, operator_token)
             headers["X-Orchestra-CSRF"] = token
 
     if reviewer_token is not None:
@@ -69,13 +83,13 @@ def request(
         method="POST" if data is not None else "GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _local_open(req) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 403 and data is not None and csrf_token is None:
             # Token might have expired or server restarted; re-fetch once and retry
             try:
-                new_token = fetch_csrf_token(port)
+                new_token = fetch_csrf_token(port, operator_token)
                 headers["X-Orchestra-CSRF"] = new_token
                 retry_req = urllib.request.Request(
                     root + path,
@@ -83,7 +97,7 @@ def request(
                     data=body,
                     method="POST",
                 )
-                with urllib.request.urlopen(retry_req, timeout=10) as resp:
+                with _local_open(retry_req) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except Exception:
                 pass

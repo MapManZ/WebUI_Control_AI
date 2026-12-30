@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -25,6 +26,16 @@ import uuid
 
 from src.handoff.verifier import parse_handoff
 from src.orchestra.supervisor import Supervisor
+from src.orchestra.action_policy import ActionPolicy
+from src.orchestra.operator_approval import OperatorApprovalService
+from src.orchestra.collaboration_contract import SharedCollaborationStore, SharedContractAdapter
+from src.orchestra.context_continuity import (
+    ContextCapacityMonitor,
+    ContextContinuityManager,
+    RelayContextLauncher,
+    RelayRestoreVerifier,
+)
+from src.mcp.proxy_mcp import ExternalMCPProxy
 from src.qa.runner import redact
 from src.sandbox.path_guard import PathPolicy, PathViolation, is_reparse_point, validate_relative_path
 from src.sandbox.workdir_guard import get_protected_roots, validate_sandbox_dir
@@ -48,7 +59,6 @@ from src.workers.cli_harness_worker import (
 from src.workers.mock_worker import MockWorker
 from src.workers.webui_cdp_worker import (
     WebUICDPWorker,
-    probe_webui_targets,
 )
 from src.workers.webui_packet_worker import (
     DEFAULT_ROLES,
@@ -60,7 +70,7 @@ from src.workers.webui_packet_worker import (
     prompt_for,
     verify_and_import_response,
 )
-from src.mcp.proxy_mcp import BUILTIN_PRESETS, probe_external_mcp
+from src.mcp.proxy_mcp import BUILTIN_PRESETS, probe_approved_external
 from src.webui.dashboard_server import HubStore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -81,7 +91,7 @@ def _validate_job_id(raw_job_id: Any) -> str:
 MCP_TOOLS = [
     {
         "name": "orchestra_doctor",
-        "description": "Probe health and availability of all 4 Local CLIs (Antigravity, OpenCode, Hermes, DSH) and 5 WebUIs (Claude, ChatGPT, Gemini, GLM, DeepSeek).",
+        "description": "Inspect supported CLI executable presence and WebUI configuration without launching processes or contacting browser endpoints.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -160,7 +170,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_probe_cli",
-        "description": "Probe a specific local CLI harness for executable presence, version, and readiness.",
+        "description": "Inspect a supported local CLI harness for executable presence only; no version execution.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -175,7 +185,7 @@ MCP_TOOLS = [
     },
     {
         "name": "orchestra_run_job",
-        "description": "Dispatch a job to a local CLI harness, WebUI adapter, or mock worker inside a sandboxed directory.",
+        "description": "Submit a job to a local worker. Active CLI/CDP execution requires a trusted operator launch policy; otherwise request a DRAFT for operator review.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -220,6 +230,7 @@ MCP_TOOLS = [
                     "items": {"type": "string"},
                     "description": "Predecessor job IDs that must reach HANDOFF_VERIFIED",
                 },
+                "action_grant": {"type": "string", "description": "Single-use operator-signed grant for the exact active dispatch arguments"},
                 "require_human_approval": {
                     "type": "boolean",
                     "description": "When true, submit as DRAFT and wait for operator approval instead of programmatic approval",
@@ -234,7 +245,7 @@ MCP_TOOLS = [
                 },
                 "approve_send": {
                     "type": "boolean",
-                    "description": "Explicitly authorize sending prompt via browser CDP when worker_type is webui_cdp",
+                    "description": "Request sending via CDP, subject to trusted operator and worker authorization; does not itself grant permission.",
                 },
                 "cdp_port": {
                     "type": "integer",
@@ -298,10 +309,211 @@ MCP_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Registered server name or standard preset (e.g. 'filesystem' or 'cross-context')"},
-                "live_handshake": {"type": "boolean", "description": "Attempt live stdio JSON-RPC initialize + tools/list"},
+                "name": {"type": "string", "description": "Registered server name or preset (e.g. 'filesystem' or 'cross-context')"},
+                "live_handshake": {"type": "boolean", "description": "Live handshake is operator-only; leave false for static readiness"},
             },
             "required": ["name"],
+        },
+    },
+    {
+        "name": "orchestra_collab_create_task",
+        "description": "Create a Shared Cross-Context Collaboration Contract (v1.0) in the Shared Task State with immutable snapshot_hash.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "object", "description": "{context_id, provider}"},
+                "target": {"type": "object", "description": "{context_id, provider}"},
+                "workspace": {"type": "string", "description": "Canonical workspace path (defaults to active working directory)"},
+                "objective": {"type": "string"},
+                "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                "worker": {"type": "string"},
+                "allowed_actions": {"type": "array", "items": {"type": "string"}},
+                "payload": {"type": "object"},
+                "task_id": {"type": "string"},
+                "correlation_id": {"type": "string"},
+                "parent_task_id": {"type": "string"},
+            },
+            "required": ["source", "target", "objective", "acceptance_criteria", "worker", "allowed_actions"],
+        },
+    },
+    {
+        "name": "orchestra_collab_delegate_task",
+        "description": "Delegate a Shared Task Contract to Context B via OperatorApprovalService (Scoped Session Grant + Per-Action Nonce) -> ActionPolicy -> ExternalMCPProxy transport.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "session_grant_id": {"type": "string"},
+                "action_nonce": {"type": "string"},
+                "proxy_tool_name": {"type": "string"},
+                "proxy_arguments": {"type": "object"},
+                "workspace": {"type": "string"},
+                "worker": {"type": "string"},
+                "acting_context_id": {"type": "string"},
+            },
+            "required": ["task_id", "session_grant_id", "action_nonce", "proxy_tool_name", "proxy_arguments"],
+        },
+    },
+    {
+        "name": "orchestra_collab_get_task",
+        "description": "Read a Shared Task Contract (v1.0) and optional immutable evidence/review history from Shared Task State.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "include_history": {"type": "boolean"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "orchestra_collab_submit_evidence",
+        "description": "Submit structured evidence (artifacts, logs, test_results) from Context B with canonical SHA-256 evidence_hash linked to task_id and attempt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "submitted_by": {"type": "string"},
+                "artifacts": {"type": "array"},
+                "logs": {"type": "array"},
+                "test_results": {"type": "array"},
+            },
+            "required": ["task_id", "submitted_by"],
+        },
+    },
+    {
+        "name": "orchestra_collab_review_task",
+        "description": "Review submitted evidence (pinned by expected_evidence_hash) from Context A or operator and record ACCEPT or REWORK.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "reviewed_by": {"type": "string"},
+                "decision": {"type": "string", "enum": ["ACCEPT", "REWORK"]},
+                "expected_evidence_hash": {"type": "string"},
+                "rework_instructions": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["task_id", "reviewed_by", "decision", "expected_evidence_hash"],
+        },
+    },
+    {
+        "name": "orchestra_context_check_capacity",
+        "description": "Assess provider context capacity (honest estimation with is_estimated flag) and evaluate migration threshold.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "context_id": {"type": "string"},
+                "provider": {"type": "string"},
+                "message_turns": {"type": "integer"},
+                "total_chars": {"type": "integer"},
+                "attachment_bytes": {"type": "integer"},
+                "provider_warning": {"type": "boolean"},
+                "reported_ratio": {"type": "number"},
+                "warn_threshold": {"type": "number"},
+                "migrate_threshold": {"type": "number"},
+            },
+            "required": ["context_id", "provider"],
+        },
+    },
+    {
+        "name": "orchestra_context_create_handoff",
+        "description": "Create a verifiable Context Continuity Handoff Package (v1.0) anchored to live Shared Task State and Evidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "project_id": {"type": "string"},
+                "source_context_id": {"type": "string"},
+                "completed_work": {"type": "array", "items": {"type": "string"}},
+                "pending_work": {"type": "array", "items": {"type": "string"}},
+                "blockers": {"type": "array", "items": {"type": "string"}},
+                "project_instructions": {"type": "array", "items": {"type": "string"}},
+                "decisions": {"type": "array", "items": {"type": "string"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "important_findings": {"type": "array", "items": {"type": "string"}},
+                "conversation_summary": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "references": {"type": "array"},
+                "next_action": {"type": "string"},
+                "verification_required": {"type": "boolean"},
+                "source_session_grant_id": {"type": "string"},
+            },
+            "required": ["task_id", "project_id", "source_context_id", "next_action"],
+        },
+    },
+    {
+        "name": "orchestra_context_launch_target",
+        "description": "Launch and attest a real target WebUI context via the Authenticated Extension Relay (fail-closed; issues launch_attestation_hmac and restore_challenge_nonce).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "target_context_id": {"type": "string"},
+                "target_provider": {"type": "string"},
+                "relay_port": {"type": "integer"},
+            },
+            "required": ["handoff_id", "target_context_id", "target_provider"],
+        },
+    },
+    {
+        "name": "orchestra_context_record_restore",
+        "description": "Independently probe the Authenticated Extension Relay via RelayRestoreVerifier to verify target tab restore (zero caller self-attestation; enforces single-use expiring challenge nonce and document_binding match).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "target_context_id": {"type": "string"},
+                "target_provider": {"type": "string"},
+                "relay_port": {"type": "integer"},
+            },
+            "required": ["handoff_id", "target_context_id", "target_provider"],
+        },
+    },
+    {
+        "name": "orchestra_context_confirm_handoff",
+        "description": "Validate server-attested launch+restore HMACs and real OperatorApprovalService SQLite Session Grant, then atomically transfer authority and retire source context.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "target_context_id": {"type": "string"},
+                "target_provider": {"type": "string"},
+                "expected_handoff_sha256": {"type": "string"},
+                "verified_task_snapshot_hash": {"type": "string"},
+                "verified_evidence_hash": {"type": ["string", "null"]},
+                "target_session_grant_id": {"type": "string"},
+                "restore_ack_hmac": {"type": "string"},
+            },
+            "required": [
+                "handoff_id",
+                "target_context_id",
+                "target_provider",
+                "expected_handoff_sha256",
+                "verified_task_snapshot_hash",
+                "target_session_grant_id",
+                "restore_ack_hmac",
+            ],
+        },
+    },
+    {
+        "name": "orchestra_context_abort_handoff",
+        "description": "Safely abort a PENDING handoff and retain Source Context as ACTIVE.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "handoff_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["handoff_id"],
+        },
+    },
+    {
+        "name": "orchestra_context_get_lineage",
+        "description": "Inspect full Context Registry lineage and handoff chain for a collaboration task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
         },
     },
 ]
@@ -616,6 +828,9 @@ class OrchestraMCPServer:
         external_mcp_path: Optional[Path] = None,
         settings_db_path: Optional[Path] = None,
     ):
+        # This is an operator launch policy, never a caller-provided tool argument.
+        self._allow_active_execution = os.environ.get("ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION") == "1"
+        self._action_key = os.environ.get("ORCHESTRA_ACTION_SIGNING_KEY", "")
         self._hub_store_dir_arg = hub_store_dir
         self.hub_store = HubStore(
             hub_store_dir or DEFAULT_HUB_STORE,
@@ -633,6 +848,33 @@ class OrchestraMCPServer:
         if hub_dir.name == "webui_hub":
             return hub_dir.parent
         return hub_dir / "mcp_supervisor"
+
+    def _action_policy(self) -> ActionPolicy:
+        return ActionPolicy.for_runtime(self._resolve_sup_runtime(), self._action_key)
+
+    def _collab_store(self) -> SharedCollaborationStore:
+        return SharedCollaborationStore(self._resolve_sup_runtime())
+
+    def _collab_adapter(self) -> SharedContractAdapter:
+        sup_runtime = self._resolve_sup_runtime()
+        approval = OperatorApprovalService(
+            sup_runtime,
+            repo_root=self.hub_store.workspace_root,
+            signing_key=self._action_key,
+        )
+        proxy = ExternalMCPProxy(
+            config_path=self.hub_store.external_mcp.file_path,
+            workspace_root=self.hub_store.workspace_root,
+            default_cwd=str(self.hub_store.workspace_root),
+            action_runtime=sup_runtime,
+        )
+        return SharedContractAdapter(
+            runtime_root=sup_runtime,
+            repo_root=self.hub_store.workspace_root,
+            approval_service=approval,
+            proxy=proxy,
+            store=self._collab_store(),
+        )
 
     def handle_message(self, message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(message, dict):
@@ -713,10 +955,10 @@ class OrchestraMCPServer:
         if name == "orchestra_doctor":
             harnesses = ("antigravity", "opencode", "hermes", "dsh", "codex")
             with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-                futures = {h: executor.submit(probe_harness, h) for h in harnesses}
+                futures = {h: executor.submit(probe_harness, h, live=False) for h in harnesses}
                 cli_probes = {h: futures[h].result() for h in harnesses}
-            manifest_path = REPO_ROOT / "config" / "browser_targets.example.json"
-            webui_probe = probe_webui_targets(manifest_path, cdp_port=9222)
+            webui_probe = {"probe_mode": "static", "cdp_available": None,
+                           "ready": None, "error": "Live browser discovery is operator-only"}
             return {
                 "status": "ok",
                 "clis": cli_probes,
@@ -865,11 +1107,35 @@ class OrchestraMCPServer:
 
         if name == "orchestra_probe_cli":
             harness = args["harness_name"]
-            return probe_harness(harness)
+            if not isinstance(harness, str) or harness not in _SAFE_CLI_HARNESSES:
+                raise ValueError("Unknown CLI harness")
+            return probe_harness(harness, live=False)
 
         if name == "orchestra_run_job":
-            wtype = str(args["worker_type"]).strip().lower()
-            goal = str(args["goal"])
+            for key in ("require_human_approval", "approve_send", "auto_launch_browser", "auto_open_tab", "read_only", "allow_retry", "deepthink"):
+                if key in args and type(args[key]) is not bool:
+                    raise ValueError(f"{key} must be a boolean")
+            if not isinstance(args.get("worker_type"), str) or not isinstance(args.get("goal"), str):
+                raise ValueError("worker_type and goal must be strings")
+            wtype = args["worker_type"].strip().lower()
+            goal = args["goal"]
+            active = wtype in (*_SAFE_CLI_HARNESSES, "cli_harness", "webui_cdp")
+            args = dict(args)
+            grant = args.pop("action_grant", None)
+            dispatch_guard = dispatch_scope = running_guard = running_scope = None
+            if active and args.get("require_human_approval") is not True:
+                if not self._allow_active_execution:
+                    raise PermissionError("Active MCP execution disabled by operator launch policy; submit a draft for operator review")
+                action_policy = self._action_policy()
+                receipt = action_policy.consume("orchestra_run_job", args, grant)
+                def dispatch_guard():
+                    action_policy.check_current(receipt)
+                def dispatch_scope():
+                    return action_policy.dispatch_scope(receipt)
+                def running_guard():
+                    action_policy.check_running(receipt)
+                def running_scope():
+                    return action_policy.running_scope(receipt)
             raw_job_id = args.get("job_id")
             if raw_job_id is None:
                 job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -944,7 +1210,7 @@ class OrchestraMCPServer:
                 raise ValueError("Invalid cdp_port: must be an integer between 1024 and 65535")
             else:
                 cdp_port = raw_cdp_port
-            if not 1024 <= cdp_port <= 65535 or cdp_port == 9121:
+            if not 1024 <= cdp_port <= 65535 or cdp_port in (8765, 9121, 9122, 19322):
                 raise ValueError(f"Disallowed cdp_port: {cdp_port}")
             auto_launch_browser = bool(args.get("auto_launch_browser", False))
             auto_open_tab = bool(args.get("auto_open_tab", True))
@@ -1019,6 +1285,8 @@ class OrchestraMCPServer:
                 "acceptance_checks": acceptance_checks,
                 "timeout_seconds": timeout,
                 "mock_behavior": args.get("mock_behavior", "pass"),
+                "worker_type": wtype,
+                "mcp_sandbox_binding": hashlib.sha256(os.path.normcase(str(sandbox_path.resolve())).encode("utf-8")).hexdigest(),
                 "approval_provenance": "pending_human_approval" if require_human_approval else "programmatic_mcp",
             }
             if read_only:
@@ -1056,6 +1324,7 @@ class OrchestraMCPServer:
                     approve_send=approve_send,
                     auto_launch_browser=auto_launch_browser,
                     auto_open_tab=auto_open_tab,
+                    relay_only=True,
                 )
             elif wtype == "webui_packet":
                 worker = WebUIPacketWorker()
@@ -1084,6 +1353,11 @@ class OrchestraMCPServer:
                     trace_prev = _load_runtime_execution_trace(sup.runtime_root, job_id, wr_prev_meta)
 
                     if cur_state == "REWORK_REQUIRED" and args.get("allow_retry") is True:
+                        from src.contracts.validator import compute_contract_sha256
+                        if compute_contract_sha256(contract_meta) != compute_contract_sha256(contract):
+                            raise PermissionError("Retry contract differs from approved contract; submit a new job")
+                        if require_human_approval or (active and not self._allow_active_execution):
+                            raise PermissionError("Retry requires operator execution authority")
                         resuming_rework = True
                     elif cur_state in ("LEASED", "PREFLIGHT_PASSED", "RUNNING", "QA_RUNNING", "REVIEWING"):
                         return {
@@ -1204,6 +1478,10 @@ class OrchestraMCPServer:
                     job_id,
                     worker,
                     source_root=str(sandbox_path) if has_staged else None,
+                    dispatch_guard=dispatch_guard,
+                    dispatch_scope=dispatch_scope,
+                    running_guard=running_guard,
+                    running_scope=running_scope,
                 )
 
                 wr_data: Dict[str, Any] = {}
@@ -1357,11 +1635,180 @@ class OrchestraMCPServer:
             if not srv:
                 raise ValueError(f"External MCP server '{sname}' not found")
             workdir = self.hub_store.settings.get_workdir()["working_directory"]
-            return probe_external_mcp(
-                srv,
-                live_handshake=bool(args.get("live_handshake", False)),
+            if args.get("live_handshake", False) is not False:
+                raise PermissionError("Live external handshake requires a trusted local operator")
+            return probe_approved_external(
+                self.hub_store.external_mcp, srv,
+                live_handshake=False,
                 cwd=workdir,
             )
+
+        if name == "orchestra_collab_create_task":
+            workspace = args.get("workspace")
+            if not workspace or not str(workspace).strip():
+                workspace = self.hub_store.settings.get_workdir()["working_directory"]
+            contract = self._collab_store().create_task(
+                source=args.get("source"),
+                target=args.get("target"),
+                workspace=workspace,
+                objective=args.get("objective", ""),
+                acceptance_criteria=args.get("acceptance_criteria"),
+                worker=args.get("worker", ""),
+                allowed_actions=args.get("allowed_actions"),
+                payload=args.get("payload"),
+                task_id=args.get("task_id"),
+                correlation_id=args.get("correlation_id"),
+                parent_task_id=args.get("parent_task_id"),
+            )
+            return {"ok": True, "contract": contract}
+
+        if name == "orchestra_collab_delegate_task":
+            if not self._allow_active_execution:
+                raise PermissionError(
+                    "Active MCP delegation disabled by operator launch policy"
+                )
+            proxy_args = args.get("proxy_arguments")
+            if not isinstance(proxy_args, dict):
+                raise ValueError("proxy_arguments must be an object")
+            return self._collab_adapter().delegate_via_proxy(
+                task_id=str(args.get("task_id") or "").strip(),
+                session_grant_id=str(args.get("session_grant_id") or "").strip(),
+                action_nonce=str(args.get("action_nonce") or "").strip(),
+                proxy_tool_name=str(args.get("proxy_tool_name") or "").strip(),
+                proxy_arguments=proxy_args,
+                workspace=args.get("workspace"),
+                worker=args.get("worker"),
+                acting_context_id=args.get("acting_context_id"),
+                actor="operator",
+            )
+
+        if name == "orchestra_collab_get_task":
+            include_history = bool(args.get("include_history", False))
+            if "include_history" in args and type(args["include_history"]) is not bool:
+                raise ValueError("include_history must be a boolean")
+            data = self._collab_store().get_task(
+                str(args.get("task_id") or "").strip(),
+                include_history=include_history,
+            )
+            return {"ok": True, **(data if include_history else {"contract": data})}
+
+        if name == "orchestra_collab_submit_evidence":
+            updated = self._collab_store().submit_evidence(
+                str(args.get("task_id") or "").strip(),
+                submitted_by=str(args.get("submitted_by") or "").strip(),
+                artifacts=args.get("artifacts"),
+                logs=args.get("logs"),
+                test_results=args.get("test_results"),
+            )
+            return {"ok": True, "contract": updated}
+
+        if name == "orchestra_collab_review_task":
+            updated = self._collab_store().review_task(
+                str(args.get("task_id") or "").strip(),
+                reviewed_by=str(args.get("reviewed_by") or "").strip(),
+                decision=str(args.get("decision") or "").strip(),
+                expected_evidence_hash=str(args.get("expected_evidence_hash") or "").strip(),
+                rework_instructions=args.get("rework_instructions"),
+            )
+            return {"ok": True, "contract": updated}
+
+        if name == "orchestra_context_check_capacity":
+            monitor = ContextCapacityMonitor(
+                warn_threshold=float(args.get("warn_threshold", 0.75)),
+                migrate_threshold=float(args.get("migrate_threshold", 0.85)),
+            )
+            return {
+                "ok": True,
+                **monitor.evaluate(
+                    context_id=str(args.get("context_id") or "").strip(),
+                    provider=str(args.get("provider") or "").strip(),
+                    message_turns=int(args.get("message_turns", 0)),
+                    total_chars=int(args.get("total_chars", 0)),
+                    attachment_bytes=int(args.get("attachment_bytes", 0)),
+                    provider_warning=bool(args.get("provider_warning", False)),
+                    reported_ratio=args.get("reported_ratio"),
+                ),
+            }
+
+        if name == "orchestra_context_create_handoff":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            pkg = mgr.create_handoff_package(
+                task_id=str(args.get("task_id") or "").strip(),
+                project_id=str(args.get("project_id") or "").strip(),
+                source_context_id=str(args.get("source_context_id") or "").strip(),
+                completed_work=args.get("completed_work"),
+                pending_work=args.get("pending_work"),
+                blockers=args.get("blockers"),
+                project_instructions=args.get("project_instructions"),
+                decisions=args.get("decisions"),
+                constraints=args.get("constraints"),
+                important_findings=args.get("important_findings"),
+                conversation_summary=str(args.get("conversation_summary") or ""),
+                files=args.get("files"),
+                references=args.get("references"),
+                next_action=str(args.get("next_action") or ""),
+                verification_required=bool(args.get("verification_required", True)),
+                source_session_grant_id=args.get("source_session_grant_id"),
+            )
+            return {"ok": True, "handoff": pkg}
+
+        if name == "orchestra_context_launch_target":
+            if not self._allow_active_execution:
+                raise PermissionError(
+                    "Active context launch disabled by operator launch policy"
+                )
+            relay_port = args.get("relay_port")
+            if relay_port is not None and type(relay_port) is not int:
+                raise ValueError("relay_port must be an integer")
+            launcher = RelayContextLauncher(port=relay_port)
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.launch_target_context(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                target_context_id=str(args.get("target_context_id") or "").strip(),
+                target_provider=str(args.get("target_provider") or "").strip(),
+                launcher_fn=launcher,
+            )
+
+        if name == "orchestra_context_record_restore":
+            if not self._allow_active_execution:
+                raise PermissionError(
+                    "Active relay restore verification disabled by operator launch policy"
+                )
+            relay_port = args.get("relay_port")
+            if relay_port is not None and type(relay_port) is not int:
+                raise ValueError("relay_port must be an integer")
+            verifier = RelayRestoreVerifier(port=relay_port)
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.verify_and_record_restore(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                target_context_id=str(args.get("target_context_id") or "").strip(),
+                target_provider=str(args.get("target_provider") or "").strip(),
+                restore_verifier_fn=verifier,
+            )
+
+        if name == "orchestra_context_confirm_handoff":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.confirm_handoff_restore(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                target_context_id=str(args.get("target_context_id") or "").strip(),
+                target_provider=str(args.get("target_provider") or "").strip(),
+                expected_handoff_sha256=str(args.get("expected_handoff_sha256") or "").strip(),
+                verified_task_snapshot_hash=str(args.get("verified_task_snapshot_hash") or "").strip(),
+                verified_evidence_hash=args.get("verified_evidence_hash"),
+                target_session_grant_id=str(args.get("target_session_grant_id") or "").strip(),
+                restore_ack_hmac=str(args.get("restore_ack_hmac") or "").strip(),
+            )
+
+        if name == "orchestra_context_abort_handoff":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return mgr.abort_handoff(
+                handoff_id=str(args.get("handoff_id") or "").strip(),
+                reason=str(args.get("reason") or "restore_failed").strip(),
+            )
+
+        if name == "orchestra_context_get_lineage":
+            mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
+            return {"ok": True, **mgr.get_lineage(str(args.get("task_id") or "").strip())}
 
         raise ValueError(f"Unknown tool: {name}")
 

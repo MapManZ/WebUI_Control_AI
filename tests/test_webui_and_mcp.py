@@ -16,6 +16,7 @@ from pathlib import Path
 
 from src.mcp.orchestra_mcp import OrchestraMCPServer
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import auth
 from src.workers.base import (
     STATUS_AWAITING_WEBUI_PACKET,
     STATUS_COMPLETED,
@@ -185,7 +186,7 @@ class TestDashboardServer(unittest.TestCase):
 
     def _request(self, path: str, method: str = "GET", data: dict | None = None) -> dict:
         url = self.base_url + path
-        headers = {"Content-Type": "application/json"} if data is not None else {}
+        headers = {**auth(self.server), **({"Content-Type": "application/json"} if data is not None else {})}
         if method.upper() in ("POST", "DELETE", "PUT", "PATCH"):
             headers["X-Orchestra-CSRF"] = getattr(self.server, "csrf_token", "")
         body = json.dumps(data).encode("utf-8") if data is not None else None
@@ -240,7 +241,7 @@ class TestDashboardServer(unittest.TestCase):
         url = self.base_url + f"/api/jobs/{job_id}/submit"
         req_conflict = urllib.request.Request(
             url,
-            headers={"Content-Type": "application/json", "X-Orchestra-CSRF": getattr(self.server, "csrf_token", "")},
+            headers={**auth(self.server), "Content-Type": "application/json", "X-Orchestra-CSRF": getattr(self.server, "csrf_token", "")},
             data=json.dumps({"response": b_reply}).encode("utf-8"),
             method="POST",
         )

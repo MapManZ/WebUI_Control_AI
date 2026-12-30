@@ -124,6 +124,79 @@
       <div class="content-container">
         <!-- TAB 1: Context Relay Board -->
         <div id="tab-relay" class="tab-panel">
+          <!-- Operator Control Bar: Status, 1-Click DRAFT Approvals, Scoped Session Grants, Emergency Stop -->
+          <section id="operator-control-bar" class="card-panel op-control-bar" aria-label="Operator Authority Control Bar">
+            <div class="op-bar-head">
+              <div class="op-bar-status-group">
+                <span id="op-status-pill" class="pill-tag green">POLICY ACTIVE</span>
+                <span id="op-epoch-pill" class="pill-tag">Epoch #0</span>
+                <span id="op-draft-count-pill" class="pill-tag">0 DRAFT</span>
+                <span id="op-session-count-pill" class="pill-tag">0 Session Grants</span>
+              </div>
+              <div class="op-bar-actions">
+                <button id="op-refresh-btn" type="button" class="op-btn op-btn-ghost">Refresh</button>
+                <button id="op-resume-btn" type="button" class="op-btn op-btn-ok" hidden>Resume Policy</button>
+                <button id="op-emergency-stop-btn" type="button" class="op-btn op-btn-danger">Emergency Stop</button>
+              </div>
+            </div>
+
+            <div id="op-reconcile-banner" class="op-reconcile-banner" role="alert" hidden></div>
+
+            <details id="op-authority-drawer" class="op-authority-drawer">
+              <summary class="op-drawer-summary">
+                <span>Operator Approvals &amp; Scoped Session Grants (Tier 1 Workstation)</span>
+                <span class="help-text">1-Click Approve สำหรับ DRAFT jobs และ Scoped Session Grant 15–30 นาที</span>
+              </summary>
+              <div class="op-drawer-grid">
+                <div class="op-panel-col">
+                  <div class="op-col-head">
+                    <h3>Pending DRAFT Approvals</h3>
+                    <span class="help-text">ผูก Immutable Snapshot Hash · อนุมัติเฉพาะ DRAFT</span>
+                  </div>
+                  <div id="op-draft-list" class="op-list">
+                    <span class="empty-hint">ไม่มี DRAFT job ที่รออนุมัติ</span>
+                  </div>
+                </div>
+
+                <div class="op-panel-col">
+                  <div class="op-col-head">
+                    <h3>Optional Scoped Session Grant</h3>
+                    <span class="help-text">จำกัด Workspace + Worker + Action (15–30 นาที, ไม่ต่ออายุอัตโนมัติ)</span>
+                  </div>
+                  <form id="op-session-grant-form" class="op-session-form">
+                    <div class="op-form-row">
+                      <label for="op-sg-duration">Duration</label>
+                      <select id="op-sg-duration">
+                        <option value="900" selected>15 minutes (900s)</option>
+                        <option value="1800">30 minutes (1800s)</option>
+                      </select>
+                    </div>
+                    <div class="op-check-group">
+                      <span class="op-check-label">Allowed Workers</span>
+                      <div class="op-check-row">
+                        <label class="op-check-item"><input type="checkbox" name="op-sg-worker" value="webui_cdp_relay" checked> WebUI Relay</label>
+                        <label class="op-check-item"><input type="checkbox" name="op-sg-worker" value="cli_harness" checked> CLI Harness</label>
+                        <label class="op-check-item"><input type="checkbox" name="op-sg-worker" value="external_mcp"> External MCP</label>
+                      </div>
+                    </div>
+                    <div class="op-check-group">
+                      <span class="op-check-label">Allowed Actions</span>
+                      <div class="op-check-row">
+                        <label class="op-check-item"><input type="checkbox" name="op-sg-action" value="orchestra_run_job" checked> orchestra_run_job</label>
+                        <label class="op-check-item"><input type="checkbox" name="op-sg-action" value="browser_relay_action" checked> browser_relay_action</label>
+                        <label class="op-check-item"><input type="checkbox" name="op-sg-action" value="external_mcp_call"> external_mcp_call</label>
+                      </div>
+                    </div>
+                    <button id="op-sg-issue-btn" type="submit" class="op-btn op-btn-primary">Issue Scoped Session Grant</button>
+                  </form>
+                  <div id="op-session-list" class="op-list">
+                    <span class="empty-hint">ไม่มี Scoped Session Grant ที่กำลังใช้งาน</span>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </section>
+
           <!-- Compact Collapsible Supervisor CLI Jobs Drawer -->
           <details id="supervisor-jobs-drawer" class="card-panel supervisor-drawer">
             <summary class="supervisor-drawer-summary" title="งาน Supervisor CLI จากฐานข้อมูล SQLite WAL (.runtime/state/orchestra.db)" data-tooltip="คลิกเพื่อกางดูงาน Supervisor CLI และผลตรวจรับ Gate">
@@ -471,7 +544,7 @@
               <div class="bundle-actions">
                 <span id="catalog-sync-meta" class="pill-tag">Auto Config</span>
                 <span class="pill-tag green">SQLite Persisted</span>
-                <button id="sync-models-header-btn" type="button" class="btn btn-primary btn-sm" title="ดึงรายชื่อโมเดลล่าสุดจาก Config และ WebUI CDP Tabs (Read-Only)">Sync Live Models</button>
+                <button id="sync-models-header-btn" type="button" class="btn btn-primary btn-sm" title="Sync configured model catalog; live discovery requires isolated operator approval">Sync Config Models</button>
                 <button id="refresh-catalog-btn" type="button" class="btn btn-ghost btn-sm">Refresh Catalog</button>
               </div>
             </div>
@@ -501,7 +574,7 @@
                     <div class="form-group">
                       <div class="label-row-between">
                         <label for="cat-role-model">Default Model (Filtered)</label>
-                        <button id="sync-role-models-btn" type="button" class="btn btn-ghost btn-sm" title="ดึงโมเดลล่าสุดของ Provider นี้จาก Config และ WebUI CDP Tab">Sync Live</button>
+                        <button id="sync-role-models-btn" type="button" class="btn btn-ghost btn-sm" title="Sync configured model catalog; live discovery requires isolated operator approval">Sync Config</button>
                       </div>
                       <select id="cat-role-model"></select>
                     </div>

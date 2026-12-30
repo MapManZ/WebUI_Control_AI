@@ -11,6 +11,7 @@ from pathlib import Path
 
 from src.orchestra.supervisor import Supervisor
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import auth, authenticated_request
 
 
 def _http_json(url: str, *, method: str = "GET", payload: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
@@ -34,6 +35,9 @@ def _http_json(url: str, *, method: str = "GET", payload: dict | None = None, he
 
 class TestBrainstormStudioAndContinuation(unittest.TestCase):
     """End-to-end API & UI verification for Brainstorm, Catalog CRUD, Context & Continuation."""
+
+    def _http_json(self, url, **kwargs):
+        return _http_json(url, headers={**auth(self.server), **kwargs.pop('headers', {})}, **kwargs)
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -59,7 +63,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         )
         self.server.start_background()
         self.base_url = f"http://127.0.0.1:{self.server.port}"
-        _, health = _http_json(f"{self.base_url}/api/health")
+        _, health = self._http_json(f"{self.base_url}/api/health")
         self.csrf_headers = {"X-Orchestra-CSRF": health["csrf_token"]}
 
     def tearDown(self) -> None:
@@ -67,14 +71,14 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_catalog_crud_persistence_and_argon_guard(self) -> None:
-        status, data = _http_json(f"{self.base_url}/api/catalog")
+        status, data = self._http_json(f"{self.base_url}/api/catalog")
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
         self.assertTrue(len(data["catalog"]["roles"]) >= 3)
         self.assertTrue(any(p["id"] == "deepseek" for p in data["catalog"]["providers"]))
 
         # Add custom Role, Provider, and Model
-        status, res = _http_json(
+        status, res = self._http_json(
             f"{self.base_url}/api/catalog",
             method="POST",
             headers=self.csrf_headers,
@@ -94,7 +98,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.assertTrue(any(r["id"] == "SEC_AUD" for r in res["catalog"]["roles"]))
 
         # Attempt to set allow_worker=True on an Argon model -> forced False
-        status, argon_res = _http_json(
+        status, argon_res = self._http_json(
             f"{self.base_url}/api/catalog",
             method="POST",
             headers=self.csrf_headers,
@@ -125,14 +129,14 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         )
         self.server.start_background()
         self.base_url = f"http://127.0.0.1:{self.server.port}"
-        _, health2 = _http_json(f"{self.base_url}/api/health")
+        _, health2 = self._http_json(f"{self.base_url}/api/health")
         self.csrf_headers = {"X-Orchestra-CSRF": health2["csrf_token"]}
 
-        _, persisted = _http_json(f"{self.base_url}/api/catalog")
+        _, persisted = self._http_json(f"{self.base_url}/api/catalog")
         self.assertTrue(any(r["id"] == "SEC_AUD" for r in persisted["catalog"]["roles"]))
 
         # Delete custom role via DELETE route
-        del_status, del_data = _http_json(
+        del_status, del_data = self._http_json(
             f"{self.base_url}/api/catalog/roles/SEC_AUD",
             method="DELETE",
             headers=self.csrf_headers,
@@ -141,7 +145,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.assertFalse(any(r["id"] == "SEC_AUD" for r in del_data["catalog"]["roles"]))
 
     def test_dynamic_multi_role_brainstorm_flexible_reply_and_strict_json(self) -> None:
-        status, job = _http_json(
+        status, job = self._http_json(
             f"{self.base_url}/api/jobs",
             method="POST",
             headers=self.csrf_headers,
@@ -170,7 +174,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.assertNotIn("sk-secret-1234567890abcdef", job["prompts"]["ARCH"])
 
         # Strict mode WITHOUT flexible rejects non-JSON text
-        bad_status, _ = _http_json(
+        bad_status, _ = self._http_json(
             f"{self.base_url}/api/jobs/{job['job_id']}/submit",
             method="POST",
             headers=self.csrf_headers,
@@ -185,7 +189,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
             "- เพิ่ม Team Preset สำหรับ Brainstorm 3-4 บทบาท\n"
             "3. **ข้อจำกัดและความเสี่ยง**: ต้องระวังไม่ให้ State ระหว่างแท็บสูญหาย\n"
         )
-        ok_status, sub_res = _http_json(
+        ok_status, sub_res = self._http_json(
             f"{self.base_url}/api/jobs/{job['job_id']}/submit",
             method="POST",
             headers=self.csrf_headers,
@@ -201,7 +205,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.assertIn("ARCH", updated_job["synthesis_prompt"])
 
         # Submit remaining 3 slots and update participants preserving ARCH's completed reply
-        edit_status, edited = _http_json(
+        edit_status, edited = self._http_json(
             f"{self.base_url}/api/jobs/{job['job_id']}/participants",
             method="POST",
             headers=self.csrf_headers,
@@ -221,7 +225,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
 
     def test_workspace_context_pathguard_and_job_continuation(self) -> None:
         # Valid file context read with secret redaction
-        ctx_st, ctx_data = _http_json(f"{self.base_url}/api/workspace/context?files=src/app.py&tree=1&git=0")
+        ctx_st, ctx_data = self._http_json(f"{self.base_url}/api/workspace/context?files=src/app.py&tree=1&git=0")
         self.assertEqual(ctx_st, 200)
         self.assertIn("src/app.py", ctx_data["available_files"])
         self.assertEqual(ctx_data["attached_files"][0]["path"], "src/app.py")
@@ -229,7 +233,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
 
         # PathGuard blocks traversal, .git, and .runtime
         for forbidden in ("../../etc/passwd", ".git/config", ".runtime/keys/secret.key"):
-            blk_st, _ = _http_json(f"{self.base_url}/api/workspace/context?files={forbidden}")
+            blk_st, _ = self._http_json(f"{self.base_url}/api/workspace/context?files={forbidden}")
             self.assertEqual(blk_st, 403, f"Expected 403 for {forbidden}")
 
         # Seed a genuine Supervisor CLI job in orchestra.db
@@ -257,13 +261,13 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
             sup.approve_contract("SUP-BROWNFIELD-001", "operator")
 
         # Supervisor detail endpoint includes redacted goal
-        sup_st, sup_job = _http_json(f"{self.base_url}/api/supervisor/jobs/SUP-BROWNFIELD-001")
+        sup_st, sup_job = self._http_json(f"{self.base_url}/api/supervisor/jobs/SUP-BROWNFIELD-001")
         self.assertEqual(sup_st, 200)
         self.assertIn("Refactor legacy parser module", sup_job["goal"])
         self.assertNotIn("sk-secret-999999999999999", sup_job["goal"])
 
         # Continue from Supervisor job -> Round 2 Brainstorm
-        cont_st, cont_job = _http_json(
+        cont_st, cont_job = self._http_json(
             f"{self.base_url}/api/jobs/SUP-BROWNFIELD-001/continue",
             method="POST",
             headers=self.csrf_headers,
@@ -282,7 +286,7 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.assertIn("src/app.py", prompt_b)
 
         # Continue from Relay Round 2 -> Round 3
-        r3_st, r3_job = _http_json(
+        r3_st, r3_job = self._http_json(
             f"{self.base_url}/api/jobs/{cont_job['job_id']}/continue",
             method="POST",
             headers=self.csrf_headers,
@@ -293,9 +297,9 @@ class TestBrainstormStudioAndContinuation(unittest.TestCase):
         self.assertEqual(r3_job["parent_job_id"], cont_job["job_id"])
 
     def test_ui_exposes_studio_human_summary_and_continuation_controls(self) -> None:
-        with urllib.request.urlopen(f"{self.base_url}/dashboard.html", timeout=5) as resp:
+        with urllib.request.urlopen(authenticated_request(f"{self.base_url}/dashboard.html", self.server), timeout=5) as resp:
             html = resp.read().decode("utf-8")
-        with urllib.request.urlopen(f"{self.base_url}/dashboard.js", timeout=5) as resp:
+        with urllib.request.urlopen(authenticated_request(f"{self.base_url}/dashboard.js", self.server), timeout=5) as resp:
             js = resp.read().decode("utf-8")
 
         for marker in (

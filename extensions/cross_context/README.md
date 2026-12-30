@@ -50,6 +50,24 @@ entry (does not replace existing entries):
 
     py -3.14 extensions/cross_context/make_proxy_config.py --actor chat.parent --target chat.child --register
 
+Registration explicitly approves the bundled, reviewed tool manifest. For an
+existing entry, repeat the original actor, target, name, and database options
+with `--approve-existing` instead of `--register`. It refuses if the existing
+launch configuration differs. Stop concurrent registry writers first.
+
+The operator-owned approval file is stored beside the local registry as
+`external.json.approvals.json`. An unapproved server is not discovered or
+executed by the proxy or agent-facing live probes. Any change to its effective
+launch configuration invalidates the grant. For other trusted MCP servers,
+review a JSON array of the expected tool contracts offline and use:
+
+    py -3.14 -m src.mcp.approve_external --name SERVER_NAME --manifest REVIEWED_TOOLS.json
+
+Do not approve a catalog merely because a model or remote server recommends it.
+The proxy advertises only reviewed contracts and validates the same subprocess's
+live catalog before forwarding the requested call. This is not executable
+integrity attestation or OS sandboxing.
+
 Use the existing Orchestra External MCP Proxy with external tool discovery
 enabled (tools/list params: discover_external=true). The tool names are
 cross_context__submit_task, cross_context__list_pending, cross_context__claim_task,

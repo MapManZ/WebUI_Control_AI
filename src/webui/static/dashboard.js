@@ -836,8 +836,8 @@ function renderCatalogSyncBanner(res, providerId = null) {
 async function syncLiveModels(providerId = null) {
   const headerBtn = document.getElementById("sync-models-header-btn");
   const roleBtn = document.getElementById("sync-role-models-btn");
-  const prevHeaderTxt = headerBtn ? headerBtn.textContent : "Sync Live Models";
-  const prevRoleTxt = roleBtn ? roleBtn.textContent : "Sync Live";
+  const prevHeaderTxt = headerBtn ? headerBtn.textContent : "Sync Config Models";
+  const prevRoleTxt = roleBtn ? roleBtn.textContent : "Sync Config";
   if (headerBtn) {
     headerBtn.disabled = true;
     headerBtn.textContent = "Syncing...";
@@ -847,7 +847,7 @@ async function syncLiveModels(providerId = null) {
     roleBtn.textContent = "Syncing...";
   }
   try {
-    const body = { include_cli_live: true, include_cdp: true, cdp_port: 9222 };
+    const body = { include_cli_live: false, include_cdp: false };
     if (providerId) body.provider = providerId;
     const res = await api("/api/catalog/models/sync", {
       method: "POST",
@@ -870,7 +870,7 @@ async function syncLiveModels(providerId = null) {
     if (authNeeded.length) {
       showToast(`Sync สำเร็จ (+${added}, อัปเดต ${updated}) · หมายเหตุ: ${authNeeded.join(", ")} ติดหน้า Login/Challenge (ข้ามอัตโนมัติ)`);
     } else if (res.discovery && !res.discovery.cdp_available) {
-      showToast(`อัปเดตจาก Config & Manifest แล้ว (+${added} ใหม่, อัปเดต ${updated}) — เปิด CDP port 9222 เพื่อดึง Live WebUI เพิ่ม`);
+      showToast(`Config/Manifest synced. Live discovery requires an isolated operator workflow.`);
     } else {
       showToast(`ซิงค์โมเดลล่าสุดสำเร็จ (+${added} ใหม่, อัปเดต ${updated} รายการ)!`);
     }
@@ -2851,9 +2851,266 @@ document.addEventListener("DOMContentLoaded", () => {
   loadRecentJobs();
   loadRegistry();
   loadSupervisorJobs(true);
+  initOperatorControlBar();
+  loadOperatorStatus();
   syncWorkflowModeUI();
 
   supervisorPollingTimer = setInterval(() => {
     loadSupervisorJobs(false);
+    loadOperatorStatus();
   }, 3000);
 });
+
+// ---------------------------------------------------------------------------
+// Phase 3: Operator Control Bar (1-Click DRAFT Approve, Scoped Session Grants, Emergency Stop)
+// ---------------------------------------------------------------------------
+function _freshNonce() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return "op_" + window.crypto.randomUUID().replace(/-/g, "");
+  }
+  return "op_" + Date.now().toString(16) + "_" + Math.random().toString(16).slice(2, 18);
+}
+
+function _setBtnState(btn, state, labelText) {
+  if (!btn) return;
+  if (state) {
+    btn.setAttribute("data-state", state);
+  } else {
+    btn.removeAttribute("data-state");
+  }
+  btn.disabled = state === "loading";
+  if (labelText !== undefined) btn.textContent = labelText;
+}
+
+function initOperatorControlBar() {
+  const refreshBtn = document.getElementById("op-refresh-btn");
+  const stopBtn = document.getElementById("op-emergency-stop-btn");
+  const resumeBtn = document.getElementById("op-resume-btn");
+  const sgForm = document.getElementById("op-session-grant-form");
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", async () => {
+      _setBtnState(refreshBtn, "loading", "Refreshing...");
+      try {
+        await loadOperatorStatus();
+        _setBtnState(refreshBtn, "success", "Refreshed");
+        setTimeout(() => _setBtnState(refreshBtn, "", "Refresh"), 900);
+      } catch (_) {
+        _setBtnState(refreshBtn, "error", "Retry");
+      }
+    });
+  }
+
+  if (stopBtn) {
+    stopBtn.addEventListener("click", async () => {
+      _setBtnState(stopBtn, "loading", "Stopping...");
+      try {
+        const res = await api("/api/operator/emergency-stop", {
+          method: "POST",
+          body: JSON.stringify({ reason: "dashboard_operator_emergency_stop" }),
+        });
+        if (res.fully_quiesced) {
+          showToast(`Emergency Stop active (Epoch #${res.epoch}): revoked ${res.revoked_session_grants} grants, quiesced.`);
+        } else {
+          showToast(`Emergency Stop active (Epoch #${res.epoch}): reconciliation required for active workers!`);
+        }
+        _setBtnState(stopBtn, "", "Emergency Stop");
+        await loadOperatorStatus();
+        await loadSupervisorJobs(false);
+      } catch (err) {
+        _setBtnState(stopBtn, "error", "Stop Failed");
+        showToast(`Emergency Stop failed: ${err.message}`);
+      }
+    });
+  }
+
+  if (resumeBtn) {
+    resumeBtn.addEventListener("click", async () => {
+      _setBtnState(resumeBtn, "loading", "Resuming...");
+      try {
+        const res = await api("/api/operator/resume", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        showToast(`Policy resumed at Epoch #${res.epoch} (previous grants remain revoked).`);
+        _setBtnState(resumeBtn, "", "Resume Policy");
+        await loadOperatorStatus();
+      } catch (err) {
+        _setBtnState(resumeBtn, "error", "Resume Failed");
+        showToast(`Resume failed: ${err.message}`);
+      }
+    });
+  }
+
+  if (sgForm) {
+    sgForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const submitBtn = document.getElementById("op-sg-issue-btn");
+      const duration = parseInt(document.getElementById("op-sg-duration")?.value || "900", 10);
+      const workers = Array.from(sgForm.querySelectorAll('input[name="op-sg-worker"]:checked')).map((i) => i.value);
+      const actions = Array.from(sgForm.querySelectorAll('input[name="op-sg-action"]:checked')).map((i) => i.value);
+      if (!workers.length || !actions.length) {
+        showToast("กรุณาเลือกอย่างน้อย 1 Worker และ 1 Action");
+        return;
+      }
+      _setBtnState(submitBtn, "loading", "Issuing...");
+      try {
+        const workspace = currentWorkingDirInfo?.working_directory || "";
+        const res = await api("/api/operator/session-grants", {
+          method: "POST",
+          body: JSON.stringify({ workspace, workers, actions, duration_seconds: duration }),
+        });
+        _setBtnState(submitBtn, "success", "Grant Issued");
+        showToast(`Issued Scoped Session Grant ${res.grant_id} (${Math.round(duration / 60)}m).`);
+        setTimeout(() => _setBtnState(submitBtn, "", "Issue Scoped Session Grant"), 1200);
+        await loadOperatorStatus();
+      } catch (err) {
+        _setBtnState(submitBtn, "error", "Issue Failed");
+        showToast(`Session grant failed: ${err.message}`);
+      }
+    });
+  }
+}
+
+async function loadOperatorStatus() {
+  try {
+    const data = await api("/api/operator/status");
+    renderOperatorStatus(data);
+  } catch (_) {
+    // Non-fatal if operator endpoint unavailable
+  }
+}
+
+function renderOperatorStatus(data) {
+  const bar = document.getElementById("operator-control-bar");
+  const statusPill = document.getElementById("op-status-pill");
+  const epochPill = document.getElementById("op-epoch-pill");
+  const draftPill = document.getElementById("op-draft-count-pill");
+  const sessionPill = document.getElementById("op-session-count-pill");
+  const resumeBtn = document.getElementById("op-resume-btn");
+  const reconBanner = document.getElementById("op-reconcile-banner");
+  const draftList = document.getElementById("op-draft-list");
+  const sessionList = document.getElementById("op-session-list");
+  if (!bar || !statusPill) return;
+
+  const stopped = Boolean(data.stopped);
+  const drafts = Array.isArray(data.draft_jobs) ? data.draft_jobs : [];
+  const grants = Array.isArray(data.active_session_grants) ? data.active_session_grants : [];
+  const reconJobs = Array.isArray(data.reconciliation_required_jobs) ? data.reconciliation_required_jobs : [];
+  const leasedJobs = Array.isArray(data.active_leased_jobs) ? data.active_leased_jobs : [];
+
+  bar.classList.toggle("is-stopped", stopped);
+  if (stopped) {
+    statusPill.textContent = data.fully_quiesced ? "STOPPED (QUIESCED)" : "STOPPED · RECONCILE REQUIRED";
+    statusPill.className = "pill-tag";
+  } else {
+    statusPill.textContent = "POLICY ACTIVE";
+    statusPill.className = "pill-tag green";
+  }
+  if (epochPill) epochPill.textContent = `Epoch #${data.epoch ?? 0}`;
+  if (draftPill) draftPill.textContent = `${drafts.length} DRAFT`;
+  if (sessionPill) sessionPill.textContent = `${grants.length} Session Grants`;
+  if (resumeBtn) resumeBtn.hidden = !stopped;
+
+  if (reconBanner) {
+    if (reconJobs.length > 0 || (stopped && leasedJobs.length > 0)) {
+      const parts = [];
+      if (reconJobs.length > 0) {
+        parts.push(`PAUSED_NEEDS_RECONCILIATION: ${reconJobs.map((j) => j.job_id).join(", ")} (ห้าม Requeue จนกว่าจะยืนยัน Process Cleanup)`);
+      }
+      if (stopped && leasedJobs.length > 0) {
+        parts.push(`Active Leased Jobs pending cleanup: ${leasedJobs.map((j) => j.job_id).join(", ")}`);
+      }
+      reconBanner.textContent = parts.join(" | ");
+      reconBanner.hidden = false;
+    } else {
+      reconBanner.hidden = true;
+      reconBanner.textContent = "";
+    }
+  }
+
+  if (draftList) {
+    draftList.textContent = "";
+    if (!drafts.length) {
+      draftList.appendChild(el("span", "empty-hint", "ไม่มี DRAFT job ที่รออนุมัติ"));
+    } else {
+      for (const job of drafts) {
+        const card = el("div", "op-card");
+        const head = el("div", "op-card-head");
+        head.appendChild(el("strong", "", `${job.job_id} (${job.worker} · ${job.model})`));
+        const approveBtn = el("button", "op-btn op-btn-ok", "Approve DRAFT");
+        approveBtn.type = "button";
+        approveBtn.disabled = stopped;
+        approveBtn.addEventListener("click", async () => {
+          _setBtnState(approveBtn, "loading", "Approving...");
+          try {
+            const res = await api("/api/operator/approve-draft", {
+              method: "POST",
+              body: JSON.stringify({
+                job_id: job.job_id,
+                snapshot_hash: job.snapshot_hash,
+                approval_nonce: _freshNonce(),
+              }),
+            });
+            _setBtnState(approveBtn, "success", `Queued (${res.state})`);
+            showToast(`Approved ${job.job_id} -> ${res.state}`);
+            await loadOperatorStatus();
+            await loadSupervisorJobs(false);
+          } catch (err) {
+            _setBtnState(approveBtn, "error", "Denied");
+            showToast(`Approval denied: ${err.message}`);
+            await loadOperatorStatus();
+          }
+        });
+        head.appendChild(approveBtn);
+        card.appendChild(head);
+        card.appendChild(el("div", "op-card-meta", `Workspace: ${job.workspace || "-"}`));
+        card.appendChild(el("div", "op-card-task", `Task: ${job.task || "(no summary)"}`));
+        const perms = job.requested_permissions || {};
+        card.appendChild(
+          el(
+            "div",
+            "op-card-meta",
+            `Perms: cmds=[${(perms.allowed_commands || []).join(",")}] · net=${perms.network_policy || "default"} · snap=${String(job.snapshot_hash || "").slice(0, 12)}`
+          )
+        );
+        draftList.appendChild(card);
+      }
+    }
+  }
+
+  if (sessionList) {
+    sessionList.textContent = "";
+    if (!grants.length) {
+      sessionList.appendChild(el("span", "empty-hint", "ไม่มี Scoped Session Grant ที่กำลังใช้งาน"));
+    } else {
+      for (const g of grants) {
+        const card = el("div", "op-card");
+        const head = el("div", "op-card-head");
+        const mins = Math.ceil((g.remaining_seconds || 0) / 60);
+        head.appendChild(el("strong", "", `${g.grant_id} (${mins}m left)`));
+        const revBtn = el("button", "op-btn op-btn-danger", "Revoke Now");
+        revBtn.type = "button";
+        revBtn.addEventListener("click", async () => {
+          _setBtnState(revBtn, "loading", "Revoking...");
+          try {
+            await api("/api/operator/session-grants/revoke", {
+              method: "POST",
+              body: JSON.stringify({ grant_id: g.grant_id, reason: "dashboard_operator_revoke" }),
+            });
+            showToast(`Revoked session grant ${g.grant_id}`);
+            await loadOperatorStatus();
+          } catch (err) {
+            _setBtnState(revBtn, "error", "Failed");
+            showToast(`Revoke failed: ${err.message}`);
+          }
+        });
+        head.appendChild(revBtn);
+        card.appendChild(head);
+        card.appendChild(el("div", "op-card-meta", `Workspace: ${g.workspace_display}`));
+        card.appendChild(el("div", "op-card-meta", `Workers: ${(g.workers || []).join(", ")} | Actions: ${(g.actions || []).join(", ")}`));
+        sessionList.appendChild(card);
+      }
+    }
+  }
+}

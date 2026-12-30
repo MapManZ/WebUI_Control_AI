@@ -1,0 +1,1047 @@
+"""Real 3-Layer Integration Tests: Python Verifier <-> Real Node Relay <-> Real Extension JS.
+
+Spawns a single Node.js host running:
+  1. Real `src/workers/cdp_extension_relay.cjs` (`createRelayServer`) on a loopback port.
+  2. Real `src/webui/cdp_extension/background.js` + `src/webui/cdp_extension/browser_actions.js`
+     connected over an authenticated loopback WebSocket (`/__extension_bridge`,
+     `orchestra-cdp-v2`, `chrome-extension://<extId>`, `bridgeToken`) against a
+     controlled synthetic Chrome debugger/tab DOM harness.
+
+Driven end-to-end from Python (`OrchestraMCPServer`, `RelayContextLauncher`,
+`RelayRestoreVerifier`, `ContextContinuityManager`, `OperatorApprovalService`)
+with zero mocked HTTP relay or mocked extension handlers.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CC_DIR = REPO_ROOT / "extensions" / "cross_context"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(CC_DIR) not in sys.path:
+    sys.path.insert(0, str(CC_DIR))
+
+from cross_context_mcp import TOOLS as CROSS_CONTEXT_TOOLS
+from make_proxy_config import make_config
+
+from src.mcp.orchestra_mcp import OrchestraMCPServer
+from src.mcp.proxy_mcp import ExternalMCPProxy
+from src.orchestra.operator_approval import MIN_SESSION_TTL, OperatorApprovalService
+
+EXT_ID = "a" * 32
+BRIDGE_TOKEN = "b" * 44
+WORKER_TOKEN = "w" * 44
+SIGNING_KEY = "s" * 44
+
+# Node harness: runs REAL cdp_extension_relay.cjs + REAL background.js + REAL browser_actions.js
+# connected via real WebSocket bridge, plus a tiny local control endpoint ONLY to mutate
+# the synthetic Chrome tab DOM / trigger a synthetic tab reload during tests.
+_NODE_HARNESS = r"""
+const http = require('node:http');
+const net = require('node:net');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const repoRoot = process.argv[1];
+const extId = process.env.ORCHESTRA_CDP_EXTENSION_ID;
+const bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN;
+const workerToken = process.env.ORCHESTRA_CDP_WORKER_TOKEN;
+
+const { createRelayServer } = require(path.join(repoRoot, 'src', 'workers', 'cdp_extension_relay.cjs'));
+const extDir = path.join(repoRoot, 'src', 'webui', 'cdp_extension');
+const actions = require(path.join(extDir, 'browser_actions.js'));
+
+const ev = () => {
+  const fns = [];
+  return { addListener(f) { fns.push(f); }, emit(...a) { for (const f of fns) f(...a); } };
+};
+const dbgEvents = ev(), dbgDetach = ev(), tabRemoved = ev(), noop = { addListener() {} };
+
+let nextTabId = 100;
+const tabs = new Map();
+
+function emitContext(tabId, uniqueId) {
+  dbgEvents.emit({ tabId }, 'Runtime.executionContextCreated', {
+    context: { id: 1, uniqueId, auxData: { isDefault: true, frameId: 'main-frame' } },
+  });
+}
+
+function createFakeDom(tab) {
+  return {
+    querySelector(sel) {
+      if (String(sel).includes('password')) return null;
+      return { tagName: 'DIV', isContentEditable: true, disabled: false, readOnly: false };
+    },
+    querySelectorAll() { return []; },
+    body: {
+      get innerText() { return tab.bodyText; },
+      get textContent() { return tab.bodyText; },
+    },
+  };
+}
+
+const chrome = {
+  debugger: {
+    onEvent: dbgEvents,
+    onDetach: dbgDetach,
+    async attach({ tabId }) {
+      const t = tabs.get(tabId);
+      if (!t) throw new Error('No such tab ' + tabId);
+      t.attached = true;
+    },
+    async detach({ tabId }) {
+      const t = tabs.get(tabId);
+      if (t) t.attached = false;
+      dbgDetach.emit({ tabId });
+    },
+    async sendCommand({ tabId }, method, params) {
+      const t = tabs.get(tabId);
+      if (!t) throw new Error('No such tab ' + tabId);
+      if (method === 'Runtime.enable') {
+        emitContext(tabId, t.uniqueId);
+        return {};
+      }
+      if (method === 'Page.getFrameTree') {
+        return { frameTree: { frame: { id: 'main-frame', url: t.url, loaderId: t.loaderId } } };
+      }
+      if (method === 'Runtime.evaluate') {
+        if (params.uniqueContextId !== t.uniqueId) {
+          throw new Error('Stale uniqueContextId rejected by browser');
+        }
+        const evalCtx = vm.createContext({
+          location: { href: t.url },
+          document: createFakeDom(t),
+          String, Boolean, Array, Object, Number,
+        });
+        const val = vm.runInContext(params.expression, evalCtx);
+        return { result: { value: val } };
+      }
+      throw new Error('Unexpected debugger command: ' + method);
+    },
+  },
+  tabs: {
+    onRemoved: tabRemoved,
+    async query() {
+      return Array.from(tabs.values()).map((t) => ({ id: t.id, title: t.title, url: t.url, status: 'complete' }));
+    },
+    async create({ url }) {
+      const id = ++nextTabId;
+      const tab = {
+        id,
+        url,
+        title: 'Synthetic Tab ' + id,
+        status: 'complete',
+        loaderId: 'loader-' + id + '-1',
+        uniqueId: 'unique-' + id + '-1',
+        attached: false,
+        bodyText: '',
+      };
+      tabs.set(id, tab);
+      return { id, url, title: tab.title, status: 'complete' };
+    },
+    async get(tabId) {
+      const t = tabs.get(tabId);
+      if (!t) throw new Error('Tab not found ' + tabId);
+      return { id: t.id, url: t.url, title: t.title, status: 'complete' };
+    },
+  },
+  alarms: { create() {}, onAlarm: noop },
+  runtime: { onInstalled: noop, onStartup: noop },
+  storage: { local: { async get() { return {}; } }, onChanged: noop },
+};
+
+const bgCtx = vm.createContext({
+  chrome, URL, Date, setTimeout, clearTimeout,
+  OrchestraBrowserActions: actions,
+});
+vm.runInContext(fs.readFileSync(path.join(extDir, 'background.js'), 'utf8'), bgCtx);
+
+// Minimal RFC 6455 client framing over raw net.Socket to connect REAL bridge WebSocket
+function encodeClientFrame(text) {
+  const payload = Buffer.from(text, 'utf8');
+  const mask = crypto.randomBytes(4);
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(6);
+    header[0] = 0x81;
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else {
+    header = Buffer.alloc(8);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  }
+  const masked = Buffer.alloc(len);
+  for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([header, masked]);
+}
+
+function connectBridge(port) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+      const key = crypto.randomBytes(16).toString('base64');
+      sock.write(
+        'GET /__extension_bridge HTTP/1.1\r\n' +
+        `Host: 127.0.0.1:${port}\r\n` +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Origin: chrome-extension://${extId}\r\n` +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Protocol: orchestra-cdp-v2, auth.${bridgeToken}\r\n` +
+        'Sec-WebSocket-Version: 13\r\n\r\n'
+      );
+    });
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        const hdr = buf.subarray(0, idx).toString('utf8');
+        if (!hdr.startsWith('HTTP/1.1 101')) {
+          reject(new Error('Bridge upgrade rejected: ' + hdr));
+          return;
+        }
+        upgraded = true;
+        buf = buf.subarray(idx + 4);
+        resolve(sock);
+      }
+      while (upgraded && buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        }
+        if (buf.length < off + len) return;
+        const payload = buf.subarray(off, off + len);
+        buf = buf.subarray(off + len);
+        if (opcode === 0x1) {
+          const msg = JSON.parse(payload.toString('utf8'));
+          Promise.resolve(bgCtx.handleAction(msg.action, msg.payload || {}))
+            .then((data) => sock.write(encodeClientFrame(JSON.stringify({ reqId: msg.reqId, ok: true, data }))))
+            .catch((err) => sock.write(encodeClientFrame(JSON.stringify({ reqId: msg.reqId, ok: false, error: (err && err.message) || 'failed' }))));
+        }
+      }
+    });
+    sock.on('error', reject);
+  });
+}
+
+const relay = createRelayServer({ host: '127.0.0.1', port: 0, extensionId: extId, bridgeToken, workerToken });
+const ctrl = http.createServer((req, res) => {
+  const chunks = [];
+  req.on('data', (c) => chunks.push(c));
+  req.on('end', () => {
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    const t = tabs.get(Number(body.tab_id));
+    if (!t) { res.writeHead(404); res.end('{}'); return; }
+    if (req.url === '/set-dom') {
+      t.bodyText = String(body.text || '');
+    } else if (req.url === '/reload-tab') {
+      dbgEvents.emit({ tabId: t.id }, 'Runtime.executionContextsCleared', {});
+      t.loaderId = t.loaderId + '-reloaded';
+      t.uniqueId = t.uniqueId + '-reloaded';
+      emitContext(t.id, t.uniqueId);
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+});
+
+relay.listen(0, '127.0.0.1', async () => {
+  const relayPort = relay.address().port;
+  await connectBridge(relayPort);
+  ctrl.listen(0, '127.0.0.1', () => {
+    process.stdout.write(JSON.stringify({ relayPort, ctrlPort: ctrl.address().port }) + '\n');
+  });
+});
+"""
+
+
+class RelayRestoreRealIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.node = shutil.which("node")
+        if not self.node:
+            self.skipTest("Node.js unavailable")
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.workspace = REPO_ROOT.resolve()
+        self.runtime_root = self.root / "runtime"
+        self.hub_dir = self.runtime_root / "webui_hub"
+        self.external_cfg = self.runtime_root / "mcp_configs" / "external.json"
+        self.settings_db = self.runtime_root / "settings.db"
+        self.cc_db = self.runtime_root / "cross_context_tasks.sqlite3"
+
+        env = dict(os.environ)
+        env["ORCHESTRA_CDP_EXTENSION_ID"] = EXT_ID
+        env["ORCHESTRA_CDP_BRIDGE_TOKEN"] = BRIDGE_TOKEN
+        env["ORCHESTRA_CDP_WORKER_TOKEN"] = WORKER_TOKEN
+
+        self.proc = subprocess.Popen(
+            [self.node, "-e", _NODE_HARNESS, str(REPO_ROOT)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        self.addCleanup(self._stop_harness)
+        line = self.proc.stdout.readline()
+        if not line:
+            err = self.proc.stderr.read()
+            self.fail(f"Node relay+extension harness failed to start: {err}")
+        ports = json.loads(line)
+        self.relay_port = int(ports["relayPort"])
+        self.ctrl_port = int(ports["ctrlPort"])
+
+        proxy = ExternalMCPProxy(
+            config_path=self.external_cfg,
+            workspace_root=self.workspace,
+            default_cwd=str(self.workspace),
+            action_runtime=self.runtime_root,
+        )
+        cfg = make_config("context-a", ["context-b"], db_path=self.cc_db)
+        proxy.registry.register_server(cfg)
+        proxy.policy.approve(cfg["name"], CROSS_CONTEXT_TOOLS)
+
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "ORCHESTRA_MCP_ALLOW_ACTIVE_EXECUTION": "1",
+                "ORCHESTRA_ACTION_SIGNING_KEY": SIGNING_KEY,
+                "ORCHESTRA_CDP_WORKER_TOKEN": WORKER_TOKEN,
+                "ORCHESTRA_CDP_AUTH_PORT": str(self.relay_port),
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+        self.mcp = OrchestraMCPServer(
+            hub_store_dir=self.hub_dir,
+            workspace_root=self.workspace,
+            external_mcp_path=self.external_cfg,
+            settings_db_path=self.settings_db,
+        )
+        self.addCleanup(self.mcp.hub_store.close)
+        self.approval = OperatorApprovalService(
+            self.runtime_root,
+            repo_root=self.workspace,
+            signing_key=SIGNING_KEY,
+        )
+
+    def _stop_harness(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for s in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    def _ctrl_post(self, path: str, body: dict) -> None:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.ctrl_port}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+
+    def _call_mcp(self, tool_name: str, arguments: dict) -> dict:
+        resp = self.mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": f"int-{tool_name}",
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            }
+        )
+        result = resp["result"]
+        if result.get("isError"):
+            raise PermissionError(result["content"][0]["text"])
+        return json.loads(result["content"][0]["text"])
+
+    def _new_grant(self) -> dict:
+        return self.approval.issue_session_grant(
+            workspace=self.workspace,
+            workers=["external_mcp"],
+            actions=["external_mcp_call"],
+            duration_seconds=MIN_SESSION_TTL,
+            actor="operator",
+        )
+
+    def test_01_real_relay_version_auth_and_forged_binding_rejected(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/json/version", timeout=5) as resp:
+            ver = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(ver["extension_connected"])
+        self.assertTrue(ver["restore_verification_supported"])
+
+        # Unauthenticated POST /orchestra/verify-restore -> 403
+        req_unauth = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/verify-restore",
+            data=b"{}",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_unauth, timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+        # Authenticated POST with unknown/forged document_binding_id -> 403
+        req_forged = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/verify-restore",
+            data=json.dumps({
+                "tab_id": "101",
+                "expected_url": "https://claude.ai/new",
+                "expected_document_binding": "f" * 48,
+                "restore_challenge_nonce": "rc_fake",
+                "expected_handoff_sha256": "a" * 64,
+                "expected_task_snapshot_hash": "b" * 64,
+                "expected_evidence_hash": None,
+            }).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Orchestra-Worker-Token": WORKER_TOKEN,
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            urllib.request.urlopen(req_forged, timeout=5)
+        self.assertEqual(ctx2.exception.code, 403)
+        ctx2.exception.close()
+
+    def test_02_real_python_relay_extension_negative_and_positive_restore_lifecycle(self):
+        # Create Shared Task Contract
+        contract = self._call_mcp(
+            "orchestra_collab_create_task",
+            {
+                "source": {"context_id": "context-a", "provider": "chatgpt"},
+                "target": {"context_id": "context-b", "provider": "claude"},
+                "workspace": str(self.workspace),
+                "objective": "Real 3-layer relay restore integration test",
+                "acceptance_criteria": ["relay_verified == true"],
+                "worker": "external_mcp",
+                "allowed_actions": ["external_mcp_call"],
+            },
+        )["contract"]
+        tid = contract["task_id"]
+        grant_a = self._new_grant()
+
+        # Negative A: Launch real tab via real Relay + real background.js, DO NOT restore DOM -> MUST DENY
+        h_empty = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a",
+                "next_action": "Verify empty DOM fails closed",
+                "source_session_grant_id": grant_a["grant_id"],
+            },
+        )["handoff"]
+        launched_empty = self._call_mcp(
+            "orchestra_context_launch_target",
+            {
+                "handoff_id": h_empty["handoff_id"],
+                "target_context_id": "ctx-empty",
+                "target_provider": "claude",
+            },
+        )
+        self.assertEqual(len(launched_empty["launch_attestation"]["document_binding"]), 48)
+        with self.assertRaises(PermissionError):
+            self._call_mcp(
+                "orchestra_context_record_restore",
+                {
+                    "handoff_id": h_empty["handoff_id"],
+                    "target_context_id": "ctx-empty",
+                    "target_provider": "claude",
+                },
+            )
+        self._call_mcp("orchestra_context_abort_handoff", {"handoff_id": h_empty["handoff_id"], "reason": "empty_dom"})
+
+        # Negative B: Launch real tab, populate DOM, then RELOAD tab at same URL -> background.js bindDocument MUST REJECT
+        h_reload = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a",
+                "next_action": "Verify same-URL reload invalidates binding",
+                "source_session_grant_id": grant_a["grant_id"],
+            },
+        )["handoff"]
+        launched_reload = self._call_mcp(
+            "orchestra_context_launch_target",
+            {
+                "handoff_id": h_reload["handoff_id"],
+                "target_context_id": "ctx-reload",
+                "target_provider": "claude",
+            },
+        )
+        tab_reload = launched_reload["launch_attestation"]["tab_id"]
+        self._ctrl_post(
+            "/set-dom",
+            {
+                "tab_id": tab_reload,
+                "text": f"{launched_reload['restore_challenge_nonce']} {h_reload['handoff_sha256']} {contract['task']['snapshot_hash']}",
+            },
+        )
+        self._ctrl_post("/reload-tab", {"tab_id": tab_reload})
+        with self.assertRaises(PermissionError):
+            self._call_mcp(
+                "orchestra_context_record_restore",
+                {
+                    "handoff_id": h_reload["handoff_id"],
+                    "target_context_id": "ctx-reload",
+                    "target_provider": "claude",
+                },
+            )
+        self._call_mcp("orchestra_context_abort_handoff", {"handoff_id": h_reload["handoff_id"], "reason": "reloaded"})
+
+        # Positive E2E: Launch real tab -> restore markers into target DOM -> real Relay+Extension verifies -> atomic confirm!
+        h_ok = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a",
+                "next_action": "Continue task in real verified Claude tab",
+                "source_session_grant_id": grant_a["grant_id"],
+            },
+        )["handoff"]
+        launched_ok = self._call_mcp(
+            "orchestra_context_launch_target",
+            {
+                "handoff_id": h_ok["handoff_id"],
+                "target_context_id": "context-a2",
+                "target_provider": "claude",
+            },
+        )
+        tab_ok = launched_ok["launch_attestation"]["tab_id"]
+        self._ctrl_post(
+            "/set-dom",
+            {
+                "tab_id": tab_ok,
+                "text": (
+                    f"Handoff Restored: nonce={launched_ok['restore_challenge_nonce']} "
+                    f"handoff={h_ok['handoff_sha256']} snapshot={contract['task']['snapshot_hash']}"
+                ),
+            },
+        )
+        restored_ok = self._call_mcp(
+            "orchestra_context_record_restore",
+            {
+                "handoff_id": h_ok["handoff_id"],
+                "target_context_id": "context-a2",
+                "target_provider": "claude",
+            },
+        )
+        self.assertEqual(restored_ok["status"], "RESTORE_VERIFIED")
+        self.assertEqual(
+            restored_ok["restore_ack"]["document_binding"],
+            launched_ok["launch_attestation"]["document_binding"],
+        )
+
+        grant_a2 = self._new_grant()
+        confirmed = self._call_mcp(
+            "orchestra_context_confirm_handoff",
+            {
+                "handoff_id": h_ok["handoff_id"],
+                "target_context_id": "context-a2",
+                "target_provider": "claude",
+                "expected_handoff_sha256": h_ok["handoff_sha256"],
+                "verified_task_snapshot_hash": contract["task"]["snapshot_hash"],
+                "verified_evidence_hash": None,
+                "target_session_grant_id": grant_a2["grant_id"],
+                "restore_ack_hmac": restored_ok["restore_ack_hmac"],
+            },
+        )
+        self.assertEqual(confirmed["status"], "CONFIRMED")
+        self.assertEqual(confirmed["retired_context_id"], "context-a")
+        self.assertEqual(confirmed["active_context_id"], "context-a2")
+
+    def test_04_spa_one_way_transition_and_prosemirror_selectors(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node unavailable")
+        ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
+        driver = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ext = process.argv[1];
+const actions = require(path.join(ext, 'browser_actions.js'));
+
+// 1. Verify ChatGPT fallback ProseMirror contenteditable selector + scoped composer submit
+let clicks = 0;
+const sendBtn = {
+  click() { clicks++; },
+  getAttribute() { return null; },
+  closest(sel) { return sel === 'form' ? composerForm : null; },
+};
+const composerForm = {
+  id: 'chatgpt-composer',
+  contains(el) { return el === pm || el === sendBtn; },
+  querySelector(s) { return s === 'button#composer-submit-button' ? sendBtn : null; },
+};
+sendBtn.form = composerForm;
+const pm = {
+  tagName: 'DIV',
+  isContentEditable: true,
+  textContent: '',
+  innerText: '',
+  form: null,
+  closest(sel) { return sel === 'form' ? composerForm : null; },
+  focus() { doc.activeElement = this; },
+  dispatchEvent() {},
+};
+const doc = {
+  activeElement: null,
+  execCommand(_cmd, _ui, val) { pm.textContent = val; pm.innerText = val + '\n'; return true; },
+  querySelector(s) {
+    if (s === "div.ProseMirror[contenteditable='true']") return pm;
+    return null;
+  },
+  querySelectorAll() { return []; },
+};
+const domCtx = vm.createContext({
+  document: doc,
+  location: { href: 'https://chatgpt.com/' },
+  HTMLTextAreaElement: class {},
+  Event: class {},
+  InputEvent: class {},
+});
+const runDom = (name, args, url) => vm.runInContext(actions.build(name, args, url).params.expression, domCtx);
+assert.equal(runDom('snapshot', {}, 'https://chatgpt.com/').ready, true);
+assert.equal(runDom('prepare_composer', {}, 'https://chatgpt.com/'), true);
+assert.equal(runDom('write_prompt', { prompt: 'hello live e2e' }, 'https://chatgpt.com/'), true);
+assert.equal(runDom('submit_prompt', { prompt: 'hello live e2e' }, 'https://chatgpt.com/'), true);
+assert.equal(clicks, 1);
+
+// 2. Verify One-Way Same-Document SPA Transition in background.js
+const noop = { addListener() {} };
+const ev = () => { let fn; return { addListener(f) { fn = f; }, emit(...a) { fn(...a); } }; };
+const events = ev(), detach = ev(), removed = ev();
+let curUrl = 'https://chatgpt.com/';
+let loader = 'loader-spa-1', unique = 'unique-spa-1', attached = false;
+const source = { tabId: 42 };
+const emitCtx = () => events.emit(source, 'Runtime.executionContextCreated', {
+  context: { id: 1, uniqueId: unique, auxData: { isDefault: true, frameId: 'main' } }
+});
+const chrome = {
+  debugger: {
+    onEvent: events, onDetach: detach,
+    async attach() { attached = true; },
+    async detach() { attached = false; detach.emit(source); },
+    async sendCommand(_s, method, params) {
+      if (method === 'Runtime.enable') { emitCtx(); return {}; }
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', url: curUrl, loaderId: loader } } };
+      if (method === 'Runtime.evaluate') {
+        assert.equal(params.uniqueContextId, unique);
+        return { result: { value: { url: curUrl, ready: true } } };
+      }
+      throw Error('Unexpected ' + method);
+    }
+  },
+  tabs: { onRemoved: removed, async get() { return { id: 42, url: curUrl, status: 'complete' }; } },
+  alarms: { create() {}, onAlarm: noop },
+  runtime: { onInstalled: noop, onStartup: noop },
+};
+const bgCtx = vm.createContext({ chrome, URL, setTimeout, clearTimeout, OrchestraBrowserActions: actions });
+vm.runInContext(fs.readFileSync(path.join(ext, 'background.js'), 'utf8'), bgCtx);
+const bid = 'd'.repeat(48);
+const call = (expectedUrl) => bgCtx.handleAction('cdp_command', {
+  tabId: 42, expectedUrl, bindingId: bid, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+});
+(async () => {
+  // Initial bind at new-chat landing
+  await call('https://chatgpt.com/');
+  // SPA pushState -> /c/conv123456 with SAME frameId/loaderId/uniqueId MUST succeed and ratchet
+  curUrl = 'https://chatgpt.com/c/conv123456';
+  await call('https://chatgpt.com/');
+  await call('https://chatgpt.com/c/conv123456');
+  // Switching to a SECOND conversation /c/evil999999 MUST be DENIED even if caller passes /
+  curUrl = 'https://chatgpt.com/c/evil999999';
+  await assert.rejects(call('https://chatgpt.com/'), /document changed/);
+  // Gemini /app?utm=1 -> /app/gem123456 with SAME loader/unique MUST succeed, reload MUST fail
+  const bid2 = 'e'.repeat(48);
+  curUrl = 'https://gemini.google.com/app?utm_source=test';
+  await bgCtx.handleAction('cdp_command', {
+    tabId: 42, expectedUrl: curUrl, bindingId: bid2, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+  });
+  curUrl = 'https://gemini.google.com/app/gem123456';
+  await bgCtx.handleAction('cdp_command', {
+    tabId: 42, expectedUrl: 'https://gemini.google.com/app?utm_source=test', bindingId: bid2, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+  });
+  loader = 'loader-spa-2'; unique = 'unique-spa-2'; emitCtx();
+  await assert.rejects(bgCtx.handleAction('cdp_command', {
+    tabId: 42, expectedUrl: curUrl, bindingId: bid2, method: 'Orchestra.action', params: { name: 'snapshot', args: {} }
+  }), /document changed/);
+  console.log('SPA_AND_PROSEMIRROR_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("SPA_AND_PROSEMIRROR_OK", proc.stdout)
+
+    def test_05_p1_unrelated_form_submit_never_clicked_and_scoped_prosemirror_fallback(self) -> None:
+        """P1 adversarial regression: submit_prompt must NEVER click an unrelated form's submit button."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node unavailable")
+        ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
+        driver = r"""
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const vm = require('node:vm');
+const actions = require(path.join(process.argv[1], 'browser_actions.js'));
+
+// Case 1: Formless ChatGPT ProseMirror + unrelated <form><button type="submit"> (no KeyboardEvent)
+{
+  let unrelatedSubmitClicks = 0;
+  const unrelatedForm = { id: 'unrelated-billing-form' };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'hello world',
+    innerText: 'hello world',
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "form button[type='submit']" || s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'hello world' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, false, 'Must refuse clicking unrelated form submit button');
+  assert.equal(unrelatedSubmitClicks, 0, 'Unrelated form submit button must NEVER be clicked');
+}
+
+// Case 2: Formless ChatGPT ProseMirror + unrelated form WITH KeyboardEvent -> Enter fires on composer only
+{
+  let unrelatedSubmitClicks = 0;
+  let enterDispatched = 0;
+  const unrelatedForm = { id: 'unrelated-form' };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'prosemirror fallback',
+    innerText: 'prosemirror fallback',
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent(ev) { if (ev && ev.key === 'Enter') enterDispatched++; },
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  class FakeKeyboardEvent {
+    constructor(type, init) { this.type = type; Object.assign(this, init || {}); }
+  }
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+    KeyboardEvent: FakeKeyboardEvent,
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'prosemirror fallback' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, true);
+  assert.equal(unrelatedSubmitClicks, 0, 'Unrelated form submit must NEVER be clicked');
+  assert.equal(enterDispatched, 1, 'ProseMirror Enter fallback must dispatch on composer');
+}
+
+// Case 3: Composer inside its OWN <form> + unrelated <form> earlier in document -> clicks ONLY composer submit
+{
+  let unrelatedSubmitClicks = 0;
+  let composerSubmitClicks = 0;
+  const unrelatedForm = { id: 'other-form' };
+  const composerForm = {
+    id: 'composer-form',
+    contains(el) { return el === composerBtn || el === pm; },
+    querySelector(s) {
+      if (s.includes("button[type='submit']")) return composerBtn;
+      return null;
+    },
+  };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const composerBtn = {
+    form: composerForm,
+    closest(sel) { return sel === 'form' ? composerForm : null; },
+    click() { composerSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'scoped composer submit',
+    innerText: 'scoped composer submit',
+    closest(sel) { return sel === 'form' ? composerForm : null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'scoped composer submit' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, true);
+  assert.equal(composerSubmitClicks, 1, 'Composer form submit button must be clicked');
+  assert.equal(unrelatedSubmitClicks, 0, 'Unrelated form submit button must NEVER be clicked');
+}
+
+// Case 4: Gemini input-area-v2 scoped button.send-button + unrelated feedback form button
+{
+  let unrelatedSubmitClicks = 0;
+  let geminiClicks = 0;
+  const unrelatedForm = { id: 'feedback-form' };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const geminiBtn = {
+    closest() { return null; },
+    click() { geminiClicks++; },
+    getAttribute() { return null; },
+  };
+  const inputArea = {
+    contains(el) { return el === geminiBtn || el === ql; },
+    querySelector(s) { return s === 'button.send-button' ? geminiBtn : null; },
+  };
+  const ql = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'gemini live scoped',
+    innerText: 'gemini live scoped',
+    closest(sel) { return sel.includes('input-area-v2') ? inputArea : null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: ql,
+    querySelector(s) {
+      if (s === "div.ql-editor[contenteditable='true']") return ql;
+      if (s === "button[aria-label='Send message']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://gemini.google.com/app' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'gemini live scoped' }, 'https://gemini.google.com/app').params.expression,
+    ctx
+  );
+  assert.equal(res, true);
+  assert.equal(geminiClicks, 1);
+  assert.equal(unrelatedSubmitClicks, 0);
+}
+
+// Case 5: Residual P1 adversarial probe — form-less ProseMirror, NO composerRoot, unrelated NON-FORM button[data-testid='send-button']
+{
+  let unrelatedNonFormButtonClicks = 0;
+  const unrelatedBtn = {
+    form: null,
+    closest() { return null; },
+    click() { unrelatedNonFormButtonClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'no global fallback',
+    innerText: 'no global fallback',
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  // 5a: without KeyboardEvent -> must fail closed (false, 0 clicks)
+  const ctxNoKb = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const resNoKb = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'no global fallback' }, 'https://chatgpt.com/').params.expression,
+    ctxNoKb
+  );
+  assert.equal(resNoKb, false, 'Must fail closed when no composerForm/composerRoot exists');
+  assert.equal(unrelatedNonFormButtonClicks, 0, 'Unrelated non-form button must NEVER be clicked');
+
+  // 5b: with KeyboardEvent -> Enter fires on composer only, 0 clicks on unrelated non-form button
+  let enterDispatched = 0;
+  pm.dispatchEvent = (ev) => { if (ev && ev.key === 'Enter') enterDispatched++; };
+  class FakeKeyboardEvent {
+    constructor(type, init) { this.type = type; Object.assign(this, init || {}); }
+  }
+  const ctxKb = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+    KeyboardEvent: FakeKeyboardEvent,
+  });
+  const resKb = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'no global fallback' }, 'https://chatgpt.com/').params.expression,
+    ctxKb
+  );
+  assert.equal(resKb, true);
+  assert.equal(unrelatedNonFormButtonClicks, 0, 'Unrelated non-form button must NEVER be clicked even with KeyboardEvent');
+  assert.equal(enterDispatched, 1, 'ProseMirror Enter fallback must dispatch on composer');
+}
+
+// Case 6: Real-DOM form-less <textarea> (has closest) + NO composerRoot + unrelated non-form send button -> fail closed
+{
+  let unrelatedNonFormButtonClicks = 0;
+  const unrelatedBtn = {
+    form: null,
+    closest() { return null; },
+    click() { unrelatedNonFormButtonClicks++; },
+    getAttribute() { return null; },
+  };
+  const ta = {
+    tagName: 'TEXTAREA',
+    value: 'textarea no root',
+    form: null,
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: ta,
+    querySelector(s) {
+      if (s === '#prompt-textarea') return ta;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'textarea no root' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, false, 'Real-DOM textarea without composerForm/composerRoot must fail closed');
+  assert.equal(unrelatedNonFormButtonClicks, 0, 'Unrelated non-form button must NEVER be clicked');
+}
+
+console.log('P1_SCOPED_SUBMIT_OK');
+"""
+        proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("P1_SCOPED_SUBMIT_OK", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

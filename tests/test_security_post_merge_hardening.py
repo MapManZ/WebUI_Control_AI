@@ -32,12 +32,17 @@ from pathlib import Path
 from src.mcp.orchestra_mcp import MAX_STDIN_LINE_BYTES as ORCH_MAX_LINE, OrchestraMCPServer
 from src.mcp.proxy_mcp import MAX_STDIN_LINE_BYTES as PROXY_MAX_LINE, ExternalMCPProxy, probe_external_mcp
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import auth, authenticated_request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELAY_SCRIPT = REPO_ROOT / "src" / "workers" / "cdp_extension_relay.cjs"
 EXT_BG_JS = REPO_ROOT / "src" / "webui" / "cdp_extension" / "background.js"
 EXT_MANIFEST = REPO_ROOT / "src" / "webui" / "cdp_extension" / "manifest.json"
 DASHBOARD_JS = REPO_ROOT / "src" / "webui" / "static" / "dashboard.js"
+# Synthetic test credentials, never production values.
+EXTENSION_ID = "a" * 32
+BRIDGE_TOKEN = "b" * 43
+WORKER_TOKEN = "w" * 43
 
 
 def _unused_port() -> int:
@@ -70,6 +75,9 @@ class TestCDPRelayHardening(unittest.TestCase):
         cls.port = _unused_port()
         cls.proc = subprocess.Popen(
             [cls.node_bin, str(RELAY_SCRIPT), "--port", str(cls.port)],
+            env={**os.environ, "ORCHESTRA_CDP_EXTENSION_ID": EXTENSION_ID,
+                 "ORCHESTRA_CDP_BRIDGE_TOKEN": BRIDGE_TOKEN,
+                 "ORCHESTRA_CDP_WORKER_TOKEN": WORKER_TOKEN},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -128,7 +136,7 @@ class TestCDPRelayHardening(unittest.TestCase):
         resp_get_new = _raw_http_exchange(
             "127.0.0.1",
             self.port,
-            f"GET /json/new?https://chatgpt.com/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode(),
+            f"GET /json/new?https://chatgpt.com/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Orchestra-Worker-Token: {WORKER_TOKEN}\r\nConnection: close\r\n\r\n".encode(),
         )
         self.assertTrue(resp_get_new.startswith("HTTP/1.1 405"), resp_get_new)
 
@@ -140,7 +148,7 @@ class TestCDPRelayHardening(unittest.TestCase):
         )
         self.assertTrue(resp_sfs.startswith("HTTP/1.1 403"), resp_sfs)
 
-    def _ws_handshake(self, path: str, *, host: str | None = None, origin: str | None = None) -> str:
+    def _ws_handshake(self, path: str, *, host: str | None = None, origin: str | None = None, token: str | None = None) -> str:
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
         lines = [
             f"GET {path} HTTP/1.1",
@@ -152,6 +160,8 @@ class TestCDPRelayHardening(unittest.TestCase):
         ]
         if origin is not None:
             lines.append(f"Origin: {origin}")
+        if token is not None:
+            lines.append(f"Sec-WebSocket-Protocol: orchestra-cdp-v2, auth.{token}")
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         with socket.create_connection(("127.0.0.1", self.port), timeout=3.0) as sock:
             sock.sendall(payload)
@@ -166,12 +176,12 @@ class TestCDPRelayHardening(unittest.TestCase):
     def test_ws_cswsh_origins_rejected_and_valid_bridge_allowed(self) -> None:
         # /devtools/page/* must reject Origin: null, evil origin, AND even localhost browser origins
         for bad_origin in ("null", "https://evil.example", "http://127.0.0.1:8765"):
-            hdrs = self._ws_handshake("/devtools/page/77", origin=bad_origin)
+            hdrs = self._ws_handshake("/devtools/page/77", origin=bad_origin, token=WORKER_TOKEN)
             self.assertTrue(hdrs.startswith("HTTP/1.1 403"), f"origin={bad_origin} got {hdrs!r}")
 
         # /__extension_bridge must reject Origin: null and https:// origins
         for bad_origin in ("null", "https://evil.example", "http://127.0.0.1:8765"):
-            hdrs = self._ws_handshake("/__extension_bridge", origin=bad_origin)
+            hdrs = self._ws_handshake("/__extension_bridge", origin=bad_origin, token=BRIDGE_TOKEN)
             self.assertTrue(hdrs.startswith("HTTP/1.1 403"), f"bridge origin={bad_origin} got {hdrs!r}")
 
         # DNS rebinding Host on WS upgrade must fail
@@ -183,12 +193,43 @@ class TestCDPRelayHardening(unittest.TestCase):
         self.assertTrue(hdrs_404.startswith("HTTP/1.1 404"), hdrs_404)
 
         # Valid extension origin on /__extension_bridge succeeds
-        hdrs_ext = self._ws_handshake("/__extension_bridge", origin="chrome-extension://abcdefghijklmnop")
+        hdrs_ext = self._ws_handshake("/__extension_bridge", origin="chrome-extension://" + EXTENSION_ID, token=BRIDGE_TOKEN)
         self.assertTrue(hdrs_ext.startswith("HTTP/1.1 101"), hdrs_ext)
 
         # Non-browser worker connection (no Origin) on /devtools/page/* succeeds
-        hdrs_worker = self._ws_handshake("/devtools/page/77")
+        hdrs_worker = self._ws_handshake("/devtools/page/77", token=WORKER_TOKEN)
         self.assertTrue(hdrs_worker.startswith("HTTP/1.1 101"), hdrs_worker)
+
+
+    def test_relay_rejects_unprovisioned_credentials(self) -> None:
+        env = dict(os.environ)
+        for key in ("ORCHESTRA_CDP_EXTENSION_ID", "ORCHESTRA_CDP_BRIDGE_TOKEN", "ORCHESTRA_CDP_WORKER_TOKEN"):
+            env.pop(key, None)
+        res = subprocess.run([self.node_bin, str(RELAY_SCRIPT), "--port", str(_unused_port())],
+                             env=env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("requires extension ID", res.stderr)
+
+    def test_distinct_worker_and_bridge_roles(self) -> None:
+        for token in (None, BRIDGE_TOKEN, "x"*43):
+            lines = [f"GET /json/list HTTP/1.1", f"Host: 127.0.0.1:{self.port}", "Connection: close"]
+            if token is not None:
+                lines.append(f"X-Orchestra-Worker-Token: {token}")
+            response = _raw_http_exchange("127.0.0.1", self.port, ("\r\n".join(lines) + "\r\n\r\n").encode())
+            self.assertTrue(response.startswith("HTTP/1.1 403"))
+            self.assertTrue(self._ws_handshake("/devtools/page/77", token=token).startswith("HTTP/1.1 403"))
+        for token in (None, WORKER_TOKEN, "x"*43):
+            self.assertTrue(self._ws_handshake("/__extension_bridge", origin="chrome-extension://"+EXTENSION_ID,
+                                              token=token).startswith("HTTP/1.1 403"))
+        self.assertTrue(self._ws_handshake("/__extension_bridge", origin="chrome-extension://"+"c"*32,
+                                          token=BRIDGE_TOKEN).startswith("HTTP/1.1 403"))
+        self.assertTrue(self._ws_handshake("/__extension_bridge", token=BRIDGE_TOKEN).startswith("HTTP/1.1 403"))
+        response = _raw_http_exchange("127.0.0.1", self.port, (
+            f"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            f"X-Orchestra-Worker-Token: {WORKER_TOKEN}\r\nConnection: close\r\n\r\n").encode())
+        self.assertTrue(response.startswith("HTTP/1.1 200"))
+        self.assertNotIn(WORKER_TOKEN, response)
+        self.assertNotIn(BRIDGE_TOKEN, response)
 
 
 class TestMV3ExtensionHardening(unittest.TestCase):
@@ -219,6 +260,7 @@ const tabsData = [
 
 const createdTabs = new Map();
 const attached = [];
+let debuggerEvent;
 const sandbox = {{
   URL, Set, Number, String, Boolean, Error, Promise, Math, Date, JSON, console,
   setTimeout, clearTimeout,
@@ -226,8 +268,17 @@ const sandbox = {{
   chrome: {{
     debugger: {{
       onDetach: {{ addListener: () => {{}} }},
+      onEvent: {{ addListener: (fn) => {{ debuggerEvent=fn; }} }},
       attach: async (target) => {{ attached.push(target.tabId); }},
-      sendCommand: async (_target, method) => ({{ okMethod: method }})
+      sendCommand: async (target, method, params) => {{
+        if (method === "Runtime.enable") {{
+          debuggerEvent(target,"Runtime.executionContextCreated",{{context:{{id:1, uniqueId:"ctx-fixture",auxData:{{isDefault:true,frameId:"main"}}}}}});
+          return {{}};
+        }}
+        if (method === "Page.getFrameTree") return {{frameTree:{{frame:{{id:"main",url:tabsData[0].url,loaderId:"loader-fixture"}}}}}};
+        assert.equal(params.uniqueContextId,"ctx-fixture");
+        return {{okMethod:method}};
+      }}
     }},
     tabs: {{
       onRemoved: {{ addListener: () => {{}} }},
@@ -253,6 +304,7 @@ const sandbox = {{
   }}
 }};
 
+vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS.with_name("browser_actions.js")))}, "utf8"), sandbox);
 vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS))}, "utf8"), sandbox);
 
 (async () => {{
@@ -264,26 +316,22 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(EXT_BG_JS))}, "utf8"), sandbo
   const opened = await sandbox.handleAction("open_tab", {{ url: "https://chatgpt.com/" }});
   assert.equal(opened.id, "99");
 
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 20, method: "Runtime.evaluate", params: {{ expression: "1+1" }} }}),
-    /Blocked tab origin/
-  );
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 30, method: "Runtime.evaluate", params: {{ expression: "1+1" }} }}),
-    /Blocked tab origin/
-  );
+  for (const tabId of [20, 30]) {{
+    await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId, method: "Orchestra.action", params: {{name: "snapshot", args: {{}}}} }}), /Blocked tab origin/);
+  }}
   assert.deepEqual(attached, []);
-
+  for (const method of ["Runtime.evaluate","Network.getAllCookies","Page.navigate","Input.insertText"]) {{
+    await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method, params: {{}} }}), /Blocked CDP method/);
+  }}
   await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 10, method: "Network.getAllCookies", params: {{}} }}),
-    /Blocked CDP method/
+    () => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/different", method: "Orchestra.action", params: {{name: "snapshot",args: {{}}}} }}),
+    /target binding/
   );
-  await assert.rejects(
-    () => sandbox.handleAction("cdp_command", {{ tabId: 10, method: "Page.navigate", params: {{ url: "https://evil.example" }} }}),
-    /Blocked CDP method/
-  );
-
-  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, method: "Runtime.evaluate", params: {{ expression: "1+1" }} }});
+  for (const params of [{{name: "snapshot",args: {{selector: "input"}}}}, {{name: "unknown", args: {{}}}}]) {{
+    await assert.rejects(() => sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", method: "Orchestra.action", params }}), /restricted/);
+  }}
+  assert.deepEqual(attached, []);
+  const okRes = await sandbox.handleAction("cdp_command", {{ tabId: 10, expectedUrl: "https://chatgpt.com/c/123", bindingId: "a".repeat(48), method: "Orchestra.action", params: {{name:"snapshot",args:{{}}}} }});
   assert.equal(okRes.result.okMethod, "Runtime.evaluate");
   console.log("EXTENSION_SANDBOX_OK");
 }})().catch((err) => {{
@@ -313,7 +361,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
             srv.start_background()
             try:
                 base = f"http://127.0.0.1:{srv.port}"
-                with urllib.request.urlopen(f"{base}/", timeout=3.0) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/", srv), timeout=3.0) as r:
                     html = r.read().decode("utf-8")
                     hdrs = {k.lower(): v for k, v in r.headers.items()}
                 self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
@@ -330,13 +378,13 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                 self.assertNotIn("{{CSP_NONCE}}", html)
                 self.assertNotIn("{{CSRF_TOKEN}}", html)
 
-                with urllib.request.urlopen(f"{base}/api/health", timeout=3.0) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/health", srv), timeout=3.0) as r:
                     h_hdrs = {k.lower(): v for k, v in r.headers.items()}
                 self.assertEqual(h_hdrs.get("cache-control"), "no-store")
                 self.assertEqual(h_hdrs.get("x-content-type-options"), "nosniff")
                 self.assertEqual(h_hdrs.get("x-frame-options"), "DENY")
 
-                with urllib.request.urlopen(f"{base}/api/mcp/external", timeout=3.0) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/mcp/external", srv), timeout=3.0) as r:
                     ext_data = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(ext_data["config_path"], "external.json")
 
@@ -346,6 +394,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                         data=json.dumps({"name": "filesystem", "timeout": bad_timeout}).encode("utf-8"),
                         headers={
                             "Content-Type": "application/json",
+                            **auth(srv),
                             "X-Orchestra-CSRF": srv.csrf_token,
                         },
                         method="POST",
@@ -502,7 +551,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                 req_no_csrf = urllib.request.Request(
                     f"{base}/api/catalog/models/sync",
                     data=json.dumps({"include_cdp": False}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers={**auth(srv), "Content-Type": "application/json"},
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_csrf:
@@ -514,7 +563,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                     req_bad_port = urllib.request.Request(
                         f"{base}/api/catalog/models/sync",
                         data=json.dumps({"include_cdp": True, "cdp_port": bad_port}).encode("utf-8"),
-                        headers={
+                        headers={**auth(srv),
                             "Content-Type": "application/json",
                             "X-Orchestra-CSRF": srv.csrf_token,
                         },
@@ -532,7 +581,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
                         "section": "models",
                         "entry": {"id": "bad/../id", "name": "Bad", "provider": "chatgpt"},
                     }).encode("utf-8"),
-                    headers={
+                    headers={**auth(srv),
                         "Content-Type": "application/json",
                         "X-Orchestra-CSRF": srv.csrf_token,
                     },
@@ -544,7 +593,7 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
 
                 req_del_trav = urllib.request.Request(
                     f"{base}/api/catalog/models/bad..id",
-                    headers={"X-Orchestra-CSRF": srv.csrf_token},
+                    headers={**auth(srv), "X-Orchestra-CSRF": srv.csrf_token},
                     method="DELETE",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_del:
@@ -553,20 +602,20 @@ class TestDashboardAndMCPHardening(unittest.TestCase):
 
                 # S3: GET /api/catalog/models/discover must ignore include_cli_live and validate provider
                 with mock.patch("src.workers.webui_cdp_worker._discover_live_cli_models") as mock_cli_probe:
-                    with urllib.request.urlopen(f"{base}/api/catalog/models/discover?include_cli_live=1", timeout=3.0) as r:
+                    with urllib.request.urlopen(authenticated_request(f"{base}/api/catalog/models/discover?include_cli_live=1", srv), timeout=3.0) as r:
                         disc = json.loads(r.read().decode("utf-8"))
                     self.assertFalse(disc.get("include_cli_live", False))
                     mock_cli_probe.assert_not_called()
 
                 for bad_prov in ("../etc", "bad$prov", "a" * 80):
                     with self.assertRaises(urllib.error.HTTPError) as ctx_dp:
-                        urllib.request.urlopen(f"{base}/api/catalog/models/discover?provider={bad_prov}", timeout=3.0)
+                        urllib.request.urlopen(authenticated_request(f"{base}/api/catalog/models/discover?provider={bad_prov}", srv), timeout=3.0)
                     self.assertEqual(ctx_dp.exception.code, 400)
 
                     req_sp = urllib.request.Request(
                         f"{base}/api/catalog/models/sync",
                         data=json.dumps({"include_cli_live": False, "include_cdp": False, "provider": bad_prov}).encode("utf-8"),
-                        headers={"Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                        headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
                         method="POST",
                     )
                     with self.assertRaises(urllib.error.HTTPError) as ctx_sp:

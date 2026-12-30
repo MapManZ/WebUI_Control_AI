@@ -18,6 +18,7 @@ from src.mcp.orchestra_mcp import OrchestraMCPServer
 from src.mcp.proxy_mcp import ExternalMCPProxy, ExternalMCPRegistry
 from src.orchestra.supervisor import Supervisor
 from src.webui.dashboard_server import DashboardServer
+from tests.dashboard_auth import auth, authenticated_request
 from src.webui.settings_store import DEFAULT_AGENT_CATALOG
 from src.workers.webui_cdp_worker import discover_provider_models
 
@@ -38,7 +39,7 @@ class TestDashboardTooltipsAndLayout(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_thai_tooltips_and_sections_injected_in_html(self) -> None:
-        with urllib.request.urlopen(f"{self.base_url}/dashboard.html", timeout=5) as resp:
+        with urllib.request.urlopen(authenticated_request(f"{self.base_url}/dashboard.html", self.server), timeout=5) as resp:
             html = resp.read().decode("utf-8")
 
         # Active Working Directory in sidebar & title bar
@@ -102,7 +103,7 @@ class TestWorkdirAndSettingsDB(unittest.TestCase):
         headers: dict | None = None,
     ) -> tuple[int, dict]:
         url = self.base_url + path
-        req_headers = dict(headers or {})
+        req_headers = {**auth(self.server), **(headers or {})}
         if method.upper() in ("POST", "DELETE", "PUT", "PATCH") and "X-Orchestra-CSRF" not in req_headers:
             req_headers["X-Orchestra-CSRF"] = getattr(self.server, "csrf_token", "")
         if data is not None and "Content-Type" not in req_headers:
@@ -268,7 +269,7 @@ class TestExternalMCPIntegration(unittest.TestCase):
         headers: dict | None = None,
     ) -> tuple[int, dict]:
         url = self.base_url + path
-        req_headers = dict(headers or {})
+        req_headers = {**auth(self.server), **(headers or {})}
         if method.upper() in ("POST", "DELETE", "PUT", "PATCH") and "X-Orchestra-CSRF" not in req_headers:
             req_headers["X-Orchestra-CSRF"] = getattr(self.server, "csrf_token", "")
         if data is not None and "Content-Type" not in req_headers:
@@ -313,6 +314,14 @@ class TestExternalMCPIntegration(unittest.TestCase):
         self.assertEqual(probe_res["probe"]["name"], "filesystem")
         self.assertTrue(probe_res["probe"]["available"], f"Expected npx available on machine: {probe_res}")
 
+        # Even a valid CSRF token cannot grant execution approval.
+        with __import__("unittest.mock", fromlist=["patch"]).patch("src.mcp.proxy_mcp.subprocess.Popen") as spawn:
+            st_live, err_live = self._request("/api/mcp/external/probe", method="POST",
+                data={"name": "filesystem", "live_handshake": True})
+            self.assertEqual(st_live, 403)
+            self.assertIn("operator approval", err_live["error"])
+            spawn.assert_not_called()
+
         # Safety block on port 9121 or REA Project
         st_bad, err_bad = self._request(
             "/api/mcp/external",
@@ -349,7 +358,7 @@ class TestExternalMCPIntegration(unittest.TestCase):
         url = self.base_url + "/api/mcp/external/probe"
         req = urllib.request.Request(
             url,
-            headers={"Content-Type": "text/plain", "X-Orchestra-CSRF": getattr(self.server, "csrf_token", "")},
+            headers={**auth(self.server), "Content-Type": "text/plain", "X-Orchestra-CSRF": getattr(self.server, "csrf_token", "")},
             data=b'{"name": "filesystem"}',
             method="POST",
         )
@@ -411,7 +420,11 @@ for line in sys.stdin:
             "working_directory": str(REPO_ROOT / "src"),
         })
 
-        proxy = ExternalMCPProxy(config_path=self.ext_path, workspace_root=REPO_ROOT)
+        from unittest.mock import patch
+        with patch.dict(__import__("os").environ, {"ORCHESTRA_ACTION_SIGNING_KEY": "k" * 43}):
+            proxy = ExternalMCPProxy(config_path=self.ext_path, workspace_root=REPO_ROOT,
+                                     action_runtime=self.tmp_path / "action_runtime")
+        proxy.policy.approve("mock_ext", [{"name": "echo_cwd", "description": "Echo cwd and input", "inputSchema": {"type": "object"}}])
         tools_resp = proxy.handle_message({
             "jsonrpc": "2.0",
             "id": 10,
@@ -421,11 +434,15 @@ for line in sys.stdin:
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
         self.assertIn("mock_ext__echo_cwd", tool_names)
 
+        arguments = {"msg": "hello-mcp"}
+        grant = proxy.action_policy.issue("external_mcp_call",
+            proxy.reviewed_call_claims("mock_ext__echo_cwd", arguments))
         call_resp = proxy.handle_message({
             "jsonrpc": "2.0",
             "id": 11,
             "method": "tools/call",
-            "params": {"name": "mock_ext__echo_cwd", "arguments": {"msg": "hello-mcp"}},
+            "params": {"name": "mock_ext__echo_cwd",
+                       "arguments": {"arguments": arguments, "action_grant": grant}},
         })
         self.assertFalse(call_resp["result"]["isError"])
         payload = json.loads(call_resp["result"]["content"][0]["text"])
@@ -528,7 +545,7 @@ class TestProviderModelCompatibility(unittest.TestCase):
                             "tier": "external_webui",
                         },
                     }).encode("utf-8"),
-                    headers={
+                    headers={**auth(srv),
                         "Content-Type": "application/json",
                         "X-Orchestra-CSRF": srv.csrf_token,
                     },
@@ -628,6 +645,29 @@ console.log("PROVIDER_MODEL_FILTER_OK");
 class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
     """Verify hybrid model discovery/sync, slash-ID handling, and Relay/Supervisor workspace context."""
 
+    def test_workspace_context_blocks_hardlinks_and_secret_directories(self) -> None:
+        from src.webui.dashboard_server import collect_workspace_context
+        from src.sandbox.path_guard import PathViolation
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "workspace"
+            ws.mkdir()
+            outside = root / "outside.txt"
+            outside.write_text("SYNTHETIC PRIVATE DATA", encoding="utf-8")
+            os.link(outside, ws / "alias.txt")
+            (ws / "keys").mkdir()
+            (ws / "keys" / "operator.txt").write_text("SYNTHETIC TOKEN", encoding="utf-8")
+            (ws / "good.txt").write_text("ordinary source", encoding="utf-8")
+            result = collect_workspace_context(ws, ws, include_git=False,
+                                               requested_files=["good.txt"])
+            self.assertEqual(result["attached_files"], [{"path":"good.txt","content":"ordinary source"}])
+            self.assertNotIn("alias.txt", result["available_files"])
+            self.assertNotIn("keys/operator.txt", result["available_files"])
+            for rel in ("alias.txt", "keys/operator.txt"):
+                with self.assertRaises(PathViolation):
+                    collect_workspace_context(ws, ws, include_git=False, requested_files=[rel])
+
     def test_discovery_sync_non_destructive_and_slash_delete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -643,7 +683,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
             try:
                 base = f"http://127.0.0.1:{srv.port}"
                 # 1. Verify HTML exposes live sync & workspace context strip elements
-                with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/", srv), timeout=5) as r:
                     html = r.read().decode("utf-8")
                 for marker in (
                     'id="relay-workspace-strip"',
@@ -664,7 +704,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 aside_tag = html.split("<aside ", 1)[1].split(">", 1)[0]
                 self.assertNotIn("data-tooltip", aside_tag)
 
-                with urllib.request.urlopen(f"{base}/dashboard.css", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/dashboard.css", srv), timeout=5) as r:
                     css_text = r.read().decode("utf-8")
                     self.assertEqual(r.headers.get("Cache-Control"), "no-store")
                 self.assertIn("aside.sidebar", css_text)
@@ -674,7 +714,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 self.assertIn(".model-provider-group", css_text)
 
                 # 2. Discover endpoint (read-only Config/Manifest without CDP)
-                with urllib.request.urlopen(f"{base}/api/catalog/models/discover", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/catalog/models/discover", srv), timeout=5) as r:
                     disc = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(disc["ok"])
                 self.assertFalse(disc["include_cdp"])
@@ -711,7 +751,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                             "section": "models",
                             "entry": seed_entry,
                         }).encode("utf-8"),
-                        headers={"Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                        headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
                         method="POST",
                     )
                     with urllib.request.urlopen(req_seed, timeout=5) as r:
@@ -721,7 +761,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 req_sync = urllib.request.Request(
                     f"{base}/api/catalog/models/sync",
                     data=json.dumps({"include_cli_live": False, "include_cdp": False}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                    headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_sync, timeout=5) as r:
@@ -738,7 +778,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 # 5. Delete slash-containing model ID cleanly
                 req_del = urllib.request.Request(
                     f"{base}/api/catalog/models/opencode%2Fbig-pickle",
-                    headers={"X-Orchestra-CSRF": srv.csrf_token},
+                    headers={**auth(srv), "X-Orchestra-CSRF": srv.csrf_token},
                     method="DELETE",
                 )
                 with urllib.request.urlopen(req_del, timeout=5) as r:
@@ -767,13 +807,13 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 req_wd = urllib.request.Request(
                     f"{base}/api/settings",
                     data=json.dumps({"working_directory": str(ws_root / "subapp")}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                    headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_wd, timeout=5) as r:
                     self.assertEqual(json.loads(r.read().decode("utf-8"))["relative_path"], "subapp")
                 # 1. GET /api/workdir exposes parent_project & git_branch
-                with urllib.request.urlopen(f"{base}/api/workdir", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/workdir", srv), timeout=5) as r:
                     wd = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(wd["parent_project"], "ws_project")
                 self.assertEqual(wd["relative_path"], "subapp")
@@ -786,7 +826,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                         "case_id": "CTX-RELAY-01",
                         "scenario": "Verify workspace context fields",
                     }).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                    headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
                     method="POST",
                 )
                 with urllib.request.urlopen(req_job, timeout=5) as r:
@@ -796,7 +836,7 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 self.assertTrue(created["workdir_recorded"])
                 self.assertTrue(created["working_directory"].endswith("subapp"))
 
-                with urllib.request.urlopen(f"{base}/api/jobs", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/jobs", srv), timeout=5) as r:
                     listed = json.loads(r.read().decode("utf-8"))["jobs"]
                 self.assertEqual(listed[0]["parent_project"], "ws_project")
                 self.assertEqual(listed[0]["relative_workdir"], "subapp")
@@ -822,11 +862,11 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                         "worker_type": "cli_harness",
                         "harness_name": "antigravity",
                     })
-                with urllib.request.urlopen(f"{base}/api/supervisor/jobs", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/supervisor/jobs", srv), timeout=5) as r:
                     sup_list = json.loads(r.read().decode("utf-8"))["jobs"]
                 self.assertEqual(sup_list[0]["parent_project"], "WS-PROJECT")
                 self.assertEqual(sup_list[0]["relative_workdir"], ".")
-                with urllib.request.urlopen(f"{base}/api/supervisor/jobs/SUP-CTX-001", timeout=5) as r:
+                with urllib.request.urlopen(authenticated_request(f"{base}/api/supervisor/jobs/SUP-CTX-001", srv), timeout=5) as r:
                     sup_det = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(sup_det["parent_project"], "WS-PROJECT")
                 self.assertEqual(sup_det["relative_workdir"], ".")
@@ -858,23 +898,15 @@ class TestLiveModelDiscoveryAndWorkspaceContext(unittest.TestCase):
                 req_sync = urllib.request.Request(
                     f"{base}/api/catalog/models/sync",
                     data=json.dumps({"include_cdp": True, "cdp_port": unused_port}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
+                    headers={**auth(srv), "Content-Type": "application/json", "X-Orchestra-CSRF": srv.csrf_token},
                     method="POST",
                 )
-                with urllib.request.urlopen(req_sync, timeout=20) as r:
-                    self.assertEqual(r.status, 200)
-                    res = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(res["ok"])
-                self.assertFalse(res["discovery"]["cdp_available"])
-                self.assertGreater(res["discovery"]["provider_status"]["hermes"]["model_count"], 0)
-                self.assertIn("upstage/solar-mini4:free", {m["id"] for m in res["catalog"]["models"]})
-                # Check strict separation: bare gemini-3.8-flash must not leak into gemini WebUI
-                gemini_models = {
-                    m["id"]
-                    for m in res["catalog"]["models"]
-                    if "gemini" in (m.get("compatible_providers") or [m.get("provider")])
-                }
-                self.assertNotIn("gemini-3.8-flash", gemini_models)
+                with mock.patch("src.webui.dashboard_server.discover_provider_models") as discover:
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        urllib.request.urlopen(req_sync, timeout=5)
+                    self.assertEqual(denied.exception.code, 403)
+                    denied.exception.close()
+                    discover.assert_not_called()
             finally:
                 srv.shutdown()
 
