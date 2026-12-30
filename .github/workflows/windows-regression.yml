@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-regression-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  group: windows-regression-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
