@@ -302,3 +302,35 @@ This addendum records a fresh GitHub metadata, discussion, branch-comparison, an
 5. Project Owner: decide merge order for WebUI documentation PRs #4, #6, #14, and #15. Their open/mergeable state is not authorization to merge.
 
 No merge, release, deployment, tunnel exposure, live provider acceptance, or production activation is authorized by this status addendum.
+
+
+## 13. Workstream F re-review and current branch evidence — 2026-12-30 12:00 UTC
+
+This addendum supersedes the PR #12 head and finding status in Section 12. It also records the current WebUI roadmap/runbook branch comparisons. It does not imply merge approval.
+
+### PR #12 — benchmark correction review
+
+- PR remains OPEN on AGY-owned branch `perf/taskstore-serialized-read-contention`.
+- Updated head: `e41730bf09e5405951d8966afefdf263ce5b18a5` (parent: `06386f063064efc15569f1cb6a981b23adb13302`), still stacked on PR #7 head `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd`.
+- WebUI re-inspected `benchmark_contention.py`, `test_benchmark_contention.py`, and the benchmark report at the updated exact head.
+- **Finding 1 — WAL sampling:** addressed. The benchmark holds an observer SQLite read snapshot during sustained writes, records sampled in-flight WAL growth separately from post-observer-close and post-checkpoint sizes, and the smoke test asserts non-zero WAL before checkpoint. The reported value is a sampled peak, not continuous filesystem tracing.
+- **Finding 2 — revocation classification:** addressed. Successful reads capture start, in-transaction linearization, and completion timestamps. Reads started or linearized after revocation completion are classified as leaks; pre-revocation-linearized reads returning later are separately tracked. A deterministic interleaving test checks that a reader blocked behind revocation is rejected with `enrollment_revoked`.
+- **Percentile convention:** nearest-rank is implemented, labeled, and covered by tests.
+- WebUI posted a technical re-review comment on PR #12 stating that the previous findings are addressed. GitHub rejected a formal APPROVE because the linked review account is also the PR author; therefore the recorded action is a **COMMENT review**, not a formal approval.
+- No tests or benchmarks were executed by WebUI. AGY's updated local report states 3/3 benchmark tests passed and the standard benchmark exited 0; these remain AGY-reported local evidence. No exact-head hosted CI or live-provider evidence was established.
+- No changes were made to PR #7 or any AGY-owned branch.
+
+### Current WebUI documentation branches
+
+- PR #14 roadmap branch: `docs/roadmap-status-refresh-20261230`, head `200981477f249d0cb9203517f92228781c6da56d`; compare against current `main`: **5 ahead / 0 behind**.
+- PR #15 CI runbook branch: `docs/ci-workflow-operations-20261230`, head `5832735875c0ff4a7b840225580a87630272dc1f`; compare against current `main`: **1 ahead / 0 behind**.
+- Both PRs remain OPEN in the latest PR metadata snapshot. Mergeability is not merge authorization.
+- Current `main` remains `a6550c7159b2ef61c42cd5a70ff38e7c13fbe24b` in the latest compare responses.
+- Issue #5 remains OPEN; no issue closure was performed.
+- PR #11 remains blocked on the separate PR #13 integration and a new exact-revision Core CI run. No new green Core result is claimed here.
+
+### Authority and evidence boundary
+
+- Source re-review is not a test run, hosted CI pass, provider acceptance, or production acceptance.
+- AGY local benchmark output is not relabeled as WebUI-executed evidence.
+- No merge, issue closure, release, deployment, tunnel exposure, live provider test, or production activation is authorized by this addendum.
