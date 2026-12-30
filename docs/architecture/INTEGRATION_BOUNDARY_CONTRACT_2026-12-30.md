@@ -106,6 +106,9 @@ The module documents and implements the following high-level sequence:
 
 ### Test seams
 
+- `tests/test_context_continuity.py`
+- `tests/test_relay_restore_integration.py`
+
 The exact test module set should be refreshed from the PR head before adding CI jobs. Existing integration coverage is referenced in PR #3's test evidence and must be treated as AGY-reported unless independently run by CI/Gatekeeper.
 
 ## 4. Cross Context Gateway
@@ -159,7 +162,7 @@ Reviewed ref: `feat/cross-context-pair-enrollment` at PR #7 head `c1a7a1c9c408cd
 - `extensions/cross_context/test_signed_http.py`
 - `tests/test_autonomous_collaboration_e2e.py`
 - `tests/test_context_continuity.py`
-- `tests/test_orchestra_proxy_bridge.py`
+- `extensions/cross_context/test_orchestra_proxy_bridge.py`
 
 Separate stdlib-only core from optional HTTP dependency tests. Live provider tests remain a separate gate.
 
@@ -192,7 +195,7 @@ Reviewed refs: `main` at `1c482c175474bd06453cd8c14bd6300f52bbdb65`.
 
 - `tests/test_external_tool_policy.py`
 - `tests/test_operator_approval_security.py`
-- `tests/test_orchestra_proxy_bridge.py`
+- `extensions/cross_context/test_orchestra_proxy_bridge.py`
 - `tests/test_autonomous_collaboration_e2e.py`
 
 ## 6. Interface matrix
