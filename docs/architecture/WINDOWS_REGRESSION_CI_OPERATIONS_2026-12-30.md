@@ -98,12 +98,13 @@ For every failure, retain the first failing assertion/traceback, the test ID, ex
 
 A rerun is appropriate only when the cause is plausibly transient infrastructure or after a code/workflow correction. Record why it was rerun and preserve both run IDs. A rerun of an unchanged deterministic failure is not a fix.
 
-### PR #13 dependency
+### PR #13 integration and Core preflight diagnostic
 
-PR #13 contains test-only baseline repairs for five failures observed in the earlier Core run. Its source review and AGY-reported local clean-archive results are distinct from GitHub Actions evidence. The next valid Core CI proof must test a revision that actually contains those fixes. Until that happens:
-- preserve the historical Core failure against its original SHA;
-- do not report PR #13's local 383/383 as a GitHub Actions pass;
-- after integration, rerun all three workflow lanes against the resulting exact revision and inspect fresh artifacts.
+PR #13's test-only repairs for the five earlier Core baseline failures were merged into `main` (merge commit `8e5ead775157060f2d4ce680c2f372ce0b18ff16`). Hosted Windows Regression run [52747989707](https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707) tested main SHA `29e87299c4d3e18a9388dc1fab300110d9b0175e` after that integration:
+- Core root suite: `Ran 385 tests`, `OK`; three documented machine-bound acceptance tests were explicitly skipped.
+- The workflow job completed successfully. The separate non-gating Doctor/preflight diagnostic later reported unavailable runner-local tools and a missing private REA workspace, including an informational `ONE OR MORE CHECKS FAILED` line. Do not reinterpret that diagnostic as a unittest failure or as a live-provider acceptance result.
+- Preserve the original five-failure history against its original SHA; do not rewrite historical evidence using the later green integrated run.
+- Any future claim must still cite its own exact tested SHA and raw job log.
 
 ## 5. Artifact and log handling
 
