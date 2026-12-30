@@ -122,6 +122,29 @@ def parse_sddl_dacl(sddl: str) -> tuple[str, list[dict[str, str]]]:
     return flags, aces
 
 
+def _accepted_owner_sddl_sids(owner_sid: str) -> set[str]:
+    """Return the exact SDDL principal tokens that represent ``owner_sid``.
+
+    Windows ``ConvertSecurityDescriptorToStringSecurityDescriptor`` (used by
+    ``icacls /save``) abbreviates well-known single-account SIDs — notably
+    ``S-1-5-21-<machine>-500`` as ``LA`` (Local Administrator, used by
+    GitHub Actions ``windows-latest`` ``runneradmin``). Non-500 users NEVER
+    accept ``LA``.
+    """
+    accepted = {owner_sid}
+    if owner_sid == "S-1-5-18":
+        accepted.add("SY")
+    elif owner_sid == "S-1-5-19":
+        accepted.add("LS")
+    elif owner_sid == "S-1-5-20":
+        accepted.add("NS")
+    elif owner_sid.startswith("S-1-5-21-") and owner_sid.endswith("-500"):
+        accepted.add("LA")
+    elif owner_sid.startswith("S-1-5-21-") and owner_sid.endswith("-501"):
+        accepted.add("LG")
+    return accepted
+
+
 def validate_owner_only_sddl(sddl: str, owner_sid: str) -> None:
     """Validate that an SDDL DACL is protected and grants access ONLY to ``owner_sid``."""
     if not _SID_RE.fullmatch(owner_sid):
@@ -134,12 +157,13 @@ def validate_owner_only_sddl(sddl: str, owner_sid: str) -> None:
     if not aces:
         raise SecretFileACLError("NTFS DACL has no ACE entries")
 
+    accepted_owner_sids = _accepted_owner_sddl_sids(owner_sid)
     owner_allow_count = 0
     for ace in aces:
         ace_type = ace["type"]
         ace_sid = ace["sid"]
         if ace_type in ("A", "OA"):
-            if ace_sid != owner_sid:
+            if ace_sid not in accepted_owner_sids:
                 raise SecretFileACLError(
                     f"NTFS DACL grants access to non-owner principal {ace_sid!r} (expected only {owner_sid!r})"
                 )

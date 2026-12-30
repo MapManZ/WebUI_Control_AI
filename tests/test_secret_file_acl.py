@@ -104,12 +104,21 @@ class SecretFileACLTests(unittest.TestCase):
         with self.assertRaisesRegex(SecretFileACLError, "not protected"):
             validate_owner_only_sddl(f"D:AI(A;;FA;;;{owner})", owner)
 
-        # Extra Allow ACE for Everyone (WD), Authenticated Users (AU), BUILTIN\Users (BU)
-        for bad_sid in ("WD", "AU", "BU", "S-1-5-32-545", "S-1-5-18"):
+        # Extra Allow ACE for Everyone (WD), Authenticated Users (AU), BUILTIN\Users (BU), LA (for non-500 user)
+        for bad_sid in ("WD", "AU", "BU", "BA", "LA", "S-1-5-32-545", "S-1-5-18"):
             with self.assertRaisesRegex(SecretFileACLError, "non-owner principal"):
                 validate_owner_only_sddl(
                     f"D:P(A;;FA;;;{owner})(A;;FR;;;{bad_sid})", owner
                 )
+
+        # RID-500 local administrator SID maps to Microsoft SDDL constant 'LA' (e.g. GitHub windows-latest)
+        admin_sid = "S-1-5-21-1326781838-1725453237-3268527573-500"
+        validate_owner_only_sddl("D:PAI(A;;FA;;;LA)", admin_sid)
+        with self.assertRaisesRegex(SecretFileACLError, "non-owner principal"):
+            validate_owner_only_sddl("D:PAI(A;;FA;;;LA)(A;;FR;;;BU)", admin_sid)
+        # Non-500 user must NEVER accept 'LA'
+        with self.assertRaisesRegex(SecretFileACLError, "non-owner principal"):
+            validate_owner_only_sddl("D:PAI(A;;FA;;;LA)", owner)
 
         # Missing DACL / empty ACEs / malformed ACE
         with self.assertRaises(SecretFileACLError):
