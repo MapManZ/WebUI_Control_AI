@@ -227,3 +227,34 @@ This addendum supersedes only the PR #11 head and workflow-selection details in 
 - PR #13 integration remains a dependency for the next Core regression proof. Do not claim Core CI green until a new run against a revision containing the PR #13 fixes succeeds.
 
 No merge, release, deployment, tunnel exposure, or production activation is authorized by this addendum.
+
+
+## 11. CI evidence and WebUI workstream refresh — 2026-12-30 11:43 UTC
+
+This addendum supersedes the PR #11 run-status statements in earlier snapshots where they conflict. It records a new exact-head Actions run and a new WebUI documentation workstream.
+
+### PR #11 — latest exact-head hosted CI
+
+- Current workflow head: `f8f611351957f1e77de0ce46c291059906fda8bc`.
+- Run: [52742376094](https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52742376094).
+- Cross Context stdlib: **SUCCESS**.
+- Cross Context HTTP + JWT/JWKS: **SUCCESS**.
+- Core Orchestra + Relay: **FAILURE — 5 failures / 383 tests**.
+- Core failures: `test_11_expired_or_fenced_lease_writer_rejection`, `test_fenced_lease_fails_g1`, `test_list_and_get_supervisor_job_isolated_and_live_db`, `test_run_job_cli_harness_nontrivial_qa_provenance_and_human_gate`, and `test_supervisor_api_live_and_isolated_redaction_and_errors`.
+- Core log artifact: [core-regression-log](https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52742376094/artifacts/18236907385).
+
+The five failures are the known baseline failures. PR #13's proposed test repairs are not present in the tested revision. The run is not a green overall CI result. The PR #11 description and discussion now record the exact-head result; the historical earlier failure remains tied to its original SHA.
+
+### PR #15 — WebUI CI operations runbook
+
+- PR: [#15](https://github.com/MapManZ/WebUI_Control_AI/pull/15).
+- Branch: `docs/ci-workflow-operations-20261230`.
+- Head: `5832735875c0ff4a7b840225580a87630272dc1f`.
+- Adds `docs/architecture/WINDOWS_REGRESSION_CI_OPERATIONS_2026-12-30.md`, covering exact-SHA evidence identity, per-lane review, skip semantics, failure triage, rerun policy, artifact handling, and separation of source review / CI / clean archive / provider acceptance / production gates.
+- Document was fetched back and inspected. Documentation-only; no runtime test claim.
+
+### Ownership and authority
+
+- No AGY-owned branch or implementation file was modified.
+- PR #13 remains a separate, unmerged dependency; its reported local results are not hosted CI evidence.
+- Project Owner authority over merge, release, deployment, tunnel exposure, provider access, and production activation is unchanged.
