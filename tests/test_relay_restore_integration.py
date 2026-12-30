@@ -121,6 +121,9 @@ const chrome = {
         if (params.uniqueContextId !== t.uniqueId) {
           throw new Error('Stale uniqueContextId rejected by browser');
         }
+        if (t.verifyDelayMs && t.verifyDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, t.verifyDelayMs));
+        }
         const evalCtx = vm.createContext({
           location: { href: t.url },
           document: createFakeDom(t),
@@ -156,6 +159,15 @@ const chrome = {
       const t = tabs.get(tabId);
       if (!t) throw new Error('Tab not found ' + tabId);
       return { id: t.id, url: t.url, title: t.title, status: 'complete' };
+    },
+    async remove(tabId) {
+      const t = tabs.get(tabId);
+      if (!t) throw new Error('Tab not found ' + tabId);
+      if (t.closeDelayMs && t.closeDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, t.closeDelayMs));
+      }
+      tabs.delete(tabId);
+      tabRemoved.emit(tabId);
     },
   },
   alarms: { create() {}, onAlarm: noop },
@@ -257,6 +269,10 @@ const ctrl = http.createServer((req, res) => {
     if (!t) { res.writeHead(404); res.end('{}'); return; }
     if (req.url === '/set-dom') {
       t.bodyText = String(body.text || '');
+    } else if (req.url === '/set-close-delay') {
+      t.closeDelayMs = Number(body.delay_ms || 0);
+    } else if (req.url === '/set-verify-delay') {
+      t.verifyDelayMs = Number(body.delay_ms || 0);
     } else if (req.url === '/reload-tab') {
       dbgEvents.emit({ tabId: t.id }, 'Runtime.executionContextsCleared', {});
       t.loaderId = t.loaderId + '-reloaded';
@@ -1041,6 +1057,392 @@ console.log('P1_SCOPED_SUBMIT_OK');
         proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("P1_SCOPED_SUBMIT_OK", proc.stdout)
+
+    def test_06_relay_tab_lifecycle_close_retired_only_after_confirm_and_deny_untracked(self) -> None:
+        """Auto-close retired tab strictly AFTER confirm; deny unauthenticated/untracked/replayed tab close."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/json/version", timeout=5) as resp:
+            ver = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(ver.get("tab_close_supported"))
+
+        # 1. Unauthenticated POST /orchestra/close-tab -> 403
+        req_unauth = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/close-tab",
+            data=json.dumps({"tab_id": "101", "expected_document_binding": "a" * 48}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx1:
+            urllib.request.urlopen(req_unauth, timeout=5)
+        self.assertEqual(ctx1.exception.code, 403)
+        ctx1.exception.close()
+
+        # 2. Authenticated POST with untracked/forged binding -> 403 (must NEVER close arbitrary tabs)
+        req_forged = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/close-tab",
+            data=json.dumps(
+                {
+                    "tab_id": "999",
+                    "expected_url": "https://chatgpt.com/",
+                    "expected_document_binding": "f" * 48,
+                }
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Orchestra-Worker-Token": WORKER_TOKEN,
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            urllib.request.urlopen(req_forged, timeout=5)
+        self.assertEqual(ctx2.exception.code, 403)
+        ctx2.exception.close()
+
+        def list_open_tab_ids() -> set[str]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}/json/list",
+                headers={"X-Orchestra-Worker-Token": WORKER_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return {str(t["id"]) for t in json.loads(r.read().decode("utf-8"))}
+
+        # 3. Hop 1: context-a -> context-a2 (Relay opens tab_a2)
+        contract = self._call_mcp(
+            "orchestra_collab_create_task",
+            {
+                "source": {"context_id": "context-a", "provider": "chatgpt"},
+                "target": {"context_id": "context-b", "provider": "gemini"},
+                "workspace": str(self.workspace),
+                "objective": "Tab lifecycle cleanup multi-hop test",
+                "acceptance_criteria": ["Retired relay tab closes only after confirm"],
+                "worker": "external_mcp",
+                "allowed_actions": ["external_mcp_call"],
+                "payload": {"hop": 1},
+            },
+        )["contract"]
+        tid = contract["task_id"]
+        snap = contract["task"]["snapshot_hash"]
+        grant_1 = self._new_grant()
+
+        h1 = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a",
+                "next_action": "Hop 1 to context-a2",
+                "source_session_grant_id": grant_1["grant_id"],
+            },
+        )["handoff"]
+        l1 = self._call_mcp(
+            "orchestra_context_launch_target",
+            {"handoff_id": h1["handoff_id"], "target_context_id": "context-a2", "target_provider": "gemini"},
+        )
+        tab_a2 = l1["launch_attestation"]["tab_id"]
+        bind_a2 = l1["launch_attestation"]["document_binding"]
+        self._ctrl_post(
+            "/set-dom",
+            {"tab_id": tab_a2, "text": f"{l1['restore_challenge_nonce']} {h1['handoff_sha256']} {snap}"},
+        )
+        r1 = self._call_mcp(
+            "orchestra_context_record_restore",
+            {"handoff_id": h1["handoff_id"], "target_context_id": "context-a2", "target_provider": "gemini"},
+        )
+        grant_2 = self._new_grant()
+        c1 = self._call_mcp(
+            "orchestra_context_confirm_handoff",
+            {
+                "handoff_id": h1["handoff_id"],
+                "target_context_id": "context-a2",
+                "target_provider": "gemini",
+                "expected_handoff_sha256": h1["handoff_sha256"],
+                "verified_task_snapshot_hash": snap,
+                "verified_evidence_hash": None,
+                "target_session_grant_id": grant_2["grant_id"],
+                "restore_ack_hmac": r1["restore_ack_hmac"],
+            },
+        )
+        self.assertEqual(c1["status"], "CONFIRMED")
+        self.assertIn(tab_a2, list_open_tab_ids())
+
+        # 4. Hop 2: context-a2 -> context-a3 with close_retired_tab=True
+        h2 = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a2",
+                "next_action": "Hop 2 to context-a3 and auto-close retired tab_a2",
+                "source_session_grant_id": grant_2["grant_id"],
+            },
+        )["handoff"]
+        l2 = self._call_mcp(
+            "orchestra_context_launch_target",
+            {"handoff_id": h2["handoff_id"], "target_context_id": "context-a3", "target_provider": "gemini"},
+        )
+        tab_a3 = l2["launch_attestation"]["tab_id"]
+        self._ctrl_post(
+            "/set-dom",
+            {"tab_id": tab_a3, "text": f"{l2['restore_challenge_nonce']} {h2['handoff_sha256']} {snap}"},
+        )
+        r2 = self._call_mcp(
+            "orchestra_context_record_restore",
+            {"handoff_id": h2["handoff_id"], "target_context_id": "context-a3", "target_provider": "gemini"},
+        )
+        # Before confirm, tab_a2 MUST still be open!
+        self.assertIn(tab_a2, list_open_tab_ids())
+        self.assertIn(tab_a3, list_open_tab_ids())
+
+        grant_3 = self._new_grant()
+        c2 = self._call_mcp(
+            "orchestra_context_confirm_handoff",
+            {
+                "handoff_id": h2["handoff_id"],
+                "target_context_id": "context-a3",
+                "target_provider": "gemini",
+                "expected_handoff_sha256": h2["handoff_sha256"],
+                "verified_task_snapshot_hash": snap,
+                "verified_evidence_hash": None,
+                "target_session_grant_id": grant_3["grant_id"],
+                "restore_ack_hmac": r2["restore_ack_hmac"],
+                "close_retired_tab": True,
+            },
+        )
+        self.assertEqual(c2["status"], "CONFIRMED")
+        self.assertTrue(c2["retired_tab_closed"], f"Expected tab_a2 auto-closed: {c2}")
+        self.assertEqual(c2["retired_tab_id"], tab_a2)
+        open_after = list_open_tab_ids()
+        self.assertNotIn(tab_a2, open_after, "Retired tab_a2 must be closed after confirm")
+        self.assertIn(tab_a3, open_after, "New active tab_a3 must remain open")
+
+        # 5. Replaying close-tab on already-closed tab_a2 must be denied (403)
+        req_replay = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/close-tab",
+            data=json.dumps(
+                {
+                    "tab_id": tab_a2,
+                    "expected_url": l1["launch_attestation"]["url"],
+                    "expected_document_binding": bind_a2,
+                }
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Orchestra-Worker-Token": WORKER_TOKEN,
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx3:
+            urllib.request.urlopen(req_replay, timeout=5)
+        self.assertEqual(ctx3.exception.code, 403)
+        ctx3.exception.close()
+
+    def test_07_close_tab_local_binding_and_toctou_page_owner_reservation(self) -> None:
+        """Prove Finding 1 (local documentBindings check) & Finding 2 (in-flight pageOwners TOCTOU guard)."""
+        import concurrent.futures
+        import time
+
+        def open_tab(url: str) -> dict:
+            encoded = urllib.parse.quote(url, safe="")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}/json/new?{encoded}",
+                method="PUT",
+                headers={"X-Orchestra-Worker-Token": WORKER_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        def list_open_tab_ids() -> set[str]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}/json/list",
+                headers={"X-Orchestra-Worker-Token": WORKER_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return {str(t["id"]) for t in json.loads(r.read().decode("utf-8"))}
+
+        def post_relay(path: str, payload: dict) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Orchestra-Worker-Token": WORKER_TOKEN,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                body = json.loads(exc.read().decode("utf-8"))
+                exc.close()
+                return code, body
+
+        # 1. Finding 1: Reloading tab invalidates local document binding -> close_tab MUST fail closed!
+        t_reloaded = open_tab("https://gemini.google.com/app")
+        tid_r = str(t_reloaded["id"])
+        bind_r = str(t_reloaded["document_binding_id"])
+        self._ctrl_post("/reload-tab", {"tab_id": tid_r})
+        code_r, body_r = post_relay(
+            "/orchestra/close-tab",
+            {"tab_id": tid_r, "expected_url": t_reloaded["url"], "expected_document_binding": bind_r},
+        )
+        self.assertEqual(code_r, 502, f"Reloaded tab must be refused by extension: {code_r} {body_r}")
+        self.assertFalse(body_r.get("closed"))
+        self.assertIn(tid_r, list_open_tab_ids(), "Reloaded tab must NOT be closed")
+
+        # 1b. Direct background.js unit check: missing, mismatched, and invalidated local documentBindings all rejected
+        node = shutil.which("node")
+        if node:
+            ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
+            driver = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ext = process.argv[1];
+const noop = { addListener() {} };
+const ev = () => { let fn; return { addListener(f) { fn = f; }, emit(...a) { if (fn) fn(...a); } }; };
+const dbgEvents = ev(), dbgDetach = ev(), tabRemoved = ev();
+let removedCount = 0;
+const tabUrl = 'https://gemini.google.com/app';
+const chrome = {
+  debugger: {
+    onEvent: dbgEvents,
+    onDetach: dbgDetach,
+    async attach() {},
+    async detach() {},
+    async sendCommand(_s, method) {
+      if (method === 'Runtime.enable') {
+        dbgEvents.emit({ tabId: 7 }, 'Runtime.executionContextCreated', {
+          context: { id: 1, uniqueId: 'u-7', auxData: { isDefault: true, frameId: 'f-7' } },
+        });
+        return {};
+      }
+      if (method === 'Page.getFrameTree') {
+        return { frameTree: { frame: { id: 'f-7', url: tabUrl, loaderId: 'l-7' } } };
+      }
+      return {};
+    },
+  },
+  tabs: {
+    onRemoved: tabRemoved,
+    async create({ url }) { return { id: 7, url, status: 'complete', title: 'Gemini' }; },
+    async get() { return { id: 7, url: tabUrl, status: 'complete', title: 'Gemini' }; },
+    async remove() { removedCount++; },
+  },
+  alarms: { create() {}, onAlarm: noop },
+  runtime: { onInstalled: noop, onStartup: noop },
+};
+const ctx = vm.createContext({ chrome, URL, setTimeout, clearTimeout, OrchestraBrowserActions: require(path.join(ext, 'browser_actions.js')) });
+vm.runInContext(fs.readFileSync(path.join(ext, 'background.js'), 'utf8'), ctx);
+(async () => {
+  // Case A: Missing local binding -> rejected
+  await assert.rejects(
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'a'.repeat(48), expectedUrl: tabUrl }),
+    /Local document binding missing, invalidated, or mismatched/
+  );
+  // Establish real local binding 'a'.repeat(48) via open_tab
+  const opened = await ctx.handleAction('open_tab', { url: tabUrl, bindingId: 'a'.repeat(48) });
+  assert.equal(opened.document_binding_id, 'a'.repeat(48));
+  // Case B: Mismatched local binding ('b'.repeat(48) != 'a'.repeat(48)) -> rejected
+  await assert.rejects(
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'b'.repeat(48), expectedUrl: tabUrl }),
+    /Local document binding missing, invalidated, or mismatched/
+  );
+  // Case C: Invalidated local binding (debugger detached) -> rejected even with original bindingId
+  dbgDetach.emit({ tabId: 7 });
+  await assert.rejects(
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'a'.repeat(48), expectedUrl: tabUrl }),
+    /Local document binding missing, invalidated, or mismatched/
+  );
+  assert.equal(removedCount, 0);
+  console.log('LOCAL_BINDING_CLOSE_CHECK_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+            proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("LOCAL_BINDING_CLOSE_CHECK_OK", proc.stdout)
+
+        # 2. Finding 2: Real concurrent TOCTOU race during in-flight close-tab -> pageOwners reserves tab (409)
+        t_race = open_tab("https://gemini.google.com/app")
+        tid_c = str(t_race["id"])
+        bind_c = str(t_race["document_binding_id"])
+        self._ctrl_post("/set-close-delay", {"tab_id": tid_c, "delay_ms": 250})
+
+        close_payload = {"tab_id": tid_c, "expected_url": t_race["url"], "expected_document_binding": bind_c}
+        verify_payload = {
+            "tab_id": tid_c,
+            "expected_url": t_race["url"],
+            "expected_document_binding": bind_c,
+            "restore_challenge_nonce": "rc_race_probe",
+            "expected_handoff_sha256": "a" * 64,
+            "expected_task_snapshot_hash": "b" * 64,
+            "expected_evidence_hash": None,
+        }
+
+        def delayed_racer(path: str, payload: dict) -> tuple[int, dict]:
+            time.sleep(0.06)
+            return post_relay(path, payload)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_primary = pool.submit(post_relay, "/orchestra/close-tab", close_payload)
+            f_dup_close = pool.submit(delayed_racer, "/orchestra/close-tab", close_payload)
+            f_verify = pool.submit(delayed_racer, "/orchestra/verify-restore", verify_payload)
+            res_primary = f_primary.result(timeout=10)
+            res_dup_close = f_dup_close.result(timeout=10)
+            res_verify = f_verify.result(timeout=10)
+
+        self.assertEqual(res_primary[0], 200, f"Primary close-tab failed: {res_primary}")
+        self.assertTrue(res_primary[1].get("closed"))
+        self.assertEqual(res_dup_close[0], 409, f"Concurrent close-tab must be blocked with 409: {res_dup_close}")
+        self.assertEqual(res_verify[0], 409, f"Concurrent verify-restore mid-close must be blocked with 409: {res_verify}")
+        self.assertNotIn(tid_c, list_open_tab_ids())
+
+        # 3. Reverse TOCTOU race: verify-restore starts FIRST -> concurrent close-tab & verify-restore MUST get 409
+        t_vfirst = open_tab("https://gemini.google.com/app")
+        tid_v = str(t_vfirst["id"])
+        bind_v = str(t_vfirst["document_binding_id"])
+        nonce_v = "rc_verify_first_race_nonce"
+        hsha_v = "c" * 64
+        snap_v = "d" * 64
+        self._ctrl_post("/set-dom", {"tab_id": tid_v, "text": f"{nonce_v} {hsha_v} {snap_v}"})
+        self._ctrl_post("/set-verify-delay", {"tab_id": tid_v, "delay_ms": 250})
+
+        verify_first_payload = {
+            "tab_id": tid_v,
+            "expected_url": t_vfirst["url"],
+            "expected_document_binding": bind_v,
+            "restore_challenge_nonce": nonce_v,
+            "expected_handoff_sha256": hsha_v,
+            "expected_task_snapshot_hash": snap_v,
+            "expected_evidence_hash": None,
+        }
+        close_after_payload = {
+            "tab_id": tid_v,
+            "expected_url": t_vfirst["url"],
+            "expected_document_binding": bind_v,
+        }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_v_primary = pool.submit(post_relay, "/orchestra/verify-restore", verify_first_payload)
+            f_c_mid = pool.submit(delayed_racer, "/orchestra/close-tab", close_after_payload)
+            f_v_dup = pool.submit(delayed_racer, "/orchestra/verify-restore", verify_first_payload)
+            res_v_primary = f_v_primary.result(timeout=10)
+            res_c_mid = f_c_mid.result(timeout=10)
+            res_v_dup = f_v_dup.result(timeout=10)
+
+        self.assertEqual(res_v_primary[0], 200, f"Primary verify-restore failed: {res_v_primary}")
+        self.assertTrue(res_v_primary[1].get("verified"))
+        self.assertEqual(res_c_mid[0], 409, f"Concurrent close-tab mid-verify must be blocked with 409: {res_c_mid}")
+        self.assertEqual(res_v_dup[0], 409, f"Concurrent verify-restore mid-verify must be blocked with 409: {res_v_dup}")
+        self.assertIn(tid_v, list_open_tab_ids(), "Tab must remain open after blocked mid-verify close")
+
+        # After verify-restore completes, owner reservation is released and close-tab succeeds cleanly
+        self._ctrl_post("/set-verify-delay", {"tab_id": tid_v, "delay_ms": 0})
+        code_post, body_post = post_relay("/orchestra/close-tab", close_after_payload)
+        self.assertEqual(code_post, 200, f"Close-tab after verify-restore should succeed: {code_post} {body_post}")
+        self.assertTrue(body_post.get("closed"))
+        self.assertNotIn(tid_v, list_open_tab_ids())
 
 
 if __name__ == "__main__":

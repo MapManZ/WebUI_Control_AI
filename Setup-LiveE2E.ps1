@@ -18,7 +18,9 @@ param(
     [string]$Action = "Init",
     [int]$RelayPort = 9222,
     [string]$ExtensionId = "",
-    [switch]$RotateKeys
+    [switch]$RotateKeys,
+    [switch]$Minimized,
+    [switch]$CleanSession
 )
 
 Set-StrictMode -Version Latest
@@ -238,15 +240,29 @@ switch ($Action) {
         if (-not (Test-Path $ProfileDir)) {
             throw "Dedicated profile does not exist yet. Run '.\Setup-LiveE2E.ps1 -Action Init' first."
         }
+        if ($CleanSession) {
+            # Clear stale restored tabs ONLY (never touches login cookies or Local Extension Settings)
+            $sessionsDir = Join-Path $ProfileDir "Default\Sessions"
+            if (Test-Path $sessionsDir) {
+                Get-ChildItem -Path $sessionsDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                Write-Host "Cleared stale session restore tabs in $sessionsDir (logins & extension settings preserved)." -ForegroundColor Yellow
+            }
+        }
         $browserExe = Find-ChromiumBrowser
         # Intentionally NO --remote-debugging-port (no unauthenticated native CDP exposed).
         $args = @(
             "--user-data-dir=$ProfileDir",
             "--no-first-run",
             "--no-default-browser-check",
-            "edge://extensions/"
+            "--restore-last-session=false"
         )
-        $proc = Start-Process -FilePath $browserExe -ArgumentList $args -PassThru
+        if ($Minimized) {
+            $args += "--start-minimized"
+        }
+        $args += "edge://extensions/"
+        $startParams = @{ FilePath = $browserExe; ArgumentList = $args; PassThru = $true }
+        if ($Minimized) { $startParams["WindowStyle"] = "Minimized" }
+        $proc = Start-Process @startParams
         Write-Host "Launched isolated browser (PID $($proc.Id)) using Dedicated Profile:" -ForegroundColor Green
         Write-Host "  Profile   : $ProfileDir"
         Write-Host "  Extension : $ExtensionDir"

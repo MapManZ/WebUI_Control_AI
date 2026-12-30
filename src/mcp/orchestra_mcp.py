@@ -34,6 +34,7 @@ from src.orchestra.context_continuity import (
     ContextContinuityManager,
     RelayContextLauncher,
     RelayRestoreVerifier,
+    RelayTabCloser,
 )
 from src.mcp.proxy_mcp import ExternalMCPProxy
 from src.qa.runner import redact
@@ -483,6 +484,8 @@ MCP_TOOLS = [
                 "verified_evidence_hash": {"type": ["string", "null"]},
                 "target_session_grant_id": {"type": "string"},
                 "restore_ack_hmac": {"type": "string"},
+                "close_retired_tab": {"type": "boolean"},
+                "relay_port": {"type": "integer"},
             },
             "required": [
                 "handoff_id",
@@ -1787,6 +1790,17 @@ class OrchestraMCPServer:
             )
 
         if name == "orchestra_context_confirm_handoff":
+            close_retired = args.get("close_retired_tab", False)
+            if type(close_retired) is not bool:
+                raise ValueError("close_retired_tab must be a boolean")
+            closer = None
+            if close_retired:
+                if not self._allow_active_execution:
+                    raise PermissionError("Active relay tab close disabled by operator launch policy")
+                relay_port = args.get("relay_port")
+                if relay_port is not None and type(relay_port) is not int:
+                    raise ValueError("relay_port must be an integer")
+                closer = RelayTabCloser(port=relay_port)
             mgr = ContextContinuityManager(self._resolve_sup_runtime(), signing_key=self._action_key)
             return mgr.confirm_handoff_restore(
                 handoff_id=str(args.get("handoff_id") or "").strip(),
@@ -1797,6 +1811,8 @@ class OrchestraMCPServer:
                 verified_evidence_hash=args.get("verified_evidence_hash"),
                 target_session_grant_id=str(args.get("target_session_grant_id") or "").strip(),
                 restore_ack_hmac=str(args.get("restore_ack_hmac") or "").strip(),
+                close_retired_tab=close_retired,
+                tab_closer_fn=closer,
             )
 
         if name == "orchestra_context_abort_handoff":
