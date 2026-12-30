@@ -11,7 +11,7 @@ The Windows Regression workflow has three independent runtime lanes:
 | Lane | Runtime | Required evidence |
 |---|---|---|
 | Core Orchestra + Relay | Windows, Python 3.14, Node 24 | Root regression suite; relay and browser lifecycle tests must execute, not silently disappear |
-| Cross Context stdlib | Windows, Python 3.14 | TaskStore, stdio Gateway, contention benchmark pass; enrollment module is included when present |
+| Cross Context stdlib | Windows, Python 3.14 | TaskStore, stdio Gateway, contention benchmark, and benchmark worker-cleanup regression modules pass; enrollment module is included when present |
 | Cross Context HTTP + JWT/JWKS | Windows, isolated Python 3.13 venv | Protocol, signed-token, Streamable HTTP and enrollment tests pass when present |
 
 A workflow result is not a universal project acceptance result. In particular, it does not prove live ChatGPT, Claude, or Gemini compatibility, provider-signed conversation identity, production readiness, or security of an untested integration base.
@@ -71,8 +71,9 @@ The workflow concurrency group is keyed by the PR head branch name for `pull_req
 - A Core job failure blocks a green workflow claim even if both Cross Context jobs pass.
 
 **Cross Context stdlib**
-- Confirm `test_task_store`, `test_cross_context_mcp`, and `test_benchmark_contention` are present and executed; all three are required modules.
+- Confirm `test_task_store`, `test_cross_context_mcp`, `test_benchmark_contention`, and `test_benchmark_worker_cleanup` are present and executed; all four are required modules and a missing module must fail the job.
 - `test_benchmark_contention` runs its deterministic quick-profile scenarios in the stdlib lane. Do not substitute the longer standard benchmark profile for this regression gate.
+- `test_benchmark_worker_cleanup` must cover later-worker spawn failure, stdin write failure, communication failure with a live sibling, and cleanup exceptions that must not mask the primary worker error.
 - If `test_pair_enrollment` exists on the tested SHA, confirm it was included. If absent, record an integration-dependent skip.
 - Keep `-W default` enabled and report warnings.
 
