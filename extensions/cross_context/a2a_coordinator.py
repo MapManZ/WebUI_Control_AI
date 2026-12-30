@@ -34,10 +34,15 @@ from datetime import datetime, timezone
 import base64
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
 import secrets
+import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from typing import Any
 
@@ -1080,6 +1085,27 @@ class A2ACoordinator:
                 raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
             return self._task_dict(row)
 
+    def get_task_for_agent(self, task_id: str, *, sender_attestation: str) -> dict[str, Any]:
+        """Return task metadata ONLY if the attested ACTIVE agent is authorized for that task."""
+        with self.store._serialized_read() as db:
+            verified_agent_id, _transport_id = self._verify_transport_sender(db, sender_attestation)
+            row = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
+            authorized = verified_agent_id in (row["owner_agent_id"], row["assignee_agent_id"])
+            if not authorized:
+                participant = db.execute(
+                    "SELECT 1 FROM a2a_messages WHERE task_id=? AND (sender_id=? OR target_id=?) LIMIT 1",
+                    (task_id, verified_agent_id, verified_agent_id),
+                ).fetchone()
+                authorized = participant is not None
+            if not authorized:
+                raise CoordinatorError(
+                    "task_unauthorized",
+                    f"Agent {verified_agent_id!r} is not authorized to read task {task_id!r}",
+                )
+            return self._task_dict(row)
+
     @staticmethod
     def _task_dict(row) -> dict[str, Any]:
         return {
@@ -1743,69 +1769,133 @@ class A2ACoordinator:
 
 
 # ---------------------------------------------------------------------------
-# 7. Trusted Composition Boundary (Host Control Plane vs Untrusted Agent Facade)
+# 7. Process-Isolated Control Plane Server & Pure Authenticated IPC Client
 # ---------------------------------------------------------------------------
 
-class AgentRuntimeFacade:
-    """Narrow, capability-bounded interface exposed to an enrolled agent runtime.
+class AgentIPCClient:
+    """Pure authenticated loopback IPC client exposed to an untrusted agent runtime.
 
-    - Holds NO signing keys, NO `OwnerAuthorityIssuer`, NO `TransportIdentityIssuer`,
-      and NO privileged owner operations (`register_agent`, `revoke_agent`,
-      `update_agent_capabilities`, `set_global_stop`, `stop_task`).
-    - Every outbound message is attested strictly for the bound `agent_id` and
-      `transport_id` established by `TransportAuthenticator` against `TaskStore`'s
-      active bilateral enrollment.
+    Security boundary (P1):
+    - Stores ONLY plain string connection/session fields (`__slots__`); holds ZERO
+      callables, ZERO closures, ZERO bound methods, and ZERO Python object references
+      to `A2ACoordinator`, `A2AControlPlane`, `OwnerAuthorityIssuer`,
+      `TransportIdentityIssuer`, or any signing key.
+    - Communicates strictly over authenticated loopback HTTP IPC (`127.0.0.1`) to
+      `A2AControlPlaneServer` (designed to run in a separate host OS process).
+    - Exposes zero Project Owner endpoints (`/a2a/owner/*`).
     """
 
-    __slots__ = ("agent_id", "transport_id", "_submit_fn", "_get_task_fn", "_acquire_claim_fn", "_renew_claim_fn")
+    __slots__ = ("base_url", "endpoint", "principal", "session_id", "session_binding", "transport_id")
 
     def __init__(
         self,
         *,
-        agent_id: str,
+        base_url: str,
+        endpoint: str,
+        principal: str,
+        session_id: str,
+        session_binding: str,
         transport_id: str,
-        submit_fn,
-        get_task_fn,
-        acquire_claim_fn,
-        renew_claim_fn,
     ):
-        self.agent_id = agent_id
+        if not isinstance(base_url, str) or not base_url.startswith("http://127.0.0.1:"):
+            raise CoordinatorError("invalid_ipc_url", "AgentIPCClient only permits loopback http://127.0.0.1:<port>")
+        self.base_url = base_url.rstrip("/")
+        self.endpoint = endpoint
+        self.principal = principal
+        self.session_id = session_id
+        self.session_binding = session_binding
         self.transport_id = transport_id
-        self._submit_fn = submit_fn
-        self._get_task_fn = get_task_fn
-        self._acquire_claim_fn = acquire_claim_fn
-        self._renew_claim_fn = renew_claim_fn
+
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        payload = json.dumps(
+            {
+                "auth": {
+                    "endpoint": self.endpoint,
+                    "principal": self.principal,
+                    "session_id": self.session_id,
+                    "session_binding": self.session_binding,
+                    "transport_id": self.transport_id,
+                },
+                "params": body,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
+            try:
+                err_obj = json.loads(raw)
+                raise CoordinatorError(
+                    str(err_obj.get("error_code", "ipc_error")),
+                    str(err_obj.get("message", raw)),
+                ) from None
+            except json.JSONDecodeError:
+                raise CoordinatorError("ipc_error", f"HTTP {exc.code}: {raw}") from None
 
     def submit_message(self, envelope: dict[str, Any]) -> dict[str, Any]:
-        return self._submit_fn(envelope)
+        return self._post("/a2a/agent/submit_message", {"envelope": envelope})
 
     def get_task(self, task_id: str) -> dict[str, Any]:
-        return self._get_task_fn(task_id)
+        return self._post("/a2a/agent/get_task", {"task_id": task_id})
 
     def acquire_claim(
-        self, *, task_id: str, repo: str, branch: str, paths: list[str], base_sha: str, lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS
+        self,
+        *,
+        task_id: str,
+        repo: str,
+        branch: str,
+        paths: list[str],
+        base_sha: str,
+        lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS,
     ) -> dict[str, Any]:
-        return self._acquire_claim_fn(
-            task_id=task_id, repo=repo, branch=branch, paths=paths, base_sha=base_sha, lease_seconds=lease_seconds
+        return self._post(
+            "/a2a/agent/acquire_claim",
+            {
+                "task_id": task_id,
+                "repo": repo,
+                "branch": branch,
+                "paths": paths,
+                "base_sha": base_sha,
+                "lease_seconds": lease_seconds,
+            },
         )
 
     def renew_claim(
-        self, *, claim_id: str, expected_epoch: int, lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS
+        self,
+        *,
+        claim_id: str,
+        expected_epoch: int,
+        lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS,
     ) -> dict[str, Any]:
-        return self._renew_claim_fn(
-            claim_id=claim_id, expected_epoch=expected_epoch, lease_seconds=lease_seconds
+        return self._post(
+            "/a2a/agent/renew_claim",
+            {
+                "claim_id": claim_id,
+                "expected_epoch": expected_epoch,
+                "lease_seconds": lease_seconds,
+            },
         )
 
 
-class A2AControlPlane:
-    """Trusted host composition boundary owning signing keys and token issuers.
+AgentRuntimeFacade = AgentIPCClient
 
-    Separates:
-    - Host-only signing keys & issuers (private, never exposed to agents)
-    - Authenticated Project Owner operations (require `owner_secret` verified by
-      `OwnerAuthenticator` -> `VerifiedOwnerPrincipal` -> single-use `owner_grant`)
-    - Authenticated Agent Facade binding (requires active `TaskStore` bilateral
-      enrollment verified by `TransportAuthenticator` -> `AgentRuntimeFacade`)
+
+class A2AControlPlane:
+    """Trusted host control plane owning signing keys and token issuers.
+
+    Must live exclusively inside the trusted control-plane OS process (served over
+    loopback IPC by `A2AControlPlaneServer`); never pass an instance or any bound
+    method of this class to untrusted agent code.
     """
 
     def __init__(
@@ -1892,77 +1982,166 @@ class A2AControlPlane:
         )
         return self.coordinator.stop_task(task_id=task_id, owner_grant=grant, reason=reason)
 
-    def bind_agent_facade(
-        self,
-        *,
-        endpoint: str,
-        principal: str,
-        session_id: str,
-        session_binding: str,
-        transport_id: str,
-    ) -> AgentRuntimeFacade:
-        """Authenticate an agent via `TaskStore` bilateral enrollment and return a narrow facade."""
+    def _authenticate_agent_and_attest(self, auth: dict[str, Any]) -> tuple[VerifiedTransportPrincipal, str]:
+        if not isinstance(auth, dict):
+            raise CoordinatorError("authority_denied", "Missing IPC auth object")
         verified = self.__transport_auth.authenticate(
-            endpoint=endpoint,
-            principal=principal,
-            session_id=session_id,
-            session_binding=session_binding,
-            transport_id=transport_id,
+            endpoint=str(auth.get("endpoint") or ""),
+            principal=str(auth.get("principal") or ""),
+            session_id=str(auth.get("session_id") or ""),
+            session_binding=str(auth.get("session_binding") or ""),
+            transport_id=str(auth.get("transport_id") or ""),
         )
-        coord = self.coordinator
-        transport_auth = self.__transport_auth
-        transport_issuer = self.__transport_issuer
+        att = self.__transport_issuer.issue_sender_attestation(verified)
+        return verified, att
 
-        def _submit(envelope: dict[str, Any]) -> dict[str, Any]:
-            # Re-verify active enrollment on every send so revocation takes effect immediately
-            live_verified = transport_auth.authenticate(
-                endpoint=endpoint,
-                principal=principal,
-                session_id=session_id,
-                session_binding=session_binding,
-                transport_id=transport_id,
+    def dispatch_agent_ipc(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Server-side authenticated dispatch for `/a2a/agent/*` IPC requests."""
+        auth = body.get("auth")
+        params = body.get("params")
+        if not isinstance(params, dict):
+            raise CoordinatorError("invalid_schema", "Missing IPC params object")
+        verified, att = self._authenticate_agent_and_attest(auth)
+        if route == "/a2a/agent/submit_message":
+            return self.coordinator.submit_message(params.get("envelope"), sender_attestation=att)
+        if route == "/a2a/agent/get_task":
+            return self.coordinator.get_task_for_agent(str(params.get("task_id") or ""), sender_attestation=att)
+        if route == "/a2a/agent/acquire_claim":
+            return self.coordinator.acquire_claim(
+                task_id=str(params.get("task_id") or ""),
+                agent_id=verified.agent_id,
+                repo=str(params.get("repo") or ""),
+                branch=str(params.get("branch") or ""),
+                paths=params.get("paths"),
+                base_sha=str(params.get("base_sha") or ""),
+                lease_seconds=params.get("lease_seconds", DEFAULT_CLAIM_LEASE_SECONDS),
             )
-            att = transport_issuer.issue_sender_attestation(live_verified)
-            return coord.submit_message(envelope, sender_attestation=att)
+        if route == "/a2a/agent/renew_claim":
+            return self.coordinator.renew_claim(
+                claim_id=str(params.get("claim_id") or ""),
+                agent_id=verified.agent_id,
+                expected_epoch=params.get("expected_epoch"),
+                lease_seconds=params.get("lease_seconds", DEFAULT_CLAIM_LEASE_SECONDS),
+            )
+        raise CoordinatorError("unknown_route", f"Unknown agent IPC route: {route}")
 
-        def _acquire(*, task_id, repo, branch, paths, base_sha, lease_seconds):
-            live_verified = transport_auth.authenticate(
-                endpoint=endpoint,
-                principal=principal,
-                session_id=session_id,
-                session_binding=session_binding,
-                transport_id=transport_id,
+    def dispatch_owner_ipc(self, route: str, owner_secret: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Server-side authenticated dispatch for `/a2a/owner/*` IPC requests."""
+        if not isinstance(params, dict):
+            raise CoordinatorError("invalid_schema", "Missing IPC params object")
+        if route == "/a2a/owner/register_agent":
+            return self.owner_register_agent(
+                owner_secret=owner_secret,
+                agent_id=params.get("agent_id"),
+                display_name=params.get("display_name"),
+                transport_ids=params.get("transport_ids"),
+                capabilities=params.get("capabilities"),
+                trust_domain=params.get("trust_domain", "project_agent"),
             )
-            return coord.acquire_claim(
-                task_id=task_id,
-                agent_id=live_verified.agent_id,
-                repo=repo,
-                branch=branch,
-                paths=paths,
-                base_sha=base_sha,
-                lease_seconds=lease_seconds,
+        if route == "/a2a/owner/revoke_agent":
+            return self.owner_revoke_agent(
+                owner_secret=owner_secret,
+                agent_id=params.get("agent_id"),
+                reason=params.get("reason", "owner_revoked"),
             )
+        if route == "/a2a/owner/set_global_stop":
+            return self.owner_set_global_stop(
+                owner_secret=owner_secret, stopped=params.get("stopped")
+            )
+        if route == "/a2a/owner/stop_task":
+            return self.owner_stop_task(
+                owner_secret=owner_secret,
+                task_id=params.get("task_id"),
+                reason=params.get("reason", "owner_stopped"),
+            )
+        raise CoordinatorError("unknown_route", f"Unknown owner IPC route: {route}")
 
-        def _renew(*, claim_id, expected_epoch, lease_seconds):
-            live_verified = transport_auth.authenticate(
-                endpoint=endpoint,
-                principal=principal,
-                session_id=session_id,
-                session_binding=session_binding,
-                transport_id=transport_id,
-            )
-            return coord.renew_claim(
-                claim_id=claim_id,
-                agent_id=live_verified.agent_id,
-                expected_epoch=expected_epoch,
-                lease_seconds=lease_seconds,
-            )
 
-        return AgentRuntimeFacade(
-            agent_id=verified.agent_id,
-            transport_id=verified.transport_id,
-            submit_fn=_submit,
-            get_task_fn=coord.get_task,
-            acquire_claim_fn=_acquire,
-            renew_claim_fn=_renew,
-        )
+class A2AControlPlaneServer:
+    """Loopback-only (`127.0.0.1`) authenticated HTTP IPC server isolating `A2AControlPlane`."""
+
+    def __init__(self, control_plane: A2AControlPlane, *, port: int = 0):
+        self._cp = control_plane
+        cp = control_plane
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0 or length > 131072:
+                        self._send_json(400, {"error_code": "invalid_schema", "message": "Invalid body length"})
+                        return
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if self.path.startswith("/a2a/agent/"):
+                        result = cp.dispatch_agent_ipc(self.path, body)
+                        self._send_json(200, result)
+                    elif self.path.startswith("/a2a/owner/"):
+                        owner_secret = self.headers.get("X-A2A-Owner-Secret", "")
+                        result = cp.dispatch_owner_ipc(self.path, owner_secret, body)
+                        self._send_json(200, result)
+                    else:
+                        self._send_json(404, {"error_code": "not_found", "message": "Unknown route"})
+                except CoordinatorError as exc:
+                    status = 403 if exc.code in (
+                        "authority_denied", "authority_expired", "authority_replay",
+                        "sender_mismatch", "agent_revoked", "transport_unauthorized",
+                        "task_unauthorized", "owner_stopped",
+                    ) else 400
+                    self._send_json(status, {"error_code": exc.code, "message": str(exc)})
+                except Exception:
+                    self._send_json(500, {"error_code": "internal_error", "message": "Internal control plane error"})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.port = self.httpd.server_port
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self._thread.join(timeout=2)
+
+
+def _run_ipc_server_cli() -> int:
+    """Entry point for running `A2AControlPlaneServer` in a separate isolated OS process.
+
+    Reads JSON bootstrap config from stdin (never argv) containing `db_path`,
+    `owner_secret_hashes`, and `endpoint_to_agent_id`; generates fresh ephemeral
+    signing keys inside this isolated process and prints `{"base_url": ...}` to stdout.
+    """
+    line = sys.stdin.readline()
+    cfg = json.loads(line)
+    store = TaskStore(cfg["db_path"])
+    cp = A2AControlPlane(
+        store,
+        owner_authenticator=OwnerAuthenticator(cfg["owner_secret_hashes"]),
+        transport_authenticator=TransportAuthenticator(store, cfg["endpoint_to_agent_id"]),
+    )
+    server = A2AControlPlaneServer(cp, port=0)
+    server.start()
+    print(json.dumps({"base_url": server.base_url}), flush=True)
+    try:
+        # Block until parent closes stdin or terminates process
+        sys.stdin.read()
+    finally:
+        server.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    if "--serve-ipc" in sys.argv:
+        raise SystemExit(_run_ipc_server_cli())

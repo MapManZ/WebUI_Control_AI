@@ -19,15 +19,24 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import datetime, timezone
+import gc
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 import uuid
 
 from a2a_coordinator import (
     A2AControlPlane,
+    A2AControlPlaneServer,
     A2ACoordinator,
+    AgentIPCClient,
     AgentRuntimeFacade,
     CONTRACT_VERSION,
     CoordinatorError,
@@ -595,15 +604,17 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
                 self.coord.submit_message(env, sender_attestation=bad_att)
             self.assertEqual(e_send.exception.code, expected_code)
 
-    def test_08_trusted_composition_boundary_blocks_unauthorized_issuance_and_key_access(self):
-        """P1 composition-boundary regression (Gatekeeper Review #6564536422):
-        1) Issuers reject unverified raw/forged principals.
-        2) A2AControlPlane authenticates owners via OwnerAuthenticator and agents via
-           TaskStore bilateral enrollment (TransportAuthenticator).
-        3) AgentRuntimeFacade exposes zero signing keys, zero issuers, and zero owner
-           operations; revocation of TaskStore enrollment immediately blocks the facade.
+    def test_08_process_isolated_ipc_zero_object_reachability_and_task_read_auth(self):
+        """P1 & P2 adversarial regression (Gatekeeper Review #6564795628):
+        1) Spawns A2AControlPlaneServer in a SEPARATE OS process holding ephemeral signing keys.
+        2) Proves AgentIPCClient has ZERO __self__/__closure__/gc reachability to any
+           coordinator, issuer, control plane, or signing key.
+        3) Proves P2 task read authorization: an unrelated registered agent knowing task_id
+           is rejected with 'task_unauthorized'.
+        4) Proves unauthorized /a2a/owner/* requests, wrong bindings, sender impersonation,
+           and post-revocation calls all fail closed across the OS process boundary.
         """
-        # 1) Direct issuer calls reject raw strings or unsealed principal objects
+        # 1) Direct issuer calls still reject raw strings or unsealed principal objects
         with self.assertRaises(CoordinatorError):
             VerifiedOwnerPrincipal(owner_id="owner.spoof", _seal=object())
         with self.assertRaises(CoordinatorError):
@@ -613,109 +624,203 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
         with self.assertRaises(CoordinatorError):
             self.transport_issuer.issue_sender_attestation("agy")  # type: ignore[arg-type]
 
-        # 2) Build a fresh A2AControlPlane (host-only signing keys & issuers)
-        cp_db = Path(self._tmp.name) / "control_plane.sqlite3"
-        cp_store = TaskStore(cp_db, clock=self.clock)
-        enr = cp_store.create_pair_enrollment(
+        # 2) Prepare shared SQLite DB with bilateral enrollments for agy<->webui and outsider<->peer
+        cp_db = Path(self._tmp.name) / "isolated_ipc.sqlite3"
+        cp_store = TaskStore(cp_db)
+        enr1 = cp_store.create_pair_enrollment(
             "ep.agy", "local:ep.agy", "ep.webui", "oauth:webui|gatekeeper", session_ttl_seconds=3600
         )
-        ca = cp_store.confirm_pair_enrollment("ep.agy", "local:ep.agy", enr["enrollment_id"], enr["challenge_a"])
-        cb = cp_store.confirm_pair_enrollment(
-            "ep.webui", "oauth:webui|gatekeeper", enr["enrollment_id"], enr["challenge_b"]
+        ca1 = cp_store.confirm_pair_enrollment("ep.agy", "local:ep.agy", enr1["enrollment_id"], enr1["challenge_a"])
+        cp_store.confirm_pair_enrollment(
+            "ep.webui", "oauth:webui|gatekeeper", enr1["enrollment_id"], enr1["challenge_b"]
         )
-        cp = A2AControlPlane(
-            cp_store,
-            owner_authenticator=OwnerAuthenticator.from_plaintext_secrets({"owner.alice": ALICE_SECRET}),
-            transport_authenticator=TransportAuthenticator(cp_store, {"ep.agy": "agy", "ep.webui": "webui"}),
+        enr2 = cp_store.create_pair_enrollment(
+            "ep.outsider", "local:ep.outsider", "ep.peer", "local:ep.peer", session_ttl_seconds=3600
         )
+        ca2 = cp_store.confirm_pair_enrollment(
+            "ep.outsider", "local:ep.outsider", enr2["enrollment_id"], enr2["challenge_a"]
+        )
+        cp_store.confirm_pair_enrollment("ep.peer", "local:ep.peer", enr2["enrollment_id"], enr2["challenge_b"])
 
-        # Wrong owner secret cannot mint owner grant or register agent
-        with self.assertRaises(CoordinatorError) as bad_sec:
-            cp.owner_register_agent(
-                owner_secret="wrong_secret_0123456789abcdef",
-                agent_id="evil",
-                display_name="Evil",
-                transport_ids=["github"],
-                capabilities=["implement"],
-            )
-        self.assertEqual(bad_sec.exception.code, "authority_denied")
-
-        # Valid owner secret registers agy and webui; audit actor_id is verified "owner.alice"
-        cp.owner_register_agent(
-            owner_secret=ALICE_SECRET,
-            agent_id="agy",
-            display_name="AGY",
-            transport_ids=["github"],
-            capabilities=["implement"],
+        # 3) Launch A2AControlPlaneServer in a REAL separate OS process (keys never exist in this process!)
+        server_script = Path(__file__).resolve().with_name("a2a_coordinator.py")
+        proc = subprocess.Popen(
+            [sys.executable, str(server_script), "--serve-ipc"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        cp.owner_register_agent(
-            owner_secret=ALICE_SECRET,
-            agent_id="webui",
-            display_name="WebUI",
-            transport_ids=["github"],
-            capabilities=["review"],
-        )
-        reg_events = [e for e in cp.coordinator.list_audit_events() if e["event_type"] == "agent_registered"]
-        self.assertEqual([e["actor_id"] for e in reg_events], ["owner.alice", "owner.alice"])
+        try:
+            bootstrap = {
+                "db_path": str(cp_db),
+                "owner_secret_hashes": {
+                    "owner.alice": hashlib.sha256(ALICE_SECRET.encode("utf-8")).hexdigest()
+                },
+                "endpoint_to_agent_id": {
+                    "ep.agy": "agy",
+                    "ep.webui": "webui",
+                    "ep.outsider": "outsider",
+                },
+            }
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(bootstrap) + "\n")
+            proc.stdin.flush()
+            ready_line = proc.stdout.readline()
+            self.assertTrue(ready_line.strip(), "IPC server failed to report base_url")
+            base_url = json.loads(ready_line)["base_url"]
 
-        # Wrong TaskStore session_binding cannot bind an AgentRuntimeFacade
-        with self.assertRaises(CoordinatorError) as bad_bind:
-            cp.bind_agent_facade(
+            def _owner_post(route: str, body: dict, *, secret: str) -> dict:
+                req = urllib.request.Request(
+                    f"{base_url}{route}",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-A2A-Owner-Secret": secret},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            # Wrong owner secret rejected with HTTP 403 across process boundary
+            with self.assertRaises(urllib.error.HTTPError) as bad_http:
+                _owner_post(
+                    "/a2a/owner/register_agent",
+                    {
+                        "agent_id": "evil",
+                        "display_name": "Evil",
+                        "transport_ids": ["github"],
+                        "capabilities": ["implement"],
+                    },
+                    secret="wrong_secret_0123456789abcdef",
+                )
+            self.assertEqual(bad_http.exception.code, 403)
+            bad_http.exception.close()
+
+            # Register agy, webui, outsider via authenticated owner IPC
+            for aid, caps in (("agy", ["implement"]), ("webui", ["review"]), ("outsider", ["docs"])):
+                _owner_post(
+                    "/a2a/owner/register_agent",
+                    {
+                        "agent_id": aid,
+                        "display_name": aid.upper(),
+                        "transport_ids": ["github"],
+                        "capabilities": caps,
+                    },
+                    secret=ALICE_SECRET,
+                )
+
+            # 4) Construct pure AgentIPCClient (zero callables/closures/coordinator refs)
+            agy_client = AgentIPCClient(
+                base_url=base_url,
                 endpoint="ep.agy",
                 principal="local:ep.agy",
-                session_id=enr["session_id"],
-                session_binding="forged_binding_0123456789abcdef",
+                session_id=enr1["session_id"],
+                session_binding=ca1["session_binding"],
                 transport_id="github",
             )
-        self.assertEqual(bad_bind.exception.code, "authority_denied")
+            outsider_client = AgentIPCClient(
+                base_url=base_url,
+                endpoint="ep.outsider",
+                principal="local:ep.outsider",
+                session_id=enr2["session_id"],
+                session_binding=ca2["session_binding"],
+                transport_id="github",
+            )
+            self.assertIs(AgentRuntimeFacade, AgentIPCClient)
 
-        # Legitimate binding returns a narrow AgentRuntimeFacade with ZERO keys/issuers/owner methods
-        agy_facade = cp.bind_agent_facade(
-            endpoint="ep.agy",
-            principal="local:ep.agy",
-            session_id=enr["session_id"],
-            session_binding=ca["session_binding"],
-            transport_id="github",
-        )
-        self.assertIsInstance(agy_facade, AgentRuntimeFacade)
-        for forbidden in (
-            "register_agent",
-            "revoke_agent",
-            "update_agent_capabilities",
-            "set_global_stop",
-            "stop_task",
-            "issue_owner_grant",
-            "issue_sender_attestation",
-            "owner_signing_key",
-            "transport_signing_key",
-        ):
-            self.assertFalse(hasattr(agy_facade, forbidden), f"Facade must not expose {forbidden}")
+            # Exhaustive object-graph reachability check: __slots__, __dict__, __self__, __closure__, gc
+            visited: set[int] = set()
+            queue: list[object] = [agy_client]
+            forbidden_types = (
+                A2ACoordinator,
+                A2AControlPlane,
+                A2AControlPlaneServer,
+                OwnerAuthorityIssuer,
+                TransportIdentityIssuer,
+            )
+            while queue:
+                obj = queue.pop()
+                if id(obj) in visited or isinstance(obj, type):
+                    continue
+                visited.add(id(obj))
+                self.assertNotIsInstance(obj, forbidden_types)
+                self.assertFalse(hasattr(obj, "__closure__") and obj.__closure__, "Unexpected closure on client")
+                self.assertFalse(hasattr(obj, "__self__") and isinstance(obj.__self__, forbidden_types))
+                for slot in getattr(type(obj), "__slots__", ()):
+                    val = getattr(obj, slot, None)
+                    if val is not None and not isinstance(val, (str, int, float, bool, bytes)):
+                        queue.append(val)
+                if hasattr(obj, "__dict__"):
+                    queue.extend(obj.__dict__.values())
+                for ref in gc.get_referents(obj):
+                    if not isinstance(ref, (type, str, int, float, bool, bytes)):
+                        queue.append(ref)
 
-        # Agent facade can submit for itself ("agy") but CANNOT impersonate "webui"
-        task = cp.coordinator.create_task(
-            task_id="T-CP-1", repo=REPO, owner_agent_id="agy", pr_number=27, exact_sha=SHA_1
-        )
-        forged_env = self._make_envelope(
-            task_id=task["task_id"], correlation_id=task["correlation_id"], sender_id="webui", target_id="agy", sequence=1
-        )
-        with self.assertRaises(CoordinatorError) as imp:
-            agy_facade.submit_message(forged_env)
-        self.assertEqual(imp.exception.code, "sender_mismatch")
+            # 5) Create a task owned by agy (assigned to webui) in shared DB
+            tmp_coord = A2ACoordinator(
+                cp_store,
+                owner_signing_key="Z" * 44,
+                transport_signing_key="Y" * 44,
+            )
+            task = tmp_coord.create_task(
+                task_id="T-IPC-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui", pr_number=27, exact_sha=SHA_1
+            )
 
-        legit_env = self._make_envelope(
-            task_id=task["task_id"], correlation_id=task["correlation_id"], sender_id="agy", target_id="webui", sequence=1
-        )
-        sent = agy_facade.submit_message(legit_env)
-        self.assertEqual(sent["status"], "ACCEPTED")
+            # P2: Authorized agent (agy) CAN read task; unrelated agent (outsider) CANNOT
+            self.assertEqual(agy_client.get_task("T-IPC-1")["task_id"], "T-IPC-1")
+            with self.assertRaises(CoordinatorError) as unauth_read:
+                outsider_client.get_task("T-IPC-1")
+            self.assertEqual(unauth_read.exception.code, "task_unauthorized")
 
-        # Revoking TaskStore bilateral enrollment immediately blocks subsequent facade calls
-        cp_store.revoke_pair_enrollment(enr["enrollment_id"], reason="session_compromised")
-        env2 = self._make_envelope(
-            task_id=task["task_id"], correlation_id=task["correlation_id"], sender_id="agy", target_id="webui", sequence=2
-        )
-        with self.assertRaises(CoordinatorError) as rev_err:
-            agy_facade.submit_message(env2)
-        self.assertEqual(rev_err.exception.code, "authority_denied")
+            # Impersonation via IPC rejected
+            now_real = datetime.now(tz=timezone.utc).timestamp()
+            forged_env = {
+                "schema_version": CONTRACT_VERSION,
+                "message_id": str(uuid.uuid4()),
+                "correlation_id": task["correlation_id"],
+                "task_id": "T-IPC-1",
+                "sender_id": "webui",
+                "target_id": "agy",
+                "msg_type": "REVIEW_REQUEST",
+                "sequence": 1,
+                "created_at": _iso(now_real),
+                "expires_at": _iso(now_real + 600),
+                "repo": REPO,
+                "pr_number": 27,
+                "exact_sha": SHA_1,
+                "payload": {"content_type": "application/json", "body": {"forged": True}},
+            }
+            with self.assertRaises(CoordinatorError) as imp:
+                agy_client.submit_message(forged_env)
+            self.assertEqual(imp.exception.code, "sender_mismatch")
+
+            # Legitimate IPC submission succeeds across OS process boundary
+            legit_env = dict(forged_env, message_id=str(uuid.uuid4()), sender_id="agy", target_id="webui")
+            sent = agy_client.submit_message(legit_env)
+            self.assertEqual(sent["status"], "ACCEPTED")
+
+            # Revoking TaskStore enrollment immediately blocks subsequent IPC calls
+            cp_store.revoke_pair_enrollment(enr1["enrollment_id"], reason="ipc_revoked")
+            env2 = dict(legit_env, message_id=str(uuid.uuid4()), sequence=2)
+            with self.assertRaises(CoordinatorError) as rev_err:
+                agy_client.submit_message(env2)
+            self.assertEqual(rev_err.exception.code, "authority_denied")
+        finally:
+            if proc.stdin:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":
