@@ -550,6 +550,285 @@ class PairEnrollmentCoreTests(unittest.TestCase):
         self.assertEqual(p_rev.returncode, 0, p_rev.stderr)
         self.assertEqual(json.loads(p_rev.stdout)["status"], "revoked")
 
+    def test_06_read_paths_atomic_with_revocation_both_directions(self):
+        """Deterministic P1 regression: list_pending(), read_task(), and multi-statement
+        read paths must linearize atomically with revoke_pair_enrollment() in BOTH orders.
+
+        - Direction 1 (read-first): pause reader strictly between _verify_bound_session()
+          and the subsequent task SELECT while a concurrent thread invokes
+          revoke_pair_enrollment(). Under _serialized_read() (BEGIN IMMEDIATE), revocation
+          MUST block until the read completes and releases its transaction (it cannot commit
+          mid-read), and any subsequent read immediately fails with enrollment_revoked.
+        - Direction 2 (revoke-first): pause revoke_pair_enrollment() inside its BEGIN
+          IMMEDIATE transaction (after UPDATE status='revoked', before COMMIT) while
+          concurrent read_task(), list_pending(), and enrollment_event_types() start.
+          All readers MUST block until revocation commits; read_task() and list_pending()
+          MUST fail closed with enrollment_revoked and return zero task data, while
+          enrollment_event_types() observes the committed 'revoked' event atomically.
+        """
+        # --- Direction 1: read-first blocks concurrent revocation from committing mid-read ---
+        for mode in ("read_task", "list_pending"):
+            with self.subTest(direction="read_first", mode=mode):
+                pair = enroll_active_pair(self.store, label=f"d1-{mode}")
+                auth_a = {
+                    "principal": pair["principal_a"],
+                    "session_id": pair["session_id"],
+                    "session_binding": pair["binding_a"],
+                }
+                auth_b = {
+                    "principal": pair["principal_b"],
+                    "session_id": pair["session_id"],
+                    "session_binding": pair["binding_b"],
+                }
+                task = self.store.submit_task(
+                    "chat.parent", "chat.child", f"payload-{mode}", f"k-d1-{mode}", **auth_a
+                )
+
+                reader_store = TaskStore(self.path, clock=self.clock)
+                revoker_store = TaskStore(self.path, clock=self.clock)
+
+                validated = threading.Event()
+                allow_task_select = threading.Event()
+                revoker_started = threading.Event()
+                revoker_done = threading.Event()
+                revoker_committed_before_select = []
+                revoker_error = []
+
+                orig_verify = reader_store._verify_bound_session
+                orig_visible = reader_store._visible
+
+                def hooked_verify(*args, **kwargs):
+                    res = orig_verify(*args, **kwargs)
+                    validated.set()
+                    self.assertTrue(
+                        allow_task_select.wait(timeout=5),
+                        "Timed out waiting to resume task SELECT",
+                    )
+                    return res
+
+                def hooked_visible(row):
+                    # Runs AFTER task SELECT and STILL INSIDE _serialized_read() BEFORE ROLLBACK.
+                    revoker_committed_before_select.append(revoker_done.is_set())
+                    return orig_visible(row)
+
+                reader_store._verify_bound_session = hooked_verify
+                reader_store._visible = hooked_visible
+
+                def run_revoke():
+                    self.assertTrue(validated.wait(timeout=5))
+                    revoker_started.set()
+                    try:
+                        revoker_store.revoke_pair_enrollment(
+                            pair["enrollment_id"], reason="concurrent_d1"
+                        )
+                    except BaseException as exc:  # pragma: no cover - assertion path
+                        revoker_error.append(exc)
+                    finally:
+                        revoker_done.set()
+
+                revoker_thread = threading.Thread(target=run_revoke, daemon=True)
+                revoker_thread.start()
+
+                reader_result = {}
+
+                def run_reader():
+                    try:
+                        if mode == "read_task":
+                            reader_result["value"] = reader_store.read_task(
+                                "chat.parent", task["task_id"], **auth_a
+                            )
+                        else:
+                            reader_result["value"] = reader_store.list_pending(
+                                "chat.child", **auth_b
+                            )
+                    except BaseException as exc:  # pragma: no cover - assertion path
+                        reader_result["error"] = exc
+
+                reader_thread = threading.Thread(target=run_reader, daemon=True)
+                reader_thread.start()
+
+                self.assertTrue(validated.wait(timeout=5))
+                self.assertTrue(revoker_started.wait(timeout=5))
+                # While reader is paused right between validation and task SELECT,
+                # revocation MUST remain blocked by BEGIN IMMEDIATE and NOT commit.
+                self.assertFalse(
+                    revoker_done.wait(timeout=0.25),
+                    f"revoke_pair_enrollment() committed mid-{mode} between validation and task SELECT!",
+                )
+
+                # Resume reader -> completes task SELECT before revocation commits.
+                allow_task_select.set()
+                reader_thread.join(timeout=5)
+                revoker_thread.join(timeout=5)
+                self.assertFalse(reader_thread.is_alive())
+                self.assertFalse(revoker_thread.is_alive())
+                self.assertEqual(revoker_error, [])
+                self.assertNotIn("error", reader_result)
+
+                # Confirm reader completed BEFORE revocation committed, and returned valid pre-revoke data.
+                self.assertEqual(revoker_committed_before_select, [False])
+                if mode == "read_task":
+                    self.assertEqual(reader_result["value"]["task_id"], task["task_id"])
+                else:
+                    self.assertEqual([t["task_id"] for t in reader_result["value"]], [task["task_id"]])
+
+                # Immediately after revocation linearized, every read fails closed.
+                self.assert_err("enrollment_revoked", self.store.read_task, "chat.parent", task["task_id"], **auth_a)
+                self.assert_err("enrollment_revoked", self.store.list_pending, "chat.child", **auth_b)
+
+        # --- Direction 2: revoke-first blocks concurrent read_task(), list_pending(), and event reads ---
+        pair2 = enroll_active_pair(self.store, label="d2-revoke-first")
+        auth_a2 = {
+            "principal": pair2["principal_a"],
+            "session_id": pair2["session_id"],
+            "session_binding": pair2["binding_a"],
+        }
+        auth_b2 = {
+            "principal": pair2["principal_b"],
+            "session_id": pair2["session_id"],
+            "session_binding": pair2["binding_b"],
+        }
+        task2 = self.store.submit_task(
+            "chat.parent", "chat.child", "payload-d2", "k-d2", **auth_a2
+        )
+
+        revoker_store2 = TaskStore(self.path, clock=self.clock)
+        reader_read_store = TaskStore(self.path, clock=self.clock)
+        reader_list_store = TaskStore(self.path, clock=self.clock)
+        reader_status_store = TaskStore(self.path, clock=self.clock)
+        reader_events_store = TaskStore(self.path, clock=self.clock)
+
+        revoke_in_tx = threading.Event()
+        allow_revoke_commit = threading.Event()
+        orig_enr_event = revoker_store2._enrollment_event
+
+        def hooked_enr_event(*args, **kwargs):
+            orig_enr_event(*args, **kwargs)
+            revoke_in_tx.set()
+            self.assertTrue(
+                allow_revoke_commit.wait(timeout=5),
+                "Timed out waiting to commit revocation",
+            )
+
+        revoker_store2._enrollment_event = hooked_enr_event
+
+        revoke_outcome = {}
+
+        def run_revoke2():
+            try:
+                revoke_outcome["value"] = revoker_store2.revoke_pair_enrollment(
+                    pair2["enrollment_id"], reason="concurrent_d2"
+                )
+            except BaseException as exc:  # pragma: no cover - assertion path
+                revoke_outcome["error"] = exc
+
+        revoker_t2 = threading.Thread(target=run_revoke2, daemon=True)
+        revoker_t2.start()
+        self.assertTrue(revoke_in_tx.wait(timeout=5))
+
+        started_events = {
+            "read_task": threading.Event(),
+            "list_pending": threading.Event(),
+            "enrollment_status": threading.Event(),
+            "enrollment_events": threading.Event(),
+        }
+        done_events = {
+            "read_task": threading.Event(),
+            "list_pending": threading.Event(),
+            "enrollment_status": threading.Event(),
+            "enrollment_events": threading.Event(),
+        }
+        outcomes = {}
+
+        def run_concurrent_read_task():
+            started_events["read_task"].set()
+            try:
+                outcomes["read_task"] = (
+                    "ok",
+                    reader_read_store.read_task("chat.parent", task2["task_id"], **auth_a2),
+                )
+            except TaskError as exc:
+                outcomes["read_task"] = ("err", exc.code)
+            finally:
+                done_events["read_task"].set()
+
+        def run_concurrent_list_pending():
+            started_events["list_pending"].set()
+            try:
+                outcomes["list_pending"] = (
+                    "ok",
+                    reader_list_store.list_pending("chat.child", **auth_b2),
+                )
+            except TaskError as exc:
+                outcomes["list_pending"] = ("err", exc.code)
+            finally:
+                done_events["list_pending"].set()
+
+        def run_concurrent_enr_status():
+            started_events["enrollment_status"].set()
+            try:
+                outcomes["enrollment_status"] = (
+                    "ok",
+                    reader_status_store.get_enrollment_status(
+                        "chat.parent", pair2["principal_a"], pair2["enrollment_id"]
+                    )["status"],
+                )
+            except TaskError as exc:  # pragma: no cover - assertion path
+                outcomes["enrollment_status"] = ("err", exc.code)
+            finally:
+                done_events["enrollment_status"].set()
+
+        def run_concurrent_enr_events():
+            started_events["enrollment_events"].set()
+            try:
+                outcomes["enrollment_events"] = (
+                    "ok",
+                    reader_events_store.enrollment_event_types(pair2["enrollment_id"]),
+                )
+            except TaskError as exc:  # pragma: no cover - assertion path
+                outcomes["enrollment_events"] = ("err", exc.code)
+            finally:
+                done_events["enrollment_events"].set()
+
+        threads = [
+            threading.Thread(target=run_concurrent_read_task, daemon=True),
+            threading.Thread(target=run_concurrent_list_pending, daemon=True),
+            threading.Thread(target=run_concurrent_enr_status, daemon=True),
+            threading.Thread(target=run_concurrent_enr_events, daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        for ev in started_events.values():
+            self.assertTrue(ev.wait(timeout=5))
+
+        # While revoke_pair_enrollment holds BEGIN IMMEDIATE, NONE of the serialized
+        # readers may bypass it via a pre-revocation WAL snapshot!
+        self.assertFalse(done_events["read_task"].wait(timeout=0.2))
+        self.assertFalse(done_events["list_pending"].is_set())
+        self.assertFalse(done_events["enrollment_status"].is_set())
+        self.assertFalse(done_events["enrollment_events"].is_set())
+
+        # Let revocation commit -> all readers unblock and observe the revoked state atomically.
+        allow_revoke_commit.set()
+        revoker_t2.join(timeout=5)
+        for t in threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive())
+
+        self.assertNotIn("error", revoke_outcome)
+        self.assertEqual(revoke_outcome["value"]["status"], "revoked")
+        self.assertEqual(outcomes["read_task"], ("err", "enrollment_revoked"))
+        self.assertEqual(outcomes["list_pending"], ("err", "enrollment_revoked"))
+        self.assertEqual(outcomes["enrollment_status"], ("ok", "revoked"))
+        self.assertEqual(outcomes["enrollment_events"][0], "ok")
+        self.assertEqual(outcomes["enrollment_events"][1][-1], "revoked")
+
+        # Multi-statement task event_types() also runs cleanly inside _serialized_read()
+        self.assertEqual(
+            self.store.event_types("chat.parent", task2["task_id"]),
+            ["submitted"],
+        )
+
 
 @unittest.skipUnless(HAS_HTTP_DEPS, "Optional HTTP MCP/JWT dependencies not installed in this interpreter")
 class CrossTransportEnrollmentTests(unittest.IsolatedAsyncioTestCase):

@@ -122,7 +122,9 @@ class TaskStore:
 
     - No active polling or threads
     - One durable SQLite file
-    - Short, atomic write transactions; callers do not hold DB locks while thinking
+    - Short, explicitly serialized transactions (BEGIN IMMEDIATE) for both
+      mutating operations and enrollment-dependent reads so revocation
+      linearizes atomically with every task/enrollment operation
     - Explicit scopes and (by default) bilaterally enrolled session bindings enforced
       on every operation
     """
@@ -245,6 +247,11 @@ class TaskStore:
 
     @contextmanager
     def _read(self):
+        """Open a raw SQLite connection (used for schema init, pragmas, and tx helpers).
+
+        Domain read methods must use ``_serialized_read()`` rather than executing
+        unwrapped autocommit statements on this helper.
+        """
         db = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
@@ -255,6 +262,27 @@ class TaskStore:
             db.close()
 
     @contextmanager
+    def _serialized_read(self):
+        """Explicitly serialized read-only transaction (BEGIN IMMEDIATE + ROLLBACK).
+
+        Acquires SQLite's writer lock (BEGIN IMMEDIATE) so every read path shares
+        one strict total linearization order with ``revoke_pair_enrollment()`` and
+        all mutating enrollment/task transactions:
+        - If a read acquires the lock first, concurrent revocation blocks until the
+          read finishes and releases the lock (cannot commit between session
+          validation and task retrieval).
+        - If revocation acquires the lock first, concurrent reads block until
+          revocation commits, then observe ``status='revoked'`` and fail closed.
+        """
+        with self._read() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    @contextmanager
     def _write(self):
         with self._read() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -262,7 +290,8 @@ class TaskStore:
                 yield db
                 db.execute("COMMIT")
             except BaseException:
-                db.execute("ROLLBACK")
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
                 raise
 
     def _one(self, db, task_id):
@@ -635,7 +664,7 @@ class TaskStore:
         principal = _principal(principal)
         if not isinstance(enrollment_id, str) or not ENROLLMENT_ID_RE.fullmatch(enrollment_id):
             raise TaskError("invalid_input", "Invalid enrollment_id format")
-        with self._read() as db:
+        with self._serialized_read() as db:
             row = db.execute(
                 "SELECT * FROM pair_enrollments WHERE enrollment_id=?",
                 (enrollment_id,),
@@ -654,7 +683,7 @@ class TaskStore:
             raise TaskError("invalid_input", "limit must be 1..200")
         if status is not None and status not in ("pending", "active", "revoked", "superseded"):
             raise TaskError("invalid_input", "Invalid status filter")
-        with self._read() as db:
+        with self._serialized_read() as db:
             if status is None:
                 rows = db.execute(
                     "SELECT * FROM pair_enrollments ORDER BY created_at DESC LIMIT ?",
@@ -670,7 +699,7 @@ class TaskStore:
     def enrollment_event_types(self, enrollment_id: str) -> list[str]:
         if not isinstance(enrollment_id, str) or not ENROLLMENT_ID_RE.fullmatch(enrollment_id):
             raise TaskError("invalid_input", "Invalid enrollment_id format")
-        with self._read() as db:
+        with self._serialized_read() as db:
             row = db.execute(
                 "SELECT enrollment_id FROM pair_enrollments WHERE enrollment_id=?",
                 (enrollment_id,),
@@ -873,7 +902,7 @@ class TaskStore:
         actor = _scope(actor)
         if type(limit) is not int or not 1 <= limit <= 50:
             raise TaskError("invalid_input", "limit must be 1..50")
-        with self._read() as db:
+        with self._serialized_read() as db:
             now = self.clock()
             session_row = self._verify_bound_session(
                 db,
@@ -885,11 +914,23 @@ class TaskStore:
             )
             if session_row is not None:
                 rows = db.execute(
-                    "SELECT * FROM tasks WHERE target_scope=? AND enrollment_id=? AND session_id=? "
-                    "AND expires_at>? "
-                    "AND (status='queued' OR (status='running' AND lease_until<=?)) "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (actor, session_row["enrollment_id"], session_row["session_id"], now, now, limit),
+                    "SELECT t.* FROM tasks t "
+                    "INNER JOIN pair_enrollments e "
+                    "ON e.enrollment_id = t.enrollment_id AND e.session_id = t.session_id "
+                    "WHERE t.target_scope=? AND t.enrollment_id=? AND t.session_id=? "
+                    "AND e.status='active' AND e.session_expires_at>? "
+                    "AND t.expires_at>? "
+                    "AND (t.status='queued' OR (t.status='running' AND t.lease_until<=?)) "
+                    "ORDER BY t.created_at ASC LIMIT ?",
+                    (
+                        actor,
+                        session_row["enrollment_id"],
+                        session_row["session_id"],
+                        now,
+                        now,
+                        now,
+                        limit,
+                    ),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -911,7 +952,7 @@ class TaskStore:
         session_binding: str | None = None,
     ):
         actor = _scope(actor)
-        with self._read() as db:
+        with self._serialized_read() as db:
             now = self.clock()
             session_row = self._verify_bound_session(
                 db,
@@ -1128,7 +1169,7 @@ class TaskStore:
     def event_types(self, actor: str, task_id: str):
         """For operator tests and future diagnostics; no prompt/result content."""
         actor = _scope(actor)
-        with self._read() as db:
+        with self._serialized_read() as db:
             self._authorized(self._one(db, task_id), actor)
             return [
                 row[0] for row in db.execute(

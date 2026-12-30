@@ -71,7 +71,12 @@ Revocation (enroll_pair.py revoke) or Session Expiry
 ```
 
 ### Concurrency & Atomicity Guarantees
-- All enrollment creations, confirmations, revocations, and task mutations execute inside SQLite `BEGIN IMMEDIATE` transactions.
+- All enrollment creations, confirmations, revocations, and task mutations execute inside SQLite `BEGIN IMMEDIATE` transactions (`_write()`).
+- All enrollment-dependent and multi-statement read paths (`list_pending`, `read_task`, `get_enrollment_status`, `list_enrollments`, `enrollment_event_types`, `event_types`) execute inside explicitly serialized read-only SQLite transactions (`_serialized_read()`: `BEGIN IMMEDIATE` followed by read-only `ROLLBACK` on exit).
+- **Strict linearization with revocation:** Because SQLite permits only one `BEGIN IMMEDIATE` transaction at a time (including in WAL mode, where plain `BEGIN DEFERRED` would still allow a concurrent writer to commit ahead of an in-flight snapshot reader), `_serialized_read()` establishes a strict total ordering between every read and `revoke_pair_enrollment()`:
+  1. If a read acquires `BEGIN IMMEDIATE` first, a concurrent `revoke_pair_enrollment()` blocks until the read finishes session validation and task retrieval and releases its lock — revocation cannot commit between `_verify_bound_session()` and the task query.
+  2. If `revoke_pair_enrollment()` acquires `BEGIN IMMEDIATE` first, any concurrent `list_pending()` or `read_task()` blocks until revocation commits, then observes `status = 'revoked'` and fails closed with `enrollment_revoked` (returning zero task data).
+- As defense-in-depth inside `_serialized_read()`, bound `list_pending()` queries also `INNER JOIN pair_enrollments` requiring `status = 'active'` and `session_expires_at > now`.
 - Canonical unordered pair key `pair_key = min(endpoint_a, endpoint_b) + "\0" + max(endpoint_a, endpoint_b)` plus a database-level partial unique index `CREATE UNIQUE INDEX idx_pair_enrollments_one_active ON pair_enrollments(pair_key) WHERE status = 'active'` guarantee at most **one** active enrollment per logical endpoint pair regardless of concurrent confirmations or swapped `(A, B)` / `(B, A)` ordering.
 - Competing pending enrollments for the same pair are atomically marked `superseded` with cleared binding hashes as soon as a winner activates.
 - Single-use challenge updates check `side_{a|b}_confirmed_at IS NULL` inside `BEGIN IMMEDIATE`, guaranteeing concurrent replays of the same challenge produce exactly 1 success and `N-1` `challenge_replayed` failures.
@@ -92,7 +97,7 @@ Revocation (enroll_pair.py revoke) or Session Expiry
 | **Dual-factor endpoint authorization** | Every task operation requires **both** the server-verified transport principal (`oauth:client_id\|subject` or `local:<scope>`) **and** possession of that endpoint's unique 256-bit `session_binding` secret bound to the active `session_id`. |
 | **Same-account unauthorized chat resistance (without secret leak)** | A second conversation C using the same OAuth account as enrolled Conversation A cannot obtain `challenge_a` (already consumed) or `session_binding_a` (never stored in plaintext, never returned by `enrollment_status`), so C cannot read, claim, or submit tasks on A's bound session. |
 | **Cross-endpoint & cross-session isolation** | Endpoint B cannot reuse Endpoint A's `session_binding_a`; tasks created in Session 1 cannot be read, claimed, or modified using Session 2; legacy unbound tasks (`enrollment_id IS NULL`) are never silently trusted in default bound mode. |
-| **Immediate atomic revocation** | Revoking an enrollment wipes its binding hashes and blocks every in-flight or subsequent exchange operation immediately inside SQLite's transaction boundary. |
+| **Immediate atomic revocation** | Revoking an enrollment wipes its binding hashes and linearizes atomically with every exchange read and mutation inside SQLite `BEGIN IMMEDIATE` transactions (revocation cannot commit between session validation and task retrieval, and no read or mutation can succeed after revocation commits). |
 | **No ambiguous duplicate active bindings** | Enforced both in transaction logic and by SQLite's partial unique index `WHERE status = 'active'`. |
 
 ### What it CANNOT Prove (Explicit Non-Claims)
