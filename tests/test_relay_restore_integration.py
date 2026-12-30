@@ -121,6 +121,9 @@ const chrome = {
         if (params.uniqueContextId !== t.uniqueId) {
           throw new Error('Stale uniqueContextId rejected by browser');
         }
+        if (t.verifyDelayMs && t.verifyDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, t.verifyDelayMs));
+        }
         const evalCtx = vm.createContext({
           location: { href: t.url },
           document: createFakeDom(t),
@@ -268,6 +271,8 @@ const ctrl = http.createServer((req, res) => {
       t.bodyText = String(body.text || '');
     } else if (req.url === '/set-close-delay') {
       t.closeDelayMs = Number(body.delay_ms || 0);
+    } else if (req.url === '/set-verify-delay') {
+      t.verifyDelayMs = Number(body.delay_ms || 0);
     } else if (req.url === '/reload-tab') {
       dbgEvents.emit({ tabId: t.id }, 'Runtime.executionContextsCleared', {});
       t.loaderId = t.loaderId + '-reloaded';
@@ -1285,7 +1290,7 @@ console.log('P1_SCOPED_SUBMIT_OK');
         self.assertFalse(body_r.get("closed"))
         self.assertIn(tid_r, list_open_tab_ids(), "Reloaded tab must NOT be closed")
 
-        # 1b. Direct background.js unit check: mismatched / missing local documentBindings rejected
+        # 1b. Direct background.js unit check: missing, mismatched, and invalidated local documentBindings all rejected
         node = shutil.which("node")
         if node:
             ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
@@ -1296,18 +1301,58 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ext = process.argv[1];
 const noop = { addListener() {} };
+const ev = () => { let fn; return { addListener(f) { fn = f; }, emit(...a) { if (fn) fn(...a); } }; };
+const dbgEvents = ev(), dbgDetach = ev(), tabRemoved = ev();
 let removedCount = 0;
+const tabUrl = 'https://gemini.google.com/app';
 const chrome = {
-  debugger: { onEvent: noop, onDetach: noop, async attach() {}, async detach() {}, async sendCommand() { return {}; } },
-  tabs: { onRemoved: noop, async get() { return { id: 7, url: 'https://gemini.google.com/app', status: 'complete' }; }, async remove() { removedCount++; } },
+  debugger: {
+    onEvent: dbgEvents,
+    onDetach: dbgDetach,
+    async attach() {},
+    async detach() {},
+    async sendCommand(_s, method) {
+      if (method === 'Runtime.enable') {
+        dbgEvents.emit({ tabId: 7 }, 'Runtime.executionContextCreated', {
+          context: { id: 1, uniqueId: 'u-7', auxData: { isDefault: true, frameId: 'f-7' } },
+        });
+        return {};
+      }
+      if (method === 'Page.getFrameTree') {
+        return { frameTree: { frame: { id: 'f-7', url: tabUrl, loaderId: 'l-7' } } };
+      }
+      return {};
+    },
+  },
+  tabs: {
+    onRemoved: tabRemoved,
+    async create({ url }) { return { id: 7, url, status: 'complete', title: 'Gemini' }; },
+    async get() { return { id: 7, url: tabUrl, status: 'complete', title: 'Gemini' }; },
+    async remove() { removedCount++; },
+  },
   alarms: { create() {}, onAlarm: noop },
   runtime: { onInstalled: noop, onStartup: noop },
 };
 const ctx = vm.createContext({ chrome, URL, setTimeout, clearTimeout, OrchestraBrowserActions: require(path.join(ext, 'browser_actions.js')) });
 vm.runInContext(fs.readFileSync(path.join(ext, 'background.js'), 'utf8'), ctx);
 (async () => {
+  // Case A: Missing local binding -> rejected
   await assert.rejects(
-    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'a'.repeat(48), expectedUrl: 'https://gemini.google.com/app' }),
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'a'.repeat(48), expectedUrl: tabUrl }),
+    /Local document binding missing, invalidated, or mismatched/
+  );
+  // Establish real local binding 'a'.repeat(48) via open_tab
+  const opened = await ctx.handleAction('open_tab', { url: tabUrl, bindingId: 'a'.repeat(48) });
+  assert.equal(opened.document_binding_id, 'a'.repeat(48));
+  // Case B: Mismatched local binding ('b'.repeat(48) != 'a'.repeat(48)) -> rejected
+  await assert.rejects(
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'b'.repeat(48), expectedUrl: tabUrl }),
+    /Local document binding missing, invalidated, or mismatched/
+  );
+  // Case C: Invalidated local binding (debugger detached) -> rejected even with original bindingId
+  dbgDetach.emit({ tabId: 7 });
+  await assert.rejects(
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'a'.repeat(48), expectedUrl: tabUrl }),
     /Local document binding missing, invalidated, or mismatched/
   );
   assert.equal(removedCount, 0);
@@ -1352,6 +1397,52 @@ vm.runInContext(fs.readFileSync(path.join(ext, 'background.js'), 'utf8'), ctx);
         self.assertEqual(res_dup_close[0], 409, f"Concurrent close-tab must be blocked with 409: {res_dup_close}")
         self.assertEqual(res_verify[0], 409, f"Concurrent verify-restore mid-close must be blocked with 409: {res_verify}")
         self.assertNotIn(tid_c, list_open_tab_ids())
+
+        # 3. Reverse TOCTOU race: verify-restore starts FIRST -> concurrent close-tab & verify-restore MUST get 409
+        t_vfirst = open_tab("https://gemini.google.com/app")
+        tid_v = str(t_vfirst["id"])
+        bind_v = str(t_vfirst["document_binding_id"])
+        nonce_v = "rc_verify_first_race_nonce"
+        hsha_v = "c" * 64
+        snap_v = "d" * 64
+        self._ctrl_post("/set-dom", {"tab_id": tid_v, "text": f"{nonce_v} {hsha_v} {snap_v}"})
+        self._ctrl_post("/set-verify-delay", {"tab_id": tid_v, "delay_ms": 250})
+
+        verify_first_payload = {
+            "tab_id": tid_v,
+            "expected_url": t_vfirst["url"],
+            "expected_document_binding": bind_v,
+            "restore_challenge_nonce": nonce_v,
+            "expected_handoff_sha256": hsha_v,
+            "expected_task_snapshot_hash": snap_v,
+            "expected_evidence_hash": None,
+        }
+        close_after_payload = {
+            "tab_id": tid_v,
+            "expected_url": t_vfirst["url"],
+            "expected_document_binding": bind_v,
+        }
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_v_primary = pool.submit(post_relay, "/orchestra/verify-restore", verify_first_payload)
+            f_c_mid = pool.submit(delayed_racer, "/orchestra/close-tab", close_after_payload)
+            f_v_dup = pool.submit(delayed_racer, "/orchestra/verify-restore", verify_first_payload)
+            res_v_primary = f_v_primary.result(timeout=10)
+            res_c_mid = f_c_mid.result(timeout=10)
+            res_v_dup = f_v_dup.result(timeout=10)
+
+        self.assertEqual(res_v_primary[0], 200, f"Primary verify-restore failed: {res_v_primary}")
+        self.assertTrue(res_v_primary[1].get("verified"))
+        self.assertEqual(res_c_mid[0], 409, f"Concurrent close-tab mid-verify must be blocked with 409: {res_c_mid}")
+        self.assertEqual(res_v_dup[0], 409, f"Concurrent verify-restore mid-verify must be blocked with 409: {res_v_dup}")
+        self.assertIn(tid_v, list_open_tab_ids(), "Tab must remain open after blocked mid-verify close")
+
+        # After verify-restore completes, owner reservation is released and close-tab succeeds cleanly
+        self._ctrl_post("/set-verify-delay", {"tab_id": tid_v, "delay_ms": 0})
+        code_post, body_post = post_relay("/orchestra/close-tab", close_after_payload)
+        self.assertEqual(code_post, 200, f"Close-tab after verify-restore should succeed: {code_post} {body_post}")
+        self.assertTrue(body_post.get("closed"))
+        self.assertNotIn(tid_v, list_open_tab_ids())
 
 
 if __name__ == "__main__":

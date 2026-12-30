@@ -475,6 +475,9 @@ function createRelayServer({
         writeJson(res, 409, { verified: false, error: "Target tab currently has an active exclusive page owner" });
         return;
       }
+      const verifyOwner = { verifying: true };
+      pageOwners.set(tabIdStr, verifyOwner);
+      let verifyUncertain = false;
       try {
         const verified = await sendToExtension("verify_restore", {
           tabId: Number(tabIdStr),
@@ -487,7 +490,14 @@ function createRelayServer({
         });
         writeJson(res, 200, verified);
       } catch (err) {
+        if (/timed out|disconnected|not connected/i.test(String(err && err.message))) {
+          verifyUncertain = true;
+        }
         writeJson(res, 502, { verified: false, error: (err && err.message) || "Extension restore verification failed" });
+      } finally {
+        if (!verifyUncertain && pageOwners.get(tabIdStr) === verifyOwner) {
+          pageOwners.delete(tabIdStr);
+        }
       }
       return;
     }
