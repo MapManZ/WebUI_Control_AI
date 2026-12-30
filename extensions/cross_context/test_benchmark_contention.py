@@ -206,6 +206,50 @@ class ContentionBenchmarkTests(unittest.TestCase):
         self.assertFalse(is_leak2)
         self.assertTrue(ret_after2)
 
+    def test_worker_timeout_terminates_all_started_processes(self):
+        class FakeProcess:
+            def __init__(self, *, timeout_first=False, ignore_terminate=False):
+                self.timeout_first = timeout_first
+                self.ignore_terminate = ignore_terminate
+                self.terminated = False
+                self.killed = False
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                if self.timeout_first and not self.terminated:
+                    raise subprocess.TimeoutExpired("fake-worker", timeout)
+                return "", ""
+
+            def terminate(self):
+                self.terminated = True
+                if not self.ignore_terminate:
+                    self.returncode = -15
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    raise subprocess.TimeoutExpired("fake-worker", timeout)
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+
+        timed_out = FakeProcess(timeout_first=True)
+        stubborn_peer = FakeProcess(ignore_terminate=True)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            benchmark_contention._communicate_workers(
+                [timed_out, stubborn_peer], timeout_seconds=0.01
+            )
+
+        self.assertTrue(timed_out.terminated)
+        self.assertTrue(stubborn_peer.terminated)
+        self.assertTrue(stubborn_peer.killed)
+        self.assertEqual(timed_out.returncode, -15)
+        self.assertEqual(stubborn_peer.returncode, -9)
+
     def test_percentiles_nearest_rank_convention(self):
         empty = benchmark_contention._percentiles([])
         self.assertEqual(empty["count"], 0)
