@@ -61,21 +61,31 @@ The following files were fetched from the validated baseline SHA.
 
 PR #11's historical exact-head run `52742376094` tested `f8f611351957f1e77de0ce46c291059906fda8bc` before PR #13's baseline repairs were integrated. Its two Cross Context lanes passed, but Core failed 5 of 383 tests. This remains valid historical evidence for that SHA; it must not be overwritten or described as a current-main failure.
 
-PR #13 subsequently merged the test-only fixes. The next valid proof is a fresh Windows Regression run on a revision containing both PR #11 and PR #13. At the time this document was prepared, the exact-baseline push run was:
+PR #13 subsequently merged the test-only fixes. The integrated-baseline push run was then completed and all three required jobs succeeded:
 - Run ID: `52747989707`
 - Workflow: `Windows Regression`
 - Tested SHA: `29e87299c4d3e18a9388dc1fab300110d9b0175e`
-- Observed state: `in_progress`
-- Disposition: **IN_PROGRESS — no pass/fail conclusion yet**.
+- Overall conclusion: **SUCCESS**.
+- Job IDs: Core `163257553431`; HTTP/JWT `163257553834`; stdlib `163257554088`.
 
-Re-check the run and inspect all three job logs/artifacts before making a current CI claim. A green aggregate conclusion alone is insufficient if required modules were skipped or logs are missing.
+Raw job logs were fetched and inspected:
+- **Core Orchestra + Relay:** `Ran 385 tests`, `OK`; the three documented environment-bound acceptance tests were skipped by the workflow filter. The log also contains a Doctor diagnostic report with unavailable runner-local tools (Bun, Moli, uv and CLI harnesses), missing workstation-specific REA root, and a TEMP/TMP health warning followed by a scoped fallback. Those diagnostic messages do not change the unittest result or job conclusion, but they are not evidence that those machine-bound capabilities work on the hosted runner. A Node `punycode` deprecation warning was also emitted during cleanup.
+- **Cross Context HTTP + JWT/JWKS:** 70 tests passed in the main HTTP suite and 3 bridge tests passed in the additional bridge suite (73 total). The log contains an asyncio slow-task diagnostic during the cross-transport enrollment test; the test passed.
+- **Cross Context stdlib:** `Ran 40 tests`, `OK (skipped=1)`. The single skip is the optional HTTP-dependent cross-transport test, which is exercised in the isolated HTTP/JWT lane.
+
+Artifacts:
+- Core: https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707/artifacts/18239658831
+- HTTP/JWT: https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707/artifacts/18238639453
+- stdlib: https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707/artifacts/18239309433
+
+This is a **hosted regression PASS for the exact integrated baseline SHA**, not live-provider acceptance, production acceptance, or proof of the machine-bound Doctor checks. The historical PR #11 failure on its older SHA remains preserved as historical evidence.
 
 ### 5.2 Evidence provenance
 
 | Evidence | Status | Limitation |
 |---|---|---|
 | Source review | Prior exact-SHA reviews exist for PR #3, #7, #12 and #13 | Review acceptance is tied to the reviewed SHA and is not runtime acceptance. |
-| Hosted Windows CI | Exact integrated-baseline run `52747989707` was in progress at document time | Pending until all three required jobs and their logs are inspected. |
+| Hosted Windows CI | **PASS** — run `52747989707` on exact SHA `29e87299c4d3e18a9388dc1fab300110d9b0175e`; Core 385, HTTP/JWT 73, stdlib 39 passed + 1 optional skip | Hosted regression only; machine-bound Doctor diagnostics remain non-accepted and live-provider/production gates remain separate. |
 | PR #12 benchmark tests and standard profile | Reported by AGY as local Windows runs | Not independently executed by WebUI and not hosted CI evidence. |
 | Live ChatGPT / Claude / Gemini acceptance | **NOT RUN / BLOCKED** | Requires separately authorized provider access, approved identity/transport setup and owner authorization. |
 | Production activation | **NOT AUTHORIZED** | Requires a separate Project Owner decision and operational gate. |
