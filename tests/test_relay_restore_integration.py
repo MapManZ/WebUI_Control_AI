@@ -703,6 +703,229 @@ const call = (expectedUrl) => bgCtx.handleAction('cdp_command', {
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("SPA_AND_PROSEMIRROR_OK", proc.stdout)
 
+    def test_05_p1_unrelated_form_submit_never_clicked_and_scoped_prosemirror_fallback(self) -> None:
+        """P1 adversarial regression: submit_prompt must NEVER click an unrelated form's submit button."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node unavailable")
+        ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
+        driver = r"""
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const vm = require('node:vm');
+const actions = require(path.join(process.argv[1], 'browser_actions.js'));
+
+// Case 1: Formless ChatGPT ProseMirror + unrelated <form><button type="submit"> (no KeyboardEvent)
+{
+  let unrelatedSubmitClicks = 0;
+  const unrelatedForm = { id: 'unrelated-billing-form' };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'hello world',
+    innerText: 'hello world',
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "form button[type='submit']" || s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'hello world' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, false, 'Must refuse clicking unrelated form submit button');
+  assert.equal(unrelatedSubmitClicks, 0, 'Unrelated form submit button must NEVER be clicked');
+}
+
+// Case 2: Formless ChatGPT ProseMirror + unrelated form WITH KeyboardEvent -> Enter fires on composer only
+{
+  let unrelatedSubmitClicks = 0;
+  let enterDispatched = 0;
+  const unrelatedForm = { id: 'unrelated-form' };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'prosemirror fallback',
+    innerText: 'prosemirror fallback',
+    closest() { return null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent(ev) { if (ev && ev.key === 'Enter') enterDispatched++; },
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  class FakeKeyboardEvent {
+    constructor(type, init) { this.type = type; Object.assign(this, init || {}); }
+  }
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+    KeyboardEvent: FakeKeyboardEvent,
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'prosemirror fallback' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, true);
+  assert.equal(unrelatedSubmitClicks, 0, 'Unrelated form submit must NEVER be clicked');
+  assert.equal(enterDispatched, 1, 'ProseMirror Enter fallback must dispatch on composer');
+}
+
+// Case 3: Composer inside its OWN <form> + unrelated <form> earlier in document -> clicks ONLY composer submit
+{
+  let unrelatedSubmitClicks = 0;
+  let composerSubmitClicks = 0;
+  const unrelatedForm = { id: 'other-form' };
+  const composerForm = {
+    id: 'composer-form',
+    contains(el) { return el === composerBtn || el === pm; },
+    querySelector(s) {
+      if (s.includes("button[type='submit']")) return composerBtn;
+      return null;
+    },
+  };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const composerBtn = {
+    form: composerForm,
+    closest(sel) { return sel === 'form' ? composerForm : null; },
+    click() { composerSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const pm = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'scoped composer submit',
+    innerText: 'scoped composer submit',
+    closest(sel) { return sel === 'form' ? composerForm : null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: pm,
+    querySelector(s) {
+      if (s === "div.ProseMirror[contenteditable='true']") return pm;
+      if (s === "button[data-testid='send-button']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://chatgpt.com/' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'scoped composer submit' }, 'https://chatgpt.com/').params.expression,
+    ctx
+  );
+  assert.equal(res, true);
+  assert.equal(composerSubmitClicks, 1, 'Composer form submit button must be clicked');
+  assert.equal(unrelatedSubmitClicks, 0, 'Unrelated form submit button must NEVER be clicked');
+}
+
+// Case 4: Gemini input-area-v2 scoped button.send-button + unrelated feedback form button
+{
+  let unrelatedSubmitClicks = 0;
+  let geminiClicks = 0;
+  const unrelatedForm = { id: 'feedback-form' };
+  const unrelatedBtn = {
+    form: unrelatedForm,
+    closest(sel) { return sel === 'form' ? unrelatedForm : null; },
+    click() { unrelatedSubmitClicks++; },
+    getAttribute() { return null; },
+  };
+  const geminiBtn = {
+    closest() { return null; },
+    click() { geminiClicks++; },
+    getAttribute() { return null; },
+  };
+  const inputArea = {
+    contains(el) { return el === geminiBtn || el === ql; },
+    querySelector(s) { return s === 'button.send-button' ? geminiBtn : null; },
+  };
+  const ql = {
+    tagName: 'DIV',
+    isContentEditable: true,
+    textContent: 'gemini live scoped',
+    innerText: 'gemini live scoped',
+    closest(sel) { return sel.includes('input-area-v2') ? inputArea : null; },
+    focus() { doc.activeElement = this; },
+    dispatchEvent() {},
+  };
+  const doc = {
+    activeElement: ql,
+    querySelector(s) {
+      if (s === "div.ql-editor[contenteditable='true']") return ql;
+      if (s === "button[aria-label='Send message']") return unrelatedBtn;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  const ctx = vm.createContext({
+    document: doc,
+    location: { href: 'https://gemini.google.com/app' },
+    HTMLTextAreaElement: class {},
+    Event: class {},
+    InputEvent: class {},
+  });
+  const res = vm.runInContext(
+    actions.build('submit_prompt', { prompt: 'gemini live scoped' }, 'https://gemini.google.com/app').params.expression,
+    ctx
+  );
+  assert.equal(res, true);
+  assert.equal(geminiClicks, 1);
+  assert.equal(unrelatedSubmitClicks, 0);
+}
+
+console.log('P1_SCOPED_SUBMIT_OK');
+"""
+        proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("P1_SCOPED_SUBMIT_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

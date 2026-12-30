@@ -5,7 +5,7 @@ const PROFILES = {
   "chatgpt": {
     "selectors": {
       "input": "#prompt-textarea, div.ProseMirror[contenteditable='true'], div[role='textbox'][contenteditable='true'], textarea[name='prompt-textarea'], textarea[placeholder*='ChatGPT'], [contenteditable='true'][data-placeholder], [contenteditable='true'][aria-label]",
-      "send": "button[data-testid='send-button'], button#composer-submit-button, button[aria-label='Send prompt'], button[aria-label='Send message'], button[aria-label*='Send'], form button[type='submit']",
+      "send": "button[data-testid='send-button'], button#composer-submit-button, button[aria-label='Send prompt'], button[aria-label='Send message']",
       "assistant": "div[data-message-author-role='assistant'], [data-chatgpt-assistant-response] [data-response-body], div[data-response-body], [data-turn-response='answer'], [data-message-author-role='assistant']"
     },
     "auth_selectors": "input[type='password']",
@@ -39,7 +39,7 @@ const PROFILES = {
   "gemini": {
     "selectors": {
       "input": "div.ql-editor[contenteditable='true'], rich-textarea div[contenteditable='true'], div[role='textbox'][contenteditable='true']",
-      "send": "button.send-button, button[aria-label='Send message'], button[aria-label*='Send']",
+      "send": "button.send-button, button[aria-label='Send message']",
       "assistant": "message-content.model-response-text, model-response message-content, .model-response-text"
     },
     "auth_selectors": "input[type='password']",
@@ -333,15 +333,22 @@ function build(name, args, expectedUrl) {
         "const norm=(t)=>String(t||'').replace(/\\r\\n/g,'\\n').replace(/\\n+/g,'\\n').trim();" +
         "const expected=" + JSON.stringify(prompt) + ";" +
         "if (norm(inp.value || inp.innerText || inp.textContent) !== norm(expected)) return false;" +
-        "let btn=qFirst(" + JSON.stringify(sel.send) + ");" +
-        "if(!btn && typeof inp.closest==='function'){" +
-        "const frm=inp.closest('form');" +
-        "if(frm){" +
-        "btn=frm.querySelector(\"button[data-testid*='send'], button[type='submit'], button[aria-label*='Send' i], button[aria-label*='Submit' i], button[aria-label*='ส่ง']\");" +
-        "if(!btn){const bs=Array.from(frm.querySelectorAll('button')).filter(b=>!b.disabled && b.getAttribute('aria-disabled')!=='true'); if(bs.length) btn=bs[bs.length-1];}" +
+        "const qFirstIn=(root,s)=>{if(!root||typeof root.querySelector!=='function')return null;for(const p of String(s||'').split(',')){const t=p.trim();if(!t)continue;const el=root.querySelector(t);if(el)return el;}return null;};" +
+        "const composerForm=inp.form||(typeof inp.closest==='function'?inp.closest('form'):null);" +
+        "const composerRoot=composerForm||(typeof inp.closest==='function'?inp.closest('[data-testid*=\"composer\"], [class*=\"composer\"], input-area-v2, .input-area-container, [role=\"form\"]'):null);" +
+        "const isOwnedByComposer=(b)=>{if(!b)return false;const bf=b.form||(typeof b.closest==='function'?b.closest('form'):null);if(composerForm){if(bf&&bf!==composerForm)return false;if(typeof composerForm.contains==='function'&&!composerForm.contains(b)&&b.form!==composerForm)return false;return true;}if(bf)return false;if(composerRoot&&typeof composerRoot.contains==='function'&&!composerRoot.contains(b))return false;return true;};" +
+        "let btn=null;" +
+        "if(composerForm){" +
+        "btn=qFirstIn(composerForm," + JSON.stringify(sel.send) + ");" +
+        "if(!btn&&typeof composerForm.querySelector==='function'){" +
+        "btn=composerForm.querySelector(\"button[data-testid*='send'], button[type='submit'], button[aria-label='Send prompt'], button[aria-label='Send message'], button[aria-label='Submit'], button[aria-label='ส่ง']\");" +
         "}" +
+        "}else if(composerRoot){" +
+        "btn=qFirstIn(composerRoot," + JSON.stringify(sel.send) + ");" +
+        "}else{" +
+        "btn=qFirst(" + JSON.stringify(sel.send) + ");" +
         "}" +
-        "if(btn && !btn.disabled && btn.getAttribute('aria-disabled')!=='true' && !(inp.form && btn.form !== inp.form)){ btn.click(); return true; }" +
+        "if(btn && !btn.disabled && btn.getAttribute('aria-disabled')!=='true' && isOwnedByComposer(btn)){ btn.click(); return true; }" +
         "if(inp.isContentEditable && typeof KeyboardEvent==='function'){" +
         "inp.focus();" +
         "inp.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
