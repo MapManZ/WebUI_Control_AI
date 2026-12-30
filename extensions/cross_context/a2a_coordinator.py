@@ -502,6 +502,18 @@ class A2ACoordinator:
                     updated_at REAL NOT NULL,
                     expires_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS a2a_task_participants(
+                    task_id TEXT NOT NULL REFERENCES a2a_tasks(task_id),
+                    agent_id TEXT NOT NULL REFERENCES a2a_agents(agent_id),
+                    role TEXT NOT NULL CHECK (role IN ('OWNER','ASSIGNEE','PARTICIPANT')),
+                    status TEXT NOT NULL CHECK (status IN ('ACTIVE','REMOVED','REVOKED')),
+                    added_by TEXT NOT NULL,
+                    added_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (task_id, agent_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_a2a_task_participants_agent
+                    ON a2a_task_participants(agent_id, status);
                 CREATE TABLE IF NOT EXISTS a2a_messages(
                     message_id TEXT PRIMARY KEY,
                     correlation_id TEXT NOT NULL,
@@ -829,6 +841,10 @@ class A2ACoordinator:
                 "UPDATE a2a_claims SET status='REVOKED' WHERE agent_id=? AND status='ACTIVE'",
                 (agent_id,),
             ).rowcount
+            db.execute(
+                "UPDATE a2a_task_participants SET status='REVOKED', updated_at=? WHERE agent_id=? AND status='ACTIVE'",
+                (now, agent_id),
+            )
             self._audit(
                 db,
                 event_type="agent_revoked",
@@ -999,6 +1015,23 @@ class A2ACoordinator:
                     now + ttl_seconds,
                 ),
             )
+            db.execute(
+                """
+                INSERT INTO a2a_task_participants(
+                    task_id, agent_id, role, status, added_by, added_at, updated_at
+                ) VALUES (?,?,'OWNER','ACTIVE',?,?,?)
+                """,
+                (task_id, owner_agent_id, owner_agent_id, now, now),
+            )
+            if assignee_agent_id is not None and assignee_agent_id != owner_agent_id:
+                db.execute(
+                    """
+                    INSERT INTO a2a_task_participants(
+                        task_id, agent_id, role, status, added_by, added_at, updated_at
+                    ) VALUES (?,?,'ASSIGNEE','ACTIVE',?,?,?)
+                    """,
+                    (task_id, assignee_agent_id, owner_agent_id, now, now),
+                )
             self._audit(
                 db,
                 event_type="task_created",
@@ -1011,6 +1044,157 @@ class A2ACoordinator:
             )
             row = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
             return self._task_dict(row)
+
+    @staticmethod
+    def _assert_task_participant(
+        db, *, task_id: str, agent_id: str, role_label: str = "actor"
+    ) -> None:
+        """Enforce explicit, active task-membership authorization inside a DB transaction.
+
+        Policy:
+        - Membership is explicitly tracked in `a2a_task_participants` (initialized from
+          `owner_agent_id` and `assignee_agent_id` on `create_task`, and managed via
+          Project Owner-granted `add_task_participant` / `remove_task_participant`).
+        - Historical `a2a_messages` rows NEVER grant continuing membership.
+        - Removal (`status='REMOVED'`) or global agent revocation (`status='REVOKED'`)
+          immediately revokes read, message, claim, and transition authorization.
+        """
+        row = db.execute(
+            """
+            SELECT p.status AS p_status, a.status AS a_status
+            FROM a2a_task_participants p
+            JOIN a2a_agents a ON a.agent_id = p.agent_id
+            WHERE p.task_id=? AND p.agent_id=?
+            """,
+            (task_id, agent_id),
+        ).fetchone()
+        if row is None or row["p_status"] != "ACTIVE" or row["a_status"] != "ACTIVE":
+            raise CoordinatorError(
+                "task_unauthorized",
+                f"Agent {agent_id!r} ({role_label}) is not an ACTIVE participant of task {task_id!r}",
+            )
+
+    def add_task_participant(
+        self,
+        *,
+        task_id: str,
+        agent_id: str,
+        owner_grant: str,
+        role: str = "PARTICIPANT",
+    ) -> dict[str, Any]:
+        """Explicitly add (or re-activate) an ACTIVE agent as a task participant (Owner-only)."""
+        if role not in ("ASSIGNEE", "PARTICIPANT"):
+            raise CoordinatorError("invalid_input", "role must be 'ASSIGNEE' or 'PARTICIPANT'")
+        now = float(self.clock())
+        with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db,
+                owner_grant,
+                expected_action="add_task_participant",
+                expected_target=f"{task_id}:{agent_id}",
+            )
+            task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
+            if task["stopped"] or task["status"] in TERMINAL_TASK_STATES:
+                raise CoordinatorError("task_unavailable", f"Cannot modify participants on task {task_id}")
+            agent = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (agent_id,)).fetchone()
+            if agent is None or agent["status"] != "ACTIVE":
+                raise CoordinatorError("agent_inactive", f"Agent is not ACTIVE: {agent_id}")
+            existing = db.execute(
+                "SELECT role, status FROM a2a_task_participants WHERE task_id=? AND agent_id=?",
+                (task_id, agent_id),
+            ).fetchone()
+            effective_role = "OWNER" if (existing is not None and existing["role"] == "OWNER") else role
+            db.execute(
+                """
+                INSERT INTO a2a_task_participants(
+                    task_id, agent_id, role, status, added_by, added_at, updated_at
+                ) VALUES (?,?,?,'ACTIVE',?,?,?)
+                ON CONFLICT(task_id, agent_id) DO UPDATE SET
+                    role=excluded.role,
+                    status='ACTIVE',
+                    added_by=excluded.added_by,
+                    updated_at=excluded.updated_at
+                """,
+                (task_id, agent_id, effective_role, verified_owner, now, now),
+            )
+            self._audit(
+                db,
+                event_type="task_participant_added",
+                actor_id=verified_owner,
+                task_id=task_id,
+                correlation_id=task["correlation_id"],
+                resulting_state="ACTIVE",
+                reason_code=f"agent={agent_id};role={effective_role}",
+            )
+            row = db.execute(
+                "SELECT * FROM a2a_task_participants WHERE task_id=? AND agent_id=?",
+                (task_id, agent_id),
+            ).fetchone()
+            return dict(row)
+
+    def remove_task_participant(
+        self,
+        *,
+        task_id: str,
+        agent_id: str,
+        owner_grant: str,
+        reason: str = "owner_removed",
+    ) -> dict[str, Any]:
+        """Explicitly remove a non-owner task participant and revoke their active claims on that task."""
+        now = float(self.clock())
+        with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db,
+                owner_grant,
+                expected_action="remove_task_participant",
+                expected_target=f"{task_id}:{agent_id}",
+            )
+            task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
+            existing = db.execute(
+                "SELECT * FROM a2a_task_participants WHERE task_id=? AND agent_id=?",
+                (task_id, agent_id),
+            ).fetchone()
+            if existing is None:
+                raise CoordinatorError("unknown_participant", f"Agent {agent_id!r} is not a participant of {task_id!r}")
+            if existing["role"] == "OWNER":
+                raise CoordinatorError("cannot_remove_task_owner", "Cannot remove task OWNER participant")
+            db.execute(
+                "UPDATE a2a_task_participants SET status='REMOVED', updated_at=? WHERE task_id=? AND agent_id=?",
+                (now, task_id, agent_id),
+            )
+            revoked_claims = db.execute(
+                "UPDATE a2a_claims SET status='REVOKED' WHERE task_id=? AND agent_id=? AND status='ACTIVE'",
+                (task_id, agent_id),
+            ).rowcount
+            self._audit(
+                db,
+                event_type="task_participant_removed",
+                actor_id=verified_owner,
+                task_id=task_id,
+                correlation_id=task["correlation_id"],
+                prior_state=existing["status"],
+                resulting_state="REMOVED",
+                reason_code=f"agent={agent_id};{reason};claims_revoked={revoked_claims}",
+            )
+            updated = db.execute(
+                "SELECT * FROM a2a_task_participants WHERE task_id=? AND agent_id=?",
+                (task_id, agent_id),
+            ).fetchone()
+            out = dict(updated)
+            out["revoked_active_claims"] = revoked_claims
+            return out
+
+    def list_task_participants(self, task_id: str) -> list[dict[str, Any]]:
+        with self.store._serialized_read() as db:
+            rows = db.execute(
+                "SELECT * FROM a2a_task_participants WHERE task_id=? ORDER BY added_at ASC, agent_id ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def transition_task(
         self,
@@ -1035,6 +1219,7 @@ class A2ACoordinator:
             row = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
+            self._assert_task_participant(db, task_id=task_id, agent_id=actor_id, role_label="actor")
             if row["stopped"]:
                 raise CoordinatorError("owner_stopped", f"Task is stopped by Project Owner: {task_id}")
             if row["expires_at"] <= now:
@@ -1086,24 +1271,13 @@ class A2ACoordinator:
             return self._task_dict(row)
 
     def get_task_for_agent(self, task_id: str, *, sender_attestation: str) -> dict[str, Any]:
-        """Return task metadata ONLY if the attested ACTIVE agent is authorized for that task."""
+        """Return task metadata ONLY if the attested ACTIVE agent is an explicit ACTIVE participant."""
         with self.store._serialized_read() as db:
             verified_agent_id, _transport_id = self._verify_transport_sender(db, sender_attestation)
             row = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
-            authorized = verified_agent_id in (row["owner_agent_id"], row["assignee_agent_id"])
-            if not authorized:
-                participant = db.execute(
-                    "SELECT 1 FROM a2a_messages WHERE task_id=? AND (sender_id=? OR target_id=?) LIMIT 1",
-                    (task_id, verified_agent_id, verified_agent_id),
-                ).fetchone()
-                authorized = participant is not None
-            if not authorized:
-                raise CoordinatorError(
-                    "task_unauthorized",
-                    f"Agent {verified_agent_id!r} is not authorized to read task {task_id!r}",
-                )
+            self._assert_task_participant(db, task_id=task_id, agent_id=verified_agent_id, role_label="reader")
             return self._task_dict(row)
 
     @staticmethod
@@ -1225,6 +1399,24 @@ class A2ACoordinator:
                     f"Verified transport sender {authenticated_sender_id!r} != envelope sender_id {v['sender_id']!r}",
                 )
 
+            # Verify task exists and BOTH sender and target are explicit ACTIVE task participants
+            # BEFORE idempotency replay, turn-budget consumption, or state mutation (P1).
+            task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (v["task_id"],)).fetchone()
+            if task is None:
+                raise CoordinatorError("unknown_task", f"Unknown task: {v['task_id']}")
+            sender = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (v["sender_id"],)).fetchone()
+            if sender is None or sender["status"] != "ACTIVE":
+                raise CoordinatorError("agent_revoked", f"Sender agent is not ACTIVE: {v['sender_id']}")
+            target = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (v["target_id"],)).fetchone()
+            if target is None or target["status"] != "ACTIVE":
+                raise CoordinatorError("agent_inactive", f"Target agent is not ACTIVE: {v['target_id']}")
+            self._assert_task_participant(
+                db, task_id=task["task_id"], agent_id=authenticated_sender_id, role_label="sender"
+            )
+            self._assert_task_participant(
+                db, task_id=task["task_id"], agent_id=v["target_id"], role_label="target"
+            )
+
             # Idempotent replay check BEFORE turn consumption or state mutation
             dup = db.execute(
                 "SELECT * FROM a2a_messages WHERE message_id=?", (v["message_id"],)
@@ -1244,16 +1436,6 @@ class A2ACoordinator:
                     "untrusted_payload": True,
                 }
             else:
-                sender = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (v["sender_id"],)).fetchone()
-                if sender is None or sender["status"] != "ACTIVE":
-                    raise CoordinatorError("agent_revoked", f"Sender agent is not ACTIVE: {v['sender_id']}")
-                target = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (v["target_id"],)).fetchone()
-                if target is None or target["status"] != "ACTIVE":
-                    raise CoordinatorError("agent_inactive", f"Target agent is not ACTIVE: {v['target_id']}")
-
-                task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (v["task_id"],)).fetchone()
-                if task is None:
-                    raise CoordinatorError("unknown_task", f"Unknown task: {v['task_id']}")
                 if task["stopped"]:
                     raise CoordinatorError("owner_stopped", f"Task is stopped by Project Owner: {v['task_id']}")
                 if task["status"] in TERMINAL_TASK_STATES:
@@ -1428,6 +1610,7 @@ class A2ACoordinator:
             task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
             if task is None or task["stopped"] or task["status"] in TERMINAL_TASK_STATES:
                 raise CoordinatorError("task_unavailable", f"Task cannot acquire claim: {task_id}")
+            self._assert_task_participant(db, task_id=task_id, agent_id=agent_id, role_label="claimant")
 
             # Check all non-expired ACTIVE claims in the same repo for branch or path overlap
             active_claims = db.execute(
@@ -1517,6 +1700,7 @@ class A2ACoordinator:
                 raise CoordinatorError("unknown_claim", f"Unknown claim: {claim_id}")
             if row["agent_id"] != agent_id:
                 raise CoordinatorError("claim_holder_mismatch", "Only current claim holder may renew")
+            self._assert_task_participant(db, task_id=row["task_id"], agent_id=agent_id, role_label="claimant")
             if row["status"] != "ACTIVE" or row["expires_at"] <= now:
                 if row["status"] == "ACTIVE" and row["expires_at"] <= now:
                     db.execute("UPDATE a2a_claims SET status='EXPIRED' WHERE claim_id=?", (claim_id,))
@@ -1982,6 +2166,28 @@ class A2AControlPlane:
         )
         return self.coordinator.stop_task(task_id=task_id, owner_grant=grant, reason=reason)
 
+    def owner_add_task_participant(
+        self, *, owner_secret: str, task_id: str, agent_id: str, role: str = "PARTICIPANT"
+    ) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="add_task_participant", target=f"{task_id}:{agent_id}"
+        )
+        return self.coordinator.add_task_participant(
+            task_id=task_id, agent_id=agent_id, owner_grant=grant, role=role
+        )
+
+    def owner_remove_task_participant(
+        self, *, owner_secret: str, task_id: str, agent_id: str, reason: str = "owner_removed"
+    ) -> dict[str, Any]:
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="remove_task_participant", target=f"{task_id}:{agent_id}"
+        )
+        return self.coordinator.remove_task_participant(
+            task_id=task_id, agent_id=agent_id, owner_grant=grant, reason=reason
+        )
+
     def _authenticate_agent_and_attest(self, auth: dict[str, Any]) -> tuple[VerifiedTransportPrincipal, str]:
         if not isinstance(auth, dict):
             raise CoordinatorError("authority_denied", "Missing IPC auth object")
@@ -2053,6 +2259,20 @@ class A2AControlPlane:
                 owner_secret=owner_secret,
                 task_id=params.get("task_id"),
                 reason=params.get("reason", "owner_stopped"),
+            )
+        if route == "/a2a/owner/add_task_participant":
+            return self.owner_add_task_participant(
+                owner_secret=owner_secret,
+                task_id=params.get("task_id"),
+                agent_id=params.get("agent_id"),
+                role=params.get("role", "PARTICIPANT"),
+            )
+        if route == "/a2a/owner/remove_task_participant":
+            return self.owner_remove_task_participant(
+                owner_secret=owner_secret,
+                task_id=params.get("task_id"),
+                agent_id=params.get("agent_id"),
+                reason=params.get("reason", "owner_removed"),
             )
         raise CoordinatorError("unknown_route", f"Unknown owner IPC route: {route}")
 

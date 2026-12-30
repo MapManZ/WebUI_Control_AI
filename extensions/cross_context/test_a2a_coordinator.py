@@ -409,7 +409,7 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
 
     def test_05_github_sync_exact_sha_binding_stale_review_invalidation_and_pr_diff_conflicts(self):
         t1 = self.coord.create_task(
-            task_id="T-GH-1", repo=REPO, owner_agent_id="agy", pr_number=24, exact_sha=SHA_1
+            task_id="T-GH-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui", pr_number=24, exact_sha=SHA_1
         )
         t_other = self.coord.create_task(
             task_id="T-GH-2", repo=REPO, owner_agent_id="webui", pr_number=99, exact_sha=SHA_1
@@ -773,8 +773,77 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
                 outsider_client.get_task("T-IPC-1")
             self.assertEqual(unauth_read.exception.code, "task_unauthorized")
 
-            # Impersonation via IPC rejected
+            # P1(a) Review #6564933574: Unrelated enrolled ACTIVE agent CANNOT inject messages
+            # or exhaust turn budget on another agent's task (repeat > max_turns=5).
             now_real = datetime.now(tz=timezone.utc).timestamp()
+            for seq_attempt in range(1, 7):
+                inject_env = {
+                    "schema_version": CONTRACT_VERSION,
+                    "message_id": str(uuid.uuid4()),
+                    "correlation_id": task["correlation_id"],
+                    "task_id": "T-IPC-1",
+                    "sender_id": "outsider",
+                    "target_id": "agy",
+                    "msg_type": "PROGRESS",
+                    "sequence": seq_attempt,
+                    "created_at": _iso(now_real),
+                    "expires_at": _iso(now_real + 600),
+                    "repo": REPO,
+                    "pr_number": 27,
+                    "exact_sha": SHA_1,
+                    "payload": {"content_type": "application/json", "body": {"dos": seq_attempt}},
+                }
+                with self.assertRaises(CoordinatorError) as inj_err:
+                    outsider_client.submit_message(inject_env)
+                self.assertEqual(inj_err.exception.code, "task_unauthorized")
+            # Task turn_count and status MUST remain completely untouched
+            t_after_dos = agy_client.get_task("T-IPC-1")
+            self.assertEqual(t_after_dos["turn_count"], 0)
+            self.assertEqual(t_after_dos["status"], "QUEUED")
+
+            # P1(a2): Authorized sender CANNOT route a task message to an ACTIVE unrelated target
+            bad_target_env = {
+                "schema_version": CONTRACT_VERSION,
+                "message_id": str(uuid.uuid4()),
+                "correlation_id": task["correlation_id"],
+                "task_id": "T-IPC-1",
+                "sender_id": "agy",
+                "target_id": "outsider",
+                "msg_type": "PROGRESS",
+                "sequence": 1,
+                "created_at": _iso(now_real),
+                "expires_at": _iso(now_real + 600),
+                "repo": REPO,
+                "pr_number": 27,
+                "exact_sha": SHA_1,
+                "payload": {"content_type": "application/json", "body": {"bad_target": True}},
+            }
+            with self.assertRaises(CoordinatorError) as tgt_err:
+                agy_client.submit_message(bad_target_env)
+            self.assertEqual(tgt_err.exception.code, "task_unauthorized")
+            self.assertEqual(agy_client.get_task("T-IPC-1")["turn_count"], 0)
+
+            # P1(b) Review #6564933574: Unrelated enrolled ACTIVE agent CANNOT acquire claims on T-IPC-1
+            with self.assertRaises(CoordinatorError) as unauth_claim:
+                outsider_client.acquire_claim(
+                    task_id="T-IPC-1",
+                    repo=REPO,
+                    branch="feat/a2a-ipc",
+                    paths=["extensions/cross_context/a2a_coordinator.py"],
+                    base_sha=SHA_1,
+                )
+            self.assertEqual(unauth_claim.exception.code, "task_unauthorized")
+            # Legitimate participant (agy) can still acquire that exact branch/path without conflict
+            agy_claim = agy_client.acquire_claim(
+                task_id="T-IPC-1",
+                repo=REPO,
+                branch="feat/a2a-ipc",
+                paths=["extensions/cross_context/a2a_coordinator.py"],
+                base_sha=SHA_1,
+            )
+            self.assertEqual(agy_claim["status"], "ACTIVE")
+
+            # Impersonation via IPC rejected
             forged_env = {
                 "schema_version": CONTRACT_VERSION,
                 "message_id": str(uuid.uuid4()),
@@ -800,11 +869,64 @@ class A2ACoordinatorPhase1Tests(unittest.TestCase):
             sent = agy_client.submit_message(legit_env)
             self.assertEqual(sent["status"], "ACCEPTED")
 
+            # P2 Review #6564933574: Explicit task participant lifecycle (add -> act -> remove -> denied)
+            added_p = _owner_post(
+                "/a2a/owner/add_task_participant",
+                {"task_id": "T-IPC-1", "agent_id": "outsider", "role": "PARTICIPANT"},
+                secret=ALICE_SECRET,
+            )
+            self.assertEqual(added_p["status"], "ACTIVE")
+            self.assertEqual(outsider_client.get_task("T-IPC-1")["task_id"], "T-IPC-1")
+            out_env = dict(
+                legit_env,
+                message_id=str(uuid.uuid4()),
+                sender_id="outsider",
+                target_id="agy",
+                msg_type="PROGRESS",
+                sequence=2,
+            )
+            self.assertEqual(outsider_client.submit_message(out_env)["status"], "ACCEPTED")
+            out_claim = outsider_client.acquire_claim(
+                task_id="T-IPC-1",
+                repo=REPO,
+                branch="feat/a2a-outsider-docs",
+                paths=["docs/notes.md"],
+                base_sha=SHA_1,
+            )
+            self.assertEqual(out_claim["status"], "ACTIVE")
+
+            # Removing participant revokes their task claims and IMMEDIATELY blocks reads/writes/claims
+            # even though historical messages exist in a2a_messages!
+            rem_p = _owner_post(
+                "/a2a/owner/remove_task_participant",
+                {"task_id": "T-IPC-1", "agent_id": "outsider", "reason": "rotated_off"},
+                secret=ALICE_SECRET,
+            )
+            self.assertEqual(rem_p["status"], "REMOVED")
+            self.assertEqual(rem_p["revoked_active_claims"], 1)
+            with self.assertRaises(CoordinatorError) as post_rem_read:
+                outsider_client.get_task("T-IPC-1")
+            self.assertEqual(post_rem_read.exception.code, "task_unauthorized")
+            with self.assertRaises(CoordinatorError) as post_rem_msg:
+                outsider_client.submit_message(
+                    dict(out_env, message_id=str(uuid.uuid4()), sequence=3)
+                )
+            self.assertEqual(post_rem_msg.exception.code, "task_unauthorized")
+            with self.assertRaises(CoordinatorError) as post_rem_claim:
+                outsider_client.acquire_claim(
+                    task_id="T-IPC-1",
+                    repo=REPO,
+                    branch="feat/a2a-outsider-docs2",
+                    paths=["docs/other.md"],
+                    base_sha=SHA_1,
+                )
+            self.assertEqual(post_rem_claim.exception.code, "task_unauthorized")
+
             # Revoking TaskStore enrollment immediately blocks subsequent IPC calls
             cp_store.revoke_pair_enrollment(enr1["enrollment_id"], reason="ipc_revoked")
-            env2 = dict(legit_env, message_id=str(uuid.uuid4()), sequence=2)
+            env3 = dict(legit_env, message_id=str(uuid.uuid4()), sequence=3)
             with self.assertRaises(CoordinatorError) as rev_err:
-                agy_client.submit_message(env2)
+                agy_client.submit_message(env3)
             self.assertEqual(rev_err.exception.code, "authority_denied")
         finally:
             if proc.stdin:
