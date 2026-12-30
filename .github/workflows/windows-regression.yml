@@ -1,0 +1,118 @@
+name: Windows Regression
+
+on:
+  pull_request:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-regression-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core Orchestra + Relay (Python 3.14 / Node 24)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.14"
+      - name: Set up Node.js 24
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f
+        with:
+          node-version: "24"
+      - name: Record runtime versions
+        run: |
+          python --version
+          node --version
+      - name: Run root regression suite
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v 2>&1 | Tee-Object -FilePath core-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload core test log
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: core-regression-log
+          path: core-tests.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  cross-context-stdlib:
+    name: Cross Context stdlib (Python 3.14)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.14"
+      - name: Run stdlib-only Gateway regression
+        shell: pwsh
+        working-directory: extensions/cross_context
+        run: |
+          $candidates = @("test_task_store", "test_pair_enrollment", "test_cross_context_mcp")
+          $modules = @($candidates | Where-Object { Test-Path ($_.Replace(".", "/") + ".py") })
+          if ($modules.Count -eq 0) { throw "No Cross Context stdlib test modules found; refusing a vacuous pass." }
+          python -W default -m unittest @modules -v 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\cross-context-stdlib.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload stdlib test log
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cross-context-stdlib-log
+          path: cross-context-stdlib.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  cross-context-http:
+    name: Cross Context HTTP + JWT/JWKS (Python 3.13 isolated)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.13"
+      - name: Create isolated HTTP test environment
+        shell: pwsh
+        working-directory: extensions/cross_context
+        run: |
+          python -m venv .runtime/mcp-venv
+          $venvPython = Join-Path (Get-Location) ".runtime\mcp-venv\Scripts\python.exe"
+          & $venvPython -m pip install --disable-pip-version-check -r requirements-http.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $venvPython -c "import importlib.metadata as m; print('mcp', m.version('mcp')); print('PyJWT', m.version('PyJWT'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run protocol and loopback HTTP regression
+        shell: pwsh
+        working-directory: extensions/cross_context
+        run: |
+          $python = Join-Path (Get-Location) ".runtime\mcp-venv\Scripts\python.exe"
+          & $python verify_cross_context.py 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\cross-context-http.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload HTTP test log
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: cross-context-http-log
+          path: cross-context-http.log
+          if-no-files-found: warn
+          retention-days: 14
+
+# Live ChatGPT / Claude / Gemini account acceptance is intentionally excluded.
+# No credentials, tunnels, public endpoints, or private operator services are used by CI.
