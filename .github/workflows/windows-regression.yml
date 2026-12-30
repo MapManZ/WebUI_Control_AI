@@ -102,9 +102,27 @@ jobs:
         shell: pwsh
         working-directory: extensions/cross_context
         run: |
-          $candidates = @("test_task_store", "test_pair_enrollment", "test_cross_context_mcp")
-          $modules = @($candidates | Where-Object { Test-Path ($_.Replace(".", "/") + ".py") })
-          if ($modules.Count -eq 0) { throw "No Cross Context stdlib test modules found; refusing a vacuous pass." }
+          $required = @("test_task_store", "test_cross_context_mcp")
+          $optional = @("test_pair_enrollment")
+          foreach ($module in $required) {
+            $modulePath = $module.Replace(".", "/") + ".py"
+            if (-not (Test-Path $modulePath)) {
+              throw "Required Cross Context stdlib test module is missing: $modulePath"
+            }
+          }
+
+          $modules = @($required)
+          foreach ($module in $optional) {
+            $modulePath = $module.Replace(".", "/") + ".py"
+            if (Test-Path $modulePath) {
+              $modules += $module
+              Write-Output "INCLUDE optional integration test module: $module"
+            } else {
+              Write-Output "SKIP optional integration test module: $module is not present in this PR baseline; it will be included automatically when integrated."
+            }
+          }
+
+          Write-Output ("Running Cross Context stdlib modules: " + ($modules -join ", "))
           python -W default -m unittest @modules -v 2>&1 | Tee-Object -FilePath "$env:GITHUB_WORKSPACE\cross-context-stdlib.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload stdlib test log
