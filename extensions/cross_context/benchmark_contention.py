@@ -137,13 +137,17 @@ def _sqlite_file_sizes(db_path: Path) -> dict[str, int]:
 def _stop_processes(
     procs: list[subprocess.Popen[str]], *, grace_seconds: float = 2.0
 ) -> None:
-    """Best-effort termination and pipe cleanup for every started worker."""
+    """Best-effort termination and pipe cleanup for every started worker.
+
+    Cleanup must never replace the exception that caused the benchmark to abort.
+    """
     for proc in procs:
         try:
             if proc.poll() is None:
                 proc.terminate()
-        except OSError:
-            # The process may have exited between poll() and terminate().
+        except Exception:
+            # The process may have exited between poll() and terminate(), or the
+            # platform/process wrapper may reject termination. Continue to peers.
             pass
 
     for proc in procs:
@@ -154,13 +158,14 @@ def _stop_processes(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=grace_seconds)
-        except (OSError, subprocess.TimeoutExpired):
+        except Exception:
             # Preserve the original benchmark failure; cleanup is best-effort.
             pass
         try:
-            # Drain/close stdout and stderr even when an earlier communicate timed out.
+            # Drain/close stdout and stderr even when an earlier communicate failed.
             proc.communicate(timeout=grace_seconds)
-        except (OSError, subprocess.TimeoutExpired):
+        except Exception:
+            # Decode/pipe/process errors during cleanup must not mask the root cause.
             pass
 
 
@@ -176,7 +181,6 @@ def _communicate_workers(
     except BaseException:
         _stop_processes(procs)
         raise
-
 
 # ---------------------------------------------------------------------------
 # Scenario 1: Read-only throughput without concurrent writes

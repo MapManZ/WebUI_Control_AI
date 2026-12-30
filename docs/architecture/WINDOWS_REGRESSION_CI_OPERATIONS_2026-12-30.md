@@ -11,7 +11,7 @@ The Windows Regression workflow has three independent runtime lanes:
 | Lane | Runtime | Required evidence |
 |---|---|---|
 | Core Orchestra + Relay | Windows, Python 3.14, Node 24 | Root regression suite; relay and browser lifecycle tests must execute, not silently disappear |
-| Cross Context stdlib | Windows, Python 3.14 | TaskStore, stdio Gateway, contention benchmark pass; enrollment module is included when present |
+| Cross Context stdlib | Windows, Python 3.14 | TaskStore, stdio Gateway, contention benchmark, and benchmark worker-cleanup regression modules pass; enrollment module is included when present |
 | Cross Context HTTP + JWT/JWKS | Windows, isolated Python 3.13 venv | Protocol, signed-token, Streamable HTTP and enrollment tests pass when present |
 
 A workflow result is not a universal project acceptance result. In particular, it does not prove live ChatGPT, Claude, or Gemini compatibility, provider-signed conversation identity, production readiness, or security of an untested integration base.
@@ -57,6 +57,10 @@ For each PR head update:
 7. Compare the run's tested SHA with the PR's current head again before publishing the result. If they differ, label the run historical/superseded.
 8. Record any rerun as a separate run ID; never overwrite the earlier failure in the evidence history.
 
+### Push / pull-request concurrency
+
+The workflow concurrency group is keyed by the PR head branch name for `pull_request` events and `github.ref_name` for `push` events. These resolve to the same branch key for the same PR branch, so the later event cancels the earlier duplicate run. Treat the cancelled run as `CANCELLED`, not as partial evidence; use the surviving run's exact SHA and inspect all required jobs. Branches without a PR continue to use their own push branch key.
+
 ### Required lane checks
 
 **Core Orchestra + Relay**
@@ -67,8 +71,9 @@ For each PR head update:
 - A Core job failure blocks a green workflow claim even if both Cross Context jobs pass.
 
 **Cross Context stdlib**
-- Confirm `test_task_store`, `test_cross_context_mcp`, and `test_benchmark_contention` are present and executed; all three are required modules.
+- Confirm `test_task_store`, `test_cross_context_mcp`, `test_benchmark_contention`, and `test_benchmark_worker_cleanup` are present and executed; all four are required modules and a missing module must fail the job.
 - `test_benchmark_contention` runs its deterministic quick-profile scenarios in the stdlib lane. Do not substitute the longer standard benchmark profile for this regression gate.
+- `test_benchmark_worker_cleanup` must cover later-worker spawn failure, stdin write failure, communication failure with a live sibling, and cleanup exceptions that must not mask the primary worker error.
 - If `test_pair_enrollment` exists on the tested SHA, confirm it was included. If absent, record an integration-dependent skip.
 - Keep `-W default` enabled and report warnings.
 
@@ -93,12 +98,13 @@ For every failure, retain the first failing assertion/traceback, the test ID, ex
 
 A rerun is appropriate only when the cause is plausibly transient infrastructure or after a code/workflow correction. Record why it was rerun and preserve both run IDs. A rerun of an unchanged deterministic failure is not a fix.
 
-### PR #13 dependency
+### PR #13 integration and Core preflight diagnostic
 
-PR #13 contains test-only baseline repairs for five failures observed in the earlier Core run. Its source review and AGY-reported local clean-archive results are distinct from GitHub Actions evidence. The next valid Core CI proof must test a revision that actually contains those fixes. Until that happens:
-- preserve the historical Core failure against its original SHA;
-- do not report PR #13's local 383/383 as a GitHub Actions pass;
-- after integration, rerun all three workflow lanes against the resulting exact revision and inspect fresh artifacts.
+PR #13's test-only repairs for the five earlier Core baseline failures were merged into `main` (merge commit `8e5ead775157060f2d4ce680c2f372ce0b18ff16`). Hosted Windows Regression run [52747989707](https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707) tested main SHA `29e87299c4d3e18a9388dc1fab300110d9b0175e` after that integration:
+- Core root suite: `Ran 385 tests`, `OK`; three documented machine-bound acceptance tests were explicitly skipped.
+- The workflow job completed successfully. The separate non-gating Doctor/preflight diagnostic later reported unavailable runner-local tools and a missing private REA workspace, including an informational `ONE OR MORE CHECKS FAILED` line. Do not reinterpret that diagnostic as a unittest failure or as a live-provider acceptance result.
+- Preserve the original five-failure history against its original SHA; do not rewrite historical evidence using the later green integrated run.
+- Any future claim must still cite its own exact tested SHA and raw job log.
 
 ## 5. Artifact and log handling
 

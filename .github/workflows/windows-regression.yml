@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-regression-${{ github.workflow }}-${{ github.ref }}
+  group: windows-regression-${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -103,7 +103,7 @@ jobs:
         working-directory: extensions/cross_context
         run: |
           # The contention benchmark is stdlib-only and its quick-profile regression belongs in hosted CI.
-          $required = @("test_task_store", "test_cross_context_mcp", "test_benchmark_contention")
+          $required = @("test_task_store", "test_cross_context_mcp", "test_benchmark_contention", "test_benchmark_worker_cleanup")
           $optional = @("test_pair_enrollment")
           foreach ($module in $required) {
             $modulePath = $module.Replace(".", "/") + ".py"
