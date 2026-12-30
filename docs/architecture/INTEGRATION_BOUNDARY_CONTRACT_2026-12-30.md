@@ -239,7 +239,7 @@ The Windows Regression workflow completed successfully on exact `main` revision 
 
 - Run: [52747989707](https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707)
 - Core Orchestra + Relay: **385 tests passed**; 3 environment-bound acceptance tests were explicitly skipped.
-- Cross Context stdlib: **40 tests passed**.
+- Cross Context stdlib: **39 passed; 1 optional HTTP-dependent test skipped (40 discovered)**.
 - Cross Context HTTP + JWT/JWKS: **70 tests passed**, plus **3 Orchestra proxy bridge tests passed**.
 - All three jobs concluded SUCCESS; raw logs are retained as workflow artifacts.
 
