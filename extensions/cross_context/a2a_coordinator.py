@@ -21,9 +21,12 @@ Security & trust invariants enforced:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import base64
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import time
 import uuid
 from typing import Any
@@ -35,6 +38,8 @@ DEFAULT_MAX_TURNS = 5
 MAX_ENVELOPE_PAYLOAD_BYTES = 65536
 DEFAULT_CLAIM_LEASE_SECONDS = 900
 DEFAULT_TASK_TTL_SECONDS = 24 * 3600
+MAX_GRANT_TTL_SECONDS = 300
+_SIGNING_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]{32,256}$")
 
 AGENT_STATUSES = frozenset({"ACTIVE", "SUSPENDED", "REVOKED"})
 ALLOWED_CAPABILITIES = frozenset(
@@ -175,20 +180,148 @@ def paths_overlap(path_a: str, path_b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def _require_owner(actor_role: str, action: str) -> None:
-    if actor_role != "project_owner":
+def _validate_signing_key(key: Any, name: str) -> str:
+    if not isinstance(key, str) or not _SIGNING_KEY_RE.fullmatch(key):
         raise CoordinatorError(
-            "authority_denied",
-            f"Action {action!r} requires actor_role='project_owner' (got {actor_role!r})",
+            "invalid_authority_config",
+            f"{name} must be a 32..256 char high-entropy secret ([A-Za-z0-9_.-])",
         )
+    return key
+
+
+def _sign_token(key: str, claims: dict[str, Any]) -> str:
+    raw = _canonical_json(claims).encode("utf-8")
+    sig = hmac.new(key.encode("ascii"), raw, hashlib.sha256).hexdigest()
+    return base64.urlsafe_b64encode(raw).decode("ascii") + "." + sig
+
+
+def _verify_signed_token(key: str, token: Any, *, expected_kind: str, expected_aud: str, now: float) -> dict[str, Any]:
+    if not isinstance(token, str) or "." not in token or len(token) > 4096:
+        raise CoordinatorError("authority_denied", f"Missing or malformed {expected_kind} token")
+    encoded, provided_sig = token.rsplit(".", 1)
+    try:
+        raw = base64.urlsafe_b64decode(encoded.encode("ascii"))
+    except Exception as exc:
+        raise CoordinatorError("authority_denied", f"Invalid base64 in {expected_kind} token") from exc
+    expected_sig = hmac.new(key.encode("ascii"), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_sig, provided_sig):
+        raise CoordinatorError("authority_denied", f"Invalid signature on {expected_kind} token")
+    try:
+        claims = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise CoordinatorError("authority_denied", f"Malformed claims in {expected_kind} token") from exc
+    if not isinstance(claims, dict):
+        raise CoordinatorError("authority_denied", "Token claims must be a JSON object")
+    if claims.get("v") != 1 or claims.get("kind") != expected_kind:
+        raise CoordinatorError("authority_denied", f"Unexpected token version/kind for {expected_kind}")
+    if claims.get("aud") != expected_aud:
+        raise CoordinatorError("authority_denied", f"Audience mismatch on {expected_kind} token")
+    exp = claims.get("exp")
+    if type(exp) not in (int, float) or float(exp) <= now:
+        raise CoordinatorError("authority_expired", f"{expected_kind} token has expired")
+    return claims
+
+
+class OwnerAuthorityIssuer:
+    """Trusted control-plane issuer for single-use, action-bound Project Owner grants.
+
+    NEVER expose an instance of this class or its signing key to untrusted agents.
+    """
+
+    def __init__(self, signing_key: str, *, audience: str, clock=None):
+        self._key = _validate_signing_key(signing_key, "owner_signing_key")
+        if not isinstance(audience, str) or not audience.strip():
+            raise CoordinatorError("invalid_authority_config", "audience must be non-empty")
+        self.audience = audience.strip()
+        self.clock = clock or time.time
+
+    def issue_owner_grant(
+        self,
+        *,
+        owner_id: str,
+        action: str,
+        target: str = "",
+        ttl_seconds: int = 120,
+    ) -> str:
+        if not isinstance(owner_id, str) or not _AGENT_ID_RE.fullmatch(owner_id):
+            raise CoordinatorError("invalid_input", f"Invalid owner_id: {owner_id!r}")
+        if not isinstance(action, str) or not action.strip():
+            raise CoordinatorError("invalid_input", "action must be non-empty")
+        if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_GRANT_TTL_SECONDS:
+            raise CoordinatorError("invalid_input", f"ttl_seconds must be 1..{MAX_GRANT_TTL_SECONDS}")
+        claims = {
+            "v": 1,
+            "kind": "owner_grant",
+            "aud": self.audience,
+            "owner_id": owner_id,
+            "action": action,
+            "target": target,
+            "nonce": secrets.token_hex(16),
+            "exp": float(self.clock()) + ttl_seconds,
+        }
+        return _sign_token(self._key, claims)
+
+
+class TransportIdentityIssuer:
+    """Trusted authenticated-transport adapter issuer for agent sender attestations.
+
+    Populated exclusively by an authenticated transport layer (e.g., verified stdio
+    process identity, verified OAuth/JWT principal, or authenticated relay session)
+    — NEVER from untrusted message payloads or caller-controlled strings.
+    """
+
+    def __init__(self, signing_key: str, *, audience: str, clock=None):
+        self._key = _validate_signing_key(signing_key, "transport_signing_key")
+        if not isinstance(audience, str) or not audience.strip():
+            raise CoordinatorError("invalid_authority_config", "audience must be non-empty")
+        self.audience = audience.strip()
+        self.clock = clock or time.time
+
+    def issue_sender_attestation(
+        self,
+        *,
+        agent_id: str,
+        transport_id: str,
+        ttl_seconds: int = 120,
+    ) -> str:
+        if not isinstance(agent_id, str) or not _AGENT_ID_RE.fullmatch(agent_id):
+            raise CoordinatorError("invalid_agent_id", f"Invalid agent_id: {agent_id!r}")
+        if not isinstance(transport_id, str) or not transport_id.strip():
+            raise CoordinatorError("invalid_input", "transport_id must be non-empty")
+        if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= MAX_GRANT_TTL_SECONDS:
+            raise CoordinatorError("invalid_input", f"ttl_seconds must be 1..{MAX_GRANT_TTL_SECONDS}")
+        claims = {
+            "v": 1,
+            "kind": "transport_sender",
+            "aud": self.audience,
+            "agent_id": agent_id,
+            "transport_id": transport_id.strip(),
+            "exp": float(self.clock()) + ttl_seconds,
+        }
+        return _sign_token(self._key, claims)
 
 
 class A2ACoordinator:
     """Phase 1 Async Agent-to-Agent Coordinator backed by an existing `TaskStore` SQLite DB."""
 
-    def __init__(self, task_store: TaskStore):
+    def __init__(
+        self,
+        task_store: TaskStore,
+        *,
+        owner_signing_key: str,
+        transport_signing_key: str,
+        audience: str | None = None,
+    ):
         self.store = task_store
         self.clock = task_store.clock
+        self._owner_key = _validate_signing_key(owner_signing_key, "owner_signing_key")
+        self._transport_key = _validate_signing_key(transport_signing_key, "transport_signing_key")
+        if hmac.compare_digest(self._owner_key, self._transport_key):
+            raise CoordinatorError(
+                "invalid_authority_config",
+                "owner_signing_key and transport_signing_key must be distinct secrets",
+            )
+        self.audience = audience or _sha256_text(str(task_store.db_path))
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -297,6 +430,13 @@ class A2ACoordinator:
                     stopped_by TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS a2a_used_owner_grants(
+                    nonce TEXT PRIMARY KEY,
+                    owner_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    used_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS a2a_audit_events(
                     event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_id TEXT NOT NULL UNIQUE,
@@ -361,6 +501,65 @@ class A2ACoordinator:
         if row and row["global_stopped"]:
             raise CoordinatorError("owner_stopped", "Coordinator is globally stopped by Project Owner")
 
+    def _verify_and_consume_owner_grant(
+        self, db, owner_grant: str, *, expected_action: str, expected_target: str = ""
+    ) -> str:
+        """Verify HMAC-signed single-use Project Owner grant and return verified owner_id."""
+        now = float(self.clock())
+        claims = _verify_signed_token(
+            self._owner_key,
+            owner_grant,
+            expected_kind="owner_grant",
+            expected_aud=self.audience,
+            now=now,
+        )
+        if claims.get("action") != expected_action or claims.get("target") != expected_target:
+            raise CoordinatorError(
+                "authority_denied",
+                f"Owner grant scope mismatch (expected {expected_action!r}/{expected_target!r})",
+            )
+        owner_id = claims.get("owner_id")
+        nonce = claims.get("nonce")
+        if not isinstance(owner_id, str) or not _AGENT_ID_RE.fullmatch(owner_id):
+            raise CoordinatorError("authority_denied", "Invalid owner_id in owner grant")
+        if not isinstance(nonce, str) or len(nonce) != 32:
+            raise CoordinatorError("authority_denied", "Invalid nonce in owner grant")
+        existing = db.execute("SELECT 1 FROM a2a_used_owner_grants WHERE nonce=?", (nonce,)).fetchone()
+        if existing is not None:
+            raise CoordinatorError("authority_replay", "Owner grant nonce has already been consumed")
+        db.execute(
+            "INSERT INTO a2a_used_owner_grants(nonce, owner_id, action, expires_at, used_at) VALUES (?,?,?,?,?)",
+            (nonce, owner_id, expected_action, float(claims["exp"]), now),
+        )
+        return owner_id
+
+    def _verify_transport_sender(self, db, sender_attestation: str) -> tuple[str, str]:
+        """Verify HMAC-signed transport attestation and return (verified_agent_id, transport_id)."""
+        now = float(self.clock())
+        claims = _verify_signed_token(
+            self._transport_key,
+            sender_attestation,
+            expected_kind="transport_sender",
+            expected_aud=self.audience,
+            now=now,
+        )
+        agent_id = claims.get("agent_id")
+        transport_id = claims.get("transport_id")
+        if not isinstance(agent_id, str) or not _AGENT_ID_RE.fullmatch(agent_id):
+            raise CoordinatorError("authority_denied", "Invalid agent_id in transport attestation")
+        if not isinstance(transport_id, str) or not transport_id.strip():
+            raise CoordinatorError("authority_denied", "Invalid transport_id in transport attestation")
+        row = db.execute("SELECT status, transport_ids_json FROM a2a_agents WHERE agent_id=?", (agent_id,)).fetchone()
+        if row is None or row["status"] != "ACTIVE":
+            raise CoordinatorError("agent_revoked", f"Agent is not ACTIVE: {agent_id}")
+        allowed_transports = set(json.loads(row["transport_ids_json"]))
+        if transport_id not in allowed_transports:
+            raise CoordinatorError(
+                "transport_unauthorized",
+                f"Transport {transport_id!r} is not registered for agent {agent_id!r}",
+            )
+        return agent_id, transport_id
+
     # ------------------------------------------------------------------
     # 1. Agent Registry (Identity != Capability != Authority)
     # ------------------------------------------------------------------
@@ -372,11 +571,9 @@ class A2ACoordinator:
         display_name: str,
         transport_ids: list[str],
         capabilities: list[str],
-        actor_role: str,
-        actor_id: str = "project_owner",
+        owner_grant: str,
         trust_domain: str = "project_agent",
     ) -> dict[str, Any]:
-        _require_owner(actor_role, "register_agent")
         if not isinstance(agent_id, str) or not _AGENT_ID_RE.fullmatch(agent_id):
             raise CoordinatorError("invalid_agent_id", f"Invalid agent_id: {agent_id!r}")
         if not isinstance(display_name, str) or not display_name.strip() or len(display_name) > 128:
@@ -394,6 +591,9 @@ class A2ACoordinator:
 
         now = float(self.clock())
         with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db, owner_grant, expected_action="register_agent", expected_target=agent_id
+            )
             existing = db.execute("SELECT 1 FROM a2a_agents WHERE agent_id=?", (agent_id,)).fetchone()
             if existing is not None:
                 raise CoordinatorError("agent_exists", f"Agent already registered: {agent_id}")
@@ -419,7 +619,7 @@ class A2ACoordinator:
             self._audit(
                 db,
                 event_type="agent_registered",
-                actor_id=actor_id,
+                actor_id=verified_owner,
                 resulting_state="ACTIVE",
                 reason_code=f"agent={agent_id}",
             )
@@ -431,15 +631,16 @@ class A2ACoordinator:
         *,
         agent_id: str,
         capabilities: list[str],
-        actor_role: str,
-        actor_id: str = "project_owner",
+        owner_grant: str,
     ) -> dict[str, Any]:
-        _require_owner(actor_role, "update_agent_capabilities")
         caps = sorted(set(capabilities))
         if not caps or any(c not in ALLOWED_CAPABILITIES for c in caps):
             raise CoordinatorError("invalid_capability", "Invalid capability set")
         now = float(self.clock())
         with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db, owner_grant, expected_action="update_agent_capabilities", expected_target=agent_id
+            )
             row = db.execute("SELECT * FROM a2a_agents WHERE agent_id=?", (agent_id,)).fetchone()
             if row is None:
                 raise CoordinatorError("unknown_agent", f"Unknown agent: {agent_id}")
@@ -453,7 +654,7 @@ class A2ACoordinator:
             self._audit(
                 db,
                 event_type="agent_capabilities_updated",
-                actor_id=actor_id,
+                actor_id=verified_owner,
                 prior_state=f"v{row['registry_version']}",
                 resulting_state=f"v{new_ver}",
                 reason_code=f"agent={agent_id}",
@@ -465,14 +666,15 @@ class A2ACoordinator:
         self,
         *,
         agent_id: str,
-        actor_role: str,
-        actor_id: str = "project_owner",
+        owner_grant: str,
         reason: str = "owner_revoked",
     ) -> dict[str, Any]:
         """Atomically revoke an agent and invalidate all its ACTIVE resource claims."""
-        _require_owner(actor_role, "revoke_agent")
         now = float(self.clock())
         with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db, owner_grant, expected_action="revoke_agent", expected_target=agent_id
+            )
             row = db.execute("SELECT * FROM a2a_agents WHERE agent_id=?", (agent_id,)).fetchone()
             if row is None:
                 raise CoordinatorError("unknown_agent", f"Unknown agent: {agent_id}")
@@ -489,7 +691,7 @@ class A2ACoordinator:
             self._audit(
                 db,
                 event_type="agent_revoked",
-                actor_id=actor_id,
+                actor_id=verified_owner,
                 prior_state=prior,
                 resulting_state="REVOKED",
                 reason_code=f"{reason};claims_revoked={revoked_claims}",
@@ -525,13 +727,18 @@ class A2ACoordinator:
     # ------------------------------------------------------------------
 
     def set_global_stop(
-        self, *, stopped: bool, actor_role: str, actor_id: str = "project_owner"
+        self, *, stopped: bool, owner_grant: str
     ) -> dict[str, Any]:
-        _require_owner(actor_role, "set_global_stop")
         if type(stopped) is not bool:
             raise CoordinatorError("invalid_input", "stopped must be a bool")
         now = float(self.clock())
         with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db,
+                owner_grant,
+                expected_action="set_global_stop",
+                expected_target="stop" if stopped else "resume",
+            )
             db.execute(
                 """
                 INSERT INTO a2a_control(id, global_stopped, stopped_by, updated_at)
@@ -541,23 +748,25 @@ class A2ACoordinator:
                     stopped_by=excluded.stopped_by,
                     updated_at=excluded.updated_at
                 """,
-                (1 if stopped else 0, actor_id, now),
+                (1 if stopped else 0, verified_owner, now),
             )
             self._audit(
                 db,
                 event_type="global_stop_changed",
-                actor_id=actor_id,
+                actor_id=verified_owner,
                 resulting_state="STOPPED" if stopped else "RUNNING",
                 reason_code="owner_control",
             )
-        return {"global_stopped": stopped, "updated_at": _utc_iso(now)}
+        return {"global_stopped": stopped, "actor_id": verified_owner, "updated_at": _utc_iso(now)}
 
     def stop_task(
-        self, *, task_id: str, actor_role: str, actor_id: str = "project_owner", reason: str = "owner_stopped"
+        self, *, task_id: str, owner_grant: str, reason: str = "owner_stopped"
     ) -> dict[str, Any]:
-        _require_owner(actor_role, "stop_task")
         now = float(self.clock())
         with self.store._write() as db:
+            verified_owner = self._verify_and_consume_owner_grant(
+                db, owner_grant, expected_action="stop_task", expected_target=task_id
+            )
             row = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
             if row is None:
                 raise CoordinatorError("unknown_task", f"Unknown task: {task_id}")
@@ -572,7 +781,7 @@ class A2ACoordinator:
             self._audit(
                 db,
                 event_type="task_stopped",
-                actor_id=actor_id,
+                actor_id=verified_owner,
                 task_id=task_id,
                 correlation_id=row["correlation_id"],
                 prior_state=row["status"],
@@ -836,21 +1045,23 @@ class A2ACoordinator:
         self,
         envelope: dict[str, Any],
         *,
-        authenticated_sender_id: str,
+        sender_attestation: str,
     ) -> dict[str, Any]:
-        """Atomically validate, authenticate, deduplicate, and accept an A2A message envelope."""
+        """Atomically validate, authenticate via verified transport attestation, deduplicate,
+        and accept an A2A message envelope."""
         now = float(self.clock())
         v = self.validate_envelope(envelope, now=now)
-        if authenticated_sender_id != v["sender_id"]:
-            raise CoordinatorError(
-                "sender_mismatch",
-                f"Authenticated sender {authenticated_sender_id!r} != envelope sender_id {v['sender_id']!r}",
-            )
 
         deferred_err: CoordinatorError | None = None
         response: dict[str, Any] | None = None
         with self.store._write() as db:
             self._assert_not_globally_stopped(db)
+            authenticated_sender_id, _transport_id = self._verify_transport_sender(db, sender_attestation)
+            if authenticated_sender_id != v["sender_id"]:
+                raise CoordinatorError(
+                    "sender_mismatch",
+                    f"Verified transport sender {authenticated_sender_id!r} != envelope sender_id {v['sender_id']!r}",
+                )
 
             # Idempotent replay check BEFORE turn consumption or state mutation
             dup = db.execute(
