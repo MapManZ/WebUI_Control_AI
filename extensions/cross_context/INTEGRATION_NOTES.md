@@ -493,6 +493,32 @@ release gates. See SECURITY_SETUP.md for breaking migration details.
   fetched for inspection only, not merged. Integration remains gated.
 
 
+## 2026-12-30 — Issue #5: Explicit conversation-pair enrollment and session binding
+
+Baseline: `1c482c175474bd06453cd8c14bd6300f52bbdb65` (`main` after PR #2 merge).
+
+- Introduced an explicit, operator-initiated bilateral enrollment and session
+  binding protocol across `task_store.py`, `enroll_pair.py`, `cross_context_mcp.py`,
+  `cross_context_http.py`, and `make_proxy_config.py` (see
+  `THREAT_MODEL_PAIR_ENROLLMENT.md`).
+- Fail-closed by default: logical scope mappings alone are no longer silently
+  trusted. Every exchange operation requires an active bilaterally confirmed
+  enrollment, verified transport-typed principal (`oauth:client_id|subject` or
+  `local:<scope>`), matching `session_id`, and matching 256-bit per-endpoint
+  `session_binding` proof (stored only as SHA-256 digests in SQLite; zero
+  plaintext challenges, bindings, or OAuth tokens stored).
+- Enforced at most one active enrollment per canonical endpoint pair via SQLite
+  `BEGIN IMMEDIATE` transactions and partial unique index
+  `idx_pair_enrollments_one_active` (`WHERE status = 'active'`).
+- Existing Orchestra Supervisor/JobFSM/ActionPolicy/QA execution authority is
+  unchanged; exchange results remain untrusted text only.
+- Explicit emergency rollback requires `CROSS_CONTEXT_ALLOW_UNBOUND_LEGACY=1`
+  and still blocks unbound access to tasks created under enrolled sessions.
+- Real ChatGPT/Claude/Gemini live OAuth connector tests remain **NOT RUN / BLOCKED**
+  pending real IdP/JWKS, approved HTTPS tunnel, and provider connector entitlements.
+  This protocol does not claim provider-attested cryptographic conversation identity.
+
+
 ## 2026-12-02 - Integration with main 1fcd3d3
 
 - Integrated the divergent upstream commit into the security branch, resolving three content conflicts without discarding credential, signed grant or static-probe controls.

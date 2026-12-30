@@ -39,6 +39,7 @@ if str(CC_DIR) not in sys.path:
 
 from cross_context_mcp import TOOLS as CROSS_CONTEXT_TOOLS
 from make_proxy_config import make_config
+from task_store import TaskStore
 
 from src.mcp.orchestra_mcp import OrchestraMCPServer
 from src.mcp.proxy_mcp import ExternalMCPProxy
@@ -175,13 +176,33 @@ class ContextContinuityAcceptanceTests(unittest.TestCase):
         self.relay.start()
         self.addCleanup(self.relay.stop)
 
+        cc_store = TaskStore(str(self.cc_db))
+        enr = cc_store.create_pair_enrollment(
+            "context-a", "local:context-a", "context-b", "local:context-b",
+            session_ttl_seconds=3600,
+        )
+        conf_a = cc_store.confirm_pair_enrollment(
+            "context-a", "local:context-a", enr["enrollment_id"], enr["challenge_a"]
+        )
+        cc_store.confirm_pair_enrollment(
+            "context-b", "local:context-b", enr["enrollment_id"], enr["challenge_b"]
+        )
+        binding_file = self.runtime_root / "context_a.binding"
+        binding_file.write_text(conf_a["session_binding"] + "\n", encoding="utf-8")
+
         proxy = ExternalMCPProxy(
             config_path=self.external_cfg,
             workspace_root=self.workspace,
             default_cwd=str(self.workspace),
             action_runtime=self.runtime_root,
         )
-        cfg = make_config("context-a", ["context-b"], db_path=self.cc_db)
+        cfg = make_config(
+            "context-a",
+            ["context-b"],
+            db_path=self.cc_db,
+            session_id=enr["session_id"],
+            session_binding_file=binding_file,
+        )
         proxy.registry.register_server(cfg)
         proxy.policy.approve(cfg["name"], CROSS_CONTEXT_TOOLS)
 

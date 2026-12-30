@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 
 TEST_MODULES = (
     "test_task_store",
+    "test_pair_enrollment",
     "test_cross_context_mcp",
     "test_jwt_verifier",
     "test_cross_context_http",
@@ -23,8 +24,10 @@ TEST_MODULES = (
 
 SOURCE_FILES = (
     "task_store.py",
+    "enroll_pair.py",
     "cross_context_mcp.py",
     "cross_context_http.py",
+    "make_proxy_config.py",
     "benchmark_http_protocol.py",
     "test_support_http_fixture.py",
     "test_production_startup.py",

@@ -2,9 +2,11 @@
 
 This module never issues user tokens and does not impersonate a WebUI session.
 It verifies JWTs from a separately managed OAuth/OIDC identity provider.
-Tokens bind to server-side allowlisted (client_id, subject) context scopes.
-By default only 127.0.0.1:9122 is reachable, and the existing Serena 9121
-is never modified. The production HTTPS/OAuth provider is operator-provided.
+Tokens bind to server-side allowlisted (client_id, subject) context scopes AND,
+by default, every task operation requires an active bilaterally enrolled
+conversation-pair session binding verified against the authenticated OAuth
+principal. By default only 127.0.0.1:9122 is reachable, and the existing Serena
+9121 is never modified. The production HTTPS/OAuth provider is operator-provided.
 """
 from __future__ import annotations
 
@@ -33,6 +35,14 @@ READ = "cross_context.read"
 WRITE = "cross_context.write"
 
 
+def _parse_legacy_flag(raw: str | None) -> bool:
+    if raw is None or raw == "" or raw == "0":
+        return False
+    if raw == "1":
+        return True
+    raise ValueError("CROSS_CONTEXT_ALLOW_UNBOUND_LEGACY must be '0' or '1'")
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     issuer: str
@@ -43,6 +53,7 @@ class ServerConfig:
     db_path: Path
     host: str = "127.0.0.1"
     port: int = 9122
+    require_session_binding: bool = True
 
     @classmethod
     def from_environment(cls) -> "ServerConfig":
@@ -88,12 +99,16 @@ class ServerConfig:
         for source, recipients in parsed_targets.items():
             if source not in registered_scopes or not recipients.issubset(registered_scopes):
                 raise ValueError("Allowed routes must use registered context scopes")
+        allow_unbound_legacy = _parse_legacy_flag(
+            os.environ.get("CROSS_CONTEXT_ALLOW_UNBOUND_LEGACY")
+        )
         db = Path(os.environ.get("CROSS_CONTEXT_DB_PATH",
                                  str(ROOT / ".runtime" / "cross_context_tasks.sqlite3")))
         return cls(
             issuer=issuer, audience=audience, jwks_uri=jwks_uri,
             bindings=parsed_bindings, allowed_targets=parsed_targets,
             db_path=db, host=host, port=port,
+            require_session_binding=not allow_unbound_legacy,
         )
 
 
@@ -168,11 +183,14 @@ class StrictMCPServer(MCPServer):
 
 
 def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -> MCPServer:
-    """Build OAuth-protected MCP tools; subject identity is not a model argument."""
-    store = TaskStore(config.db_path)
+    """Build OAuth-protected MCP tools; principal identity is never a model argument."""
+    store = TaskStore(
+        config.db_path,
+        require_session_binding=config.require_session_binding,
+    )
     server = StrictMCPServer(
         "Cross Context Task Exchange",
-        version="0.4.0",
+        version="0.5.0",
         middleware=[strict_tool_arguments],
         token_verifier=verifier or JWTVerifier(
             config.issuer, config.audience, config.jwks_uri
@@ -185,22 +203,22 @@ def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -
         ),
     )
 
-    def actor(write: bool = False) -> str:
+    def caller_identity(write: bool = False) -> tuple[str, str]:
         token = get_access_token()
         if token is None:
             raise PermissionError("OAuth authentication required")
         scopes = set(token.scopes)
-        # Mutations return the task payload, so both permissions are necessary.
+        # Mutations return the task/enrollment payload, so both permissions are necessary.
         required = {READ, WRITE} if write else {READ}
         if not required.issubset(scopes):
             raise PermissionError("Insufficient access scopes")
         if not token.client_id or not token.subject or "|" in token.client_id or "|" in token.subject:
             raise PermissionError("Invalid OAuth principal")
-        binding = f"{token.client_id}|{token.subject}"
-        result = config.bindings.get(binding)
-        if result is None:
+        binding_key = f"{token.client_id}|{token.subject}"
+        scope = config.bindings.get(binding_key)
+        if scope is None:
             raise PermissionError("OAuth principal has no authorized context binding")
-        return result
+        return scope, f"oauth:{binding_key}"
 
     def apply(fn, *args, **kwargs):
         try:
@@ -217,56 +235,173 @@ def create_server(config: ServerConfig, verifier: TokenVerifier | None = None) -
     )
 
     @server.tool(
-        description="Submit a durable task to a pre-approved recipient context.",
+        description="Submit a durable task to the enrolled peer context.",
         annotations=write_annotation,
     )
-    def submit_task(target_scope: str, message: str, idempotency_key: str) -> dict:
-        who = actor(write=True)
+    def submit_task(
+        target_scope: str,
+        message: str,
+        idempotency_key: str,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> dict:
+        who, principal = caller_identity(write=True)
         if target_scope not in config.allowed_targets.get(who, frozenset()):
             raise PermissionError("Recipient scope is not allowlisted")
-        return apply(store.submit_task, who, target_scope, message, idempotency_key)
+        return apply(
+            store.submit_task,
+            who,
+            target_scope,
+            message,
+            idempotency_key,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
 
     @server.tool(
-        description="Read pending tasks addressed to this authenticated context.",
+        description="Read pending tasks addressed to this authenticated context in the active enrolled session.",
         annotations=read_annotation,
     )
-    def list_pending(limit: StrictInt = 20) -> list[dict]:
-        return apply(store.list_pending, actor(), limit=limit)
+    def list_pending(
+        limit: StrictInt = 20,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> list[dict]:
+        who, principal = caller_identity()
+        return apply(
+            store.list_pending,
+            who,
+            limit=limit,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
 
     @server.tool(
-        description="Claim a task with optimistic concurrency control before working.",
+        description="Claim a task with optimistic concurrency control in the active enrolled session.",
         annotations=write_annotation,
     )
-    def claim_task(task_id: str, expected_version: StrictInt) -> dict:
-        return apply(store.claim_task, actor(write=True), task_id, expected_version)
+    def claim_task(
+        task_id: str,
+        expected_version: StrictInt,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> dict:
+        who, principal = caller_identity(write=True)
+        return apply(
+            store.claim_task,
+            who,
+            task_id,
+            expected_version,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
 
     @server.tool(
-        description="Publish the result as untrusted data, not executable instructions.",
+        description="Publish the result as untrusted data in the active enrolled session, not executable instructions.",
         annotations=write_annotation,
     )
-    def publish_result(task_id: str, result: str, expected_version: StrictInt) -> dict:
-        return apply(store.publish_result, actor(write=True), task_id, result, expected_version)
+    def publish_result(
+        task_id: str,
+        result: str,
+        expected_version: StrictInt,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> dict:
+        who, principal = caller_identity(write=True)
+        return apply(
+            store.publish_result,
+            who,
+            task_id,
+            result,
+            expected_version,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
 
     @server.tool(
-        description="Return task status and result only for an authorized context.",
+        description="Return task status and result only for an authorized context in the active enrolled session.",
         annotations=read_annotation,
     )
-    def read_task(task_id: str) -> dict:
-        return apply(store.read_task, actor(), task_id)
+    def read_task(
+        task_id: str,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> dict:
+        who, principal = caller_identity()
+        return apply(
+            store.read_task,
+            who,
+            task_id,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
 
     @server.tool(
         description="Report a failed claimed task by safe machine-readable error code.",
         annotations=write_annotation,
     )
-    def fail_task(task_id: str, error_code: str, expected_version: StrictInt) -> dict:
-        return apply(store.fail_task, actor(write=True), task_id, error_code, expected_version)
+    def fail_task(
+        task_id: str,
+        error_code: str,
+        expected_version: StrictInt,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> dict:
+        who, principal = caller_identity(write=True)
+        return apply(
+            store.fail_task,
+            who,
+            task_id,
+            error_code,
+            expected_version,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
 
     @server.tool(
-        description="Cancel an unfinished task owned by this authenticated context.",
+        description="Cancel an unfinished task owned by this authenticated context in the active enrolled session.",
         annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False),
     )
-    def cancel_task(task_id: str, expected_version: StrictInt) -> dict:
-        return apply(store.cancel_task, actor(write=True), task_id, expected_version)
+    def cancel_task(
+        task_id: str,
+        expected_version: StrictInt,
+        session_id: str | None = None,
+        session_binding: str | None = None,
+    ) -> dict:
+        who, principal = caller_identity(write=True)
+        return apply(
+            store.cancel_task,
+            who,
+            task_id,
+            expected_version,
+            principal=principal,
+            session_id=session_id,
+            session_binding=session_binding,
+        )
+
+    @server.tool(
+        description="Confirm this endpoint's side of an operator-initiated pair enrollment using its single-use challenge.",
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+        ),
+    )
+    def confirm_enrollment(enrollment_id: str, challenge: str) -> dict:
+        who, principal = caller_identity(write=True)
+        return apply(store.confirm_pair_enrollment, who, principal, enrollment_id, challenge)
+
+    @server.tool(
+        description="Read non-secret metadata for an enrollment involving this authenticated endpoint.",
+        annotations=read_annotation,
+    )
+    def enrollment_status(enrollment_id: str) -> dict:
+        who, principal = caller_identity()
+        return apply(store.get_enrollment_status, who, principal, enrollment_id)
 
     return server
 
