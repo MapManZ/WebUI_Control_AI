@@ -322,7 +322,7 @@ This addendum supersedes the PR #12 head and finding status in Section 12. It al
 
 ### Current WebUI documentation branches
 
-- PR #14 roadmap branch: `docs/roadmap-status-refresh-20261230`, head `1f5e7e2046586e0a6a651dd94f8cae972f16956a`; compare against current `main`: **6 ahead / 0 behind**.
+- PR #14's branch comparison immediately before this addendum's follow-up correction was 6 ahead / 0 behind current `main`. Because this file is itself on PR #14's branch, its own update necessarily advances that branch; use the live PR head and compare for the current values.
 - PR #15 CI runbook branch: `docs/ci-workflow-operations-20261230`, head `5832735875c0ff4a7b840225580a87630272dc1f`; compare against current `main`: **1 ahead / 0 behind**.
 - Both PRs remain OPEN in the latest PR metadata snapshot. Mergeability is not merge authorization.
 - Current `main` remains `a6550c7159b2ef61c42cd5a70ff38e7c13fbe24b` in the latest compare responses.
