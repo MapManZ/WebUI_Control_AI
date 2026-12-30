@@ -3,6 +3,7 @@ for benchmark_contention.py (Workstream F).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
@@ -113,7 +114,8 @@ class ContentionBenchmarkTests(unittest.TestCase):
             reader = TaskStore(db_path)
             revoke_holding_lock = threading.Event()
             allow_revoke_commit = threading.Event()
-            reader_started = threading.Event()
+            reader_attempting_begin = threading.Event()
+            reader_acquired_begin = threading.Event()
             reader_done = threading.Event()
             timestamps = {}
             outcome = {}
@@ -124,8 +126,35 @@ class ContentionBenchmarkTests(unittest.TestCase):
                 orig_event(*args, **kwargs)
                 revoke_holding_lock.set()
                 self.assertTrue(allow_revoke_commit.wait(timeout=5))
+                timestamps["revoke_commit_released"] = time.perf_counter()
 
             revoker._enrollment_event = paused_event
+
+            orig_reader_read = reader._read
+
+            class _BeginProbeConnection:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, *args, **kwargs):
+                    if isinstance(sql, str) and sql.strip().upper() == "BEGIN IMMEDIATE":
+                        timestamps["reader_begin_attempt"] = time.perf_counter()
+                        reader_attempting_begin.set()
+                        res = self._inner.execute(sql, *args, **kwargs)
+                        timestamps["reader_begin_acquired"] = time.perf_counter()
+                        reader_acquired_begin.set()
+                        return res
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            @contextmanager
+            def instrumented_reader_read():
+                with orig_reader_read() as db:
+                    yield _BeginProbeConnection(db)
+
+            reader._read = instrumented_reader_read
 
             def run_revoke():
                 revoker.revoke_pair_enrollment(pair["enrollment_id"], reason="deterministic_check")
@@ -133,7 +162,6 @@ class ContentionBenchmarkTests(unittest.TestCase):
 
             def run_reader():
                 timestamps["reader_started"] = time.perf_counter()
-                reader_started.set()
                 try:
                     reader.read_task("bench.parent", task["task_id"], **pair["auth_a"])
                     outcome["result"] = ("ok", None)
@@ -148,15 +176,19 @@ class ContentionBenchmarkTests(unittest.TestCase):
             t_rev.start()
             self.assertTrue(revoke_holding_lock.wait(timeout=5))
             t_read.start()
-            self.assertTrue(reader_started.wait(timeout=5))
-            # Reader must remain blocked while revocation holds BEGIN IMMEDIATE.
-            self.assertFalse(reader_done.wait(timeout=0.15))
+            # Prove the reader actually reached SQLite's BEGIN IMMEDIATE boundary.
+            self.assertTrue(reader_attempting_begin.wait(timeout=5))
+            # Reader must remain blocked inside BEGIN IMMEDIATE while revocation holds the write lock.
+            self.assertFalse(reader_acquired_begin.wait(timeout=0.15))
+            self.assertFalse(reader_done.is_set())
 
             allow_revoke_commit.set()
             t_rev.join(timeout=5)
             t_read.join(timeout=5)
 
-            self.assertLess(timestamps["reader_started"], timestamps["revoke_completed"])
+            self.assertTrue(reader_acquired_begin.is_set())
+            self.assertLess(timestamps["reader_begin_attempt"], timestamps["revoke_commit_released"])
+            self.assertGreaterEqual(timestamps["reader_begin_acquired"], timestamps["revoke_commit_released"])
             self.assertEqual(outcome["result"], ("err", "enrollment_revoked"))
 
         # Classifier unit check: even if started < revoke_completed, linearizing >= revoke_completed is a LEAK.
