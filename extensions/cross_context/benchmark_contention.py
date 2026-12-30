@@ -134,6 +134,50 @@ def _sqlite_file_sizes(db_path: Path) -> dict[str, int]:
     }
 
 
+def _stop_processes(
+    procs: list[subprocess.Popen[str]], *, grace_seconds: float = 2.0
+) -> None:
+    """Best-effort termination and pipe cleanup for every started worker."""
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except OSError:
+            # The process may have exited between poll() and terminate().
+            pass
+
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=grace_seconds)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=grace_seconds)
+        except (OSError, subprocess.TimeoutExpired):
+            # Preserve the original benchmark failure; cleanup is best-effort.
+            pass
+        try:
+            # Drain/close stdout and stderr even when an earlier communicate timed out.
+            proc.communicate(timeout=grace_seconds)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _communicate_workers(
+    procs: list[subprocess.Popen[str]], *, timeout_seconds: float = 120.0
+) -> list[tuple[subprocess.Popen[str], str, str]]:
+    """Collect all worker output, terminating every peer if one worker fails."""
+    try:
+        return [
+            (proc, *proc.communicate(timeout=timeout_seconds))
+            for proc in procs
+        ]
+    except BaseException:
+        _stop_processes(procs)
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Scenario 1: Read-only throughput without concurrent writes
 # ---------------------------------------------------------------------------
@@ -589,28 +633,32 @@ def bench_multiprocess_contention(
 
     procs: list[subprocess.Popen[str]] = []
     wall_start = time.perf_counter()
-    for cfg in worker_cfgs:
-        p = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--mp-worker"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        assert p.stdin is not None
-        p.stdin.write(json.dumps(cfg))
-        p.stdin.close()
-        procs.append(p)
+    try:
+        for cfg in worker_cfgs:
+            p = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--mp-worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            # Track immediately so a stdin/write failure cannot orphan this worker.
+            procs.append(p)
+            assert p.stdin is not None
+            p.stdin.write(json.dumps(cfg))
+            p.stdin.close()
+    except BaseException:
+        _stop_processes(procs)
+        raise
 
     reader_ms: list[float] = []
     writer_ms: list[float] = []
     lock_timeouts = 0
     other_errors: list[str] = []
 
-    for p in procs:
-        out, err = p.communicate(timeout=120)
+    for p, out, err in _communicate_workers(procs):
         if p.returncode != 0:
             other_errors.append(f"worker_rc={p.returncode}:{(err or out).strip()[:200]}")
             continue
