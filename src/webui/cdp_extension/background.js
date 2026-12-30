@@ -219,6 +219,31 @@ async function handleAction(action, payload) {
     return out;
   }
 
+  if (action === "close_tab") {
+    const tabId = Number(payload && payload.tabId);
+    if (!Number.isInteger(tabId) || tabId <= 0) {
+      throw new Error("Invalid tabId for close_tab");
+    }
+    if (typeof payload.bindingId !== "string" || !/^[a-f0-9]{48}$/.test(payload.bindingId)) {
+      throw new Error("Missing trusted relay document binding for close_tab");
+    }
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !isAllowedWebUiUrl(tab.url)) {
+      throw new Error("Refusing to close non-allowlisted tab");
+    }
+    if (typeof payload.expectedUrl === "string" && payload.expectedUrl.trim() &&
+        !isAllowedSpaTransition(payload.expectedUrl, tab.url)) {
+      throw new Error("Refusing to close tab whose URL diverged from bound WebUI origin");
+    }
+    if (attachedTabs.has(tabId)) {
+      try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+    }
+    invalidateTab(tabId);
+    documentBindings.delete(tabId);
+    await chrome.tabs.remove(tabId);
+    return { closed: true, tab_id: String(tabId) };
+  }
+
   if (action === "verify_restore") {
     const tabId = Number(payload && payload.tabId);
     if (!Number.isInteger(tabId) || tabId <= 0) {

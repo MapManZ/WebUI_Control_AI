@@ -405,6 +405,55 @@ class RelayRestoreVerifier:
         }
 
 
+class RelayTabCloser:
+    """Safely closes ONLY a relay-launched retired WebUI tab after handoff confirmation."""
+
+    def __init__(
+        self,
+        *,
+        port: int | None = None,
+        worker_token: str | None = None,
+        timeout: float = 5.0,
+    ):
+        self.port, self.worker_token = _resolve_relay_config(port, worker_token)
+        self.timeout = float(timeout)
+
+    def __call__(self, close_request: dict[str, Any]) -> dict[str, Any]:
+        tab_id = str(close_request.get("tab_id") or "").strip()
+        doc_binding = validate_document_binding(close_request.get("expected_document_binding"))
+        expected_url = str(close_request.get("expected_url") or "").strip()
+        endpoint = f"http://127.0.0.1:{self.port}/orchestra/close-tab"
+        payload = json.dumps(
+            {
+                "tab_id": tab_id,
+                "expected_url": expected_url,
+                "expected_document_binding": doc_binding,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            method="POST",
+            headers={
+                "X-Orchestra-Worker-Token": self.worker_token,
+                "Content-Type": "application/json",
+            },
+        )
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            raise PermissionError(f"Authenticated relay rejected tab close (HTTP {code})") from None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("closed") is not True:
+            raise PermissionError("Authenticated relay did not confirm retired tab closure")
+        return {"closed": True, "tab_id": str(data.get("tab_id") or tab_id)}
+
+
 # ---------------------------------------------------------------------------
 # 3. Handoff Package Canonical Hashing & Scope Narrowing
 # ---------------------------------------------------------------------------
@@ -1034,6 +1083,8 @@ class ContextContinuityManager:
         verified_evidence_hash: str | None,
         target_session_grant_id: str,
         restore_ack_hmac: str,
+        close_retired_tab: bool = False,
+        tab_closer_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Atomically verify real ledger Session Grant + relay-attested restore and transfer authority.
 
@@ -1131,6 +1182,22 @@ class ContextContinuityManager:
                     raise PermissionError(f"Source context {src_cid} is already RETIRED; concurrent handoff fenced")
                 next_gen = int(sreg["generation"]) + 1
 
+                # Look up relay launch attestation for the retiring source context (if launched via Relay)
+                prev_src_row = db.execute(
+                    "SELECT launch_attestation_json FROM context_handoffs "
+                    "WHERE target_context_id = ? AND status = 'CONFIRMED' "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (src_cid,),
+                ).fetchone()
+                retired_tab_att: dict[str, Any] | None = None
+                if prev_src_row and prev_src_row["launch_attestation_json"]:
+                    try:
+                        parsed_prev = json.loads(prev_src_row["launch_attestation_json"])
+                        if isinstance(parsed_prev, dict) and parsed_prev.get("tab_id") and parsed_prev.get("document_binding"):
+                            retired_tab_att = parsed_prev
+                    except Exception:
+                        retired_tab_att = None
+
                 # Atomic Authority Transfer inside both locks:
                 db.execute(
                     "UPDATE context_registry SET status='RETIRED', superseded_by=?, updated_at=? "
@@ -1192,6 +1259,31 @@ class ContextContinuityManager:
                 ),
             )
 
+        retired_tab_closed = False
+        retired_tab_id: str | None = None
+        retired_tab_close_reason: str | None = None
+        if close_retired_tab:
+            if tab_closer_fn is None:
+                retired_tab_close_reason = "no_tab_closer_configured"
+            elif retired_tab_att is None:
+                retired_tab_close_reason = "source_tab_not_relay_launched"
+            else:
+                retired_tab_id = str(retired_tab_att["tab_id"])
+                try:
+                    close_out = tab_closer_fn(
+                        {
+                            "tab_id": retired_tab_id,
+                            "expected_url": str(retired_tab_att.get("url") or ""),
+                            "expected_document_binding": str(retired_tab_att["document_binding"]),
+                        }
+                    )
+                    retired_tab_closed = bool(isinstance(close_out, dict) and close_out.get("closed") is True)
+                    if not retired_tab_closed:
+                        retired_tab_close_reason = "relay_close_unconfirmed"
+                except Exception as exc:
+                    retired_tab_closed = False
+                    retired_tab_close_reason = str(exc)
+
         return {
             "ok": True,
             "handoff_id": handoff_id,
@@ -1204,6 +1296,9 @@ class ContextContinuityManager:
             "role": role,
             "verified_session_grant_id": ledger_target_scope["session_grant_id"],
             "verified_document_binding": launch_att.get("document_binding"),
+            "retired_tab_closed": retired_tab_closed,
+            "retired_tab_id": retired_tab_id,
+            "retired_tab_close_reason": retired_tab_close_reason,
         }
 
     def abort_handoff(self, *, handoff_id: str, reason: str = "restore_failed") -> dict[str, Any]:

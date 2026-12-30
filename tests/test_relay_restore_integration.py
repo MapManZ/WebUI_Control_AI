@@ -157,6 +157,11 @@ const chrome = {
       if (!t) throw new Error('Tab not found ' + tabId);
       return { id: t.id, url: t.url, title: t.title, status: 'complete' };
     },
+    async remove(tabId) {
+      if (!tabs.has(tabId)) throw new Error('Tab not found ' + tabId);
+      tabs.delete(tabId);
+      tabRemoved.emit(tabId);
+    },
   },
   alarms: { create() {}, onAlarm: noop },
   runtime: { onInstalled: noop, onStartup: noop },
@@ -1041,6 +1046,183 @@ console.log('P1_SCOPED_SUBMIT_OK');
         proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("P1_SCOPED_SUBMIT_OK", proc.stdout)
+
+    def test_06_relay_tab_lifecycle_close_retired_only_after_confirm_and_deny_untracked(self) -> None:
+        """Auto-close retired tab strictly AFTER confirm; deny unauthenticated/untracked/replayed tab close."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/json/version", timeout=5) as resp:
+            ver = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(ver.get("tab_close_supported"))
+
+        # 1. Unauthenticated POST /orchestra/close-tab -> 403
+        req_unauth = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/close-tab",
+            data=json.dumps({"tab_id": "101", "expected_document_binding": "a" * 48}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx1:
+            urllib.request.urlopen(req_unauth, timeout=5)
+        self.assertEqual(ctx1.exception.code, 403)
+        ctx1.exception.close()
+
+        # 2. Authenticated POST with untracked/forged binding -> 403 (must NEVER close arbitrary tabs)
+        req_forged = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/close-tab",
+            data=json.dumps(
+                {
+                    "tab_id": "999",
+                    "expected_url": "https://chatgpt.com/",
+                    "expected_document_binding": "f" * 48,
+                }
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Orchestra-Worker-Token": WORKER_TOKEN,
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx2:
+            urllib.request.urlopen(req_forged, timeout=5)
+        self.assertEqual(ctx2.exception.code, 403)
+        ctx2.exception.close()
+
+        def list_open_tab_ids() -> set[str]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}/json/list",
+                headers={"X-Orchestra-Worker-Token": WORKER_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return {str(t["id"]) for t in json.loads(r.read().decode("utf-8"))}
+
+        # 3. Hop 1: context-a -> context-a2 (Relay opens tab_a2)
+        contract = self._call_mcp(
+            "orchestra_collab_create_task",
+            {
+                "source": {"context_id": "context-a", "provider": "chatgpt"},
+                "target": {"context_id": "context-b", "provider": "gemini"},
+                "workspace": str(self.workspace),
+                "objective": "Tab lifecycle cleanup multi-hop test",
+                "acceptance_criteria": ["Retired relay tab closes only after confirm"],
+                "worker": "external_mcp",
+                "allowed_actions": ["external_mcp_call"],
+                "payload": {"hop": 1},
+            },
+        )["contract"]
+        tid = contract["task_id"]
+        snap = contract["task"]["snapshot_hash"]
+        grant_1 = self._new_grant()
+
+        h1 = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a",
+                "next_action": "Hop 1 to context-a2",
+                "source_session_grant_id": grant_1["grant_id"],
+            },
+        )["handoff"]
+        l1 = self._call_mcp(
+            "orchestra_context_launch_target",
+            {"handoff_id": h1["handoff_id"], "target_context_id": "context-a2", "target_provider": "gemini"},
+        )
+        tab_a2 = l1["launch_attestation"]["tab_id"]
+        bind_a2 = l1["launch_attestation"]["document_binding"]
+        self._ctrl_post(
+            "/set-dom",
+            {"tab_id": tab_a2, "text": f"{l1['restore_challenge_nonce']} {h1['handoff_sha256']} {snap}"},
+        )
+        r1 = self._call_mcp(
+            "orchestra_context_record_restore",
+            {"handoff_id": h1["handoff_id"], "target_context_id": "context-a2", "target_provider": "gemini"},
+        )
+        grant_2 = self._new_grant()
+        c1 = self._call_mcp(
+            "orchestra_context_confirm_handoff",
+            {
+                "handoff_id": h1["handoff_id"],
+                "target_context_id": "context-a2",
+                "target_provider": "gemini",
+                "expected_handoff_sha256": h1["handoff_sha256"],
+                "verified_task_snapshot_hash": snap,
+                "verified_evidence_hash": None,
+                "target_session_grant_id": grant_2["grant_id"],
+                "restore_ack_hmac": r1["restore_ack_hmac"],
+            },
+        )
+        self.assertEqual(c1["status"], "CONFIRMED")
+        self.assertIn(tab_a2, list_open_tab_ids())
+
+        # 4. Hop 2: context-a2 -> context-a3 with close_retired_tab=True
+        h2 = self._call_mcp(
+            "orchestra_context_create_handoff",
+            {
+                "task_id": tid,
+                "project_id": "webui-control-ai",
+                "source_context_id": "context-a2",
+                "next_action": "Hop 2 to context-a3 and auto-close retired tab_a2",
+                "source_session_grant_id": grant_2["grant_id"],
+            },
+        )["handoff"]
+        l2 = self._call_mcp(
+            "orchestra_context_launch_target",
+            {"handoff_id": h2["handoff_id"], "target_context_id": "context-a3", "target_provider": "gemini"},
+        )
+        tab_a3 = l2["launch_attestation"]["tab_id"]
+        self._ctrl_post(
+            "/set-dom",
+            {"tab_id": tab_a3, "text": f"{l2['restore_challenge_nonce']} {h2['handoff_sha256']} {snap}"},
+        )
+        r2 = self._call_mcp(
+            "orchestra_context_record_restore",
+            {"handoff_id": h2["handoff_id"], "target_context_id": "context-a3", "target_provider": "gemini"},
+        )
+        # Before confirm, tab_a2 MUST still be open!
+        self.assertIn(tab_a2, list_open_tab_ids())
+        self.assertIn(tab_a3, list_open_tab_ids())
+
+        grant_3 = self._new_grant()
+        c2 = self._call_mcp(
+            "orchestra_context_confirm_handoff",
+            {
+                "handoff_id": h2["handoff_id"],
+                "target_context_id": "context-a3",
+                "target_provider": "gemini",
+                "expected_handoff_sha256": h2["handoff_sha256"],
+                "verified_task_snapshot_hash": snap,
+                "verified_evidence_hash": None,
+                "target_session_grant_id": grant_3["grant_id"],
+                "restore_ack_hmac": r2["restore_ack_hmac"],
+                "close_retired_tab": True,
+            },
+        )
+        self.assertEqual(c2["status"], "CONFIRMED")
+        self.assertTrue(c2["retired_tab_closed"], f"Expected tab_a2 auto-closed: {c2}")
+        self.assertEqual(c2["retired_tab_id"], tab_a2)
+        open_after = list_open_tab_ids()
+        self.assertNotIn(tab_a2, open_after, "Retired tab_a2 must be closed after confirm")
+        self.assertIn(tab_a3, open_after, "New active tab_a3 must remain open")
+
+        # 5. Replaying close-tab on already-closed tab_a2 must be denied (403)
+        req_replay = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/orchestra/close-tab",
+            data=json.dumps(
+                {
+                    "tab_id": tab_a2,
+                    "expected_url": l1["launch_attestation"]["url"],
+                    "expected_document_binding": bind_a2,
+                }
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "X-Orchestra-Worker-Token": WORKER_TOKEN,
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx3:
+            urllib.request.urlopen(req_replay, timeout=5)
+        self.assertEqual(ctx3.exception.code, 403)
+        ctx3.exception.close()
 
 
 if __name__ == "__main__":

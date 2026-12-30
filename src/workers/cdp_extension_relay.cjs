@@ -343,6 +343,7 @@ function createRelayServer({
         authentication_required: true,
         document_binding: "cdp_unique_context_v1",
         restore_verification_supported: true,
+        tab_close_supported: true,
       });
       return;
     }
@@ -487,6 +488,58 @@ function createRelayServer({
         writeJson(res, 200, verified);
       } catch (err) {
         writeJson(res, 502, { verified: false, error: (err && err.message) || "Extension restore verification failed" });
+      }
+      return;
+    }
+
+    if (pathname === "/orchestra/close-tab") {
+      if (req.method !== "POST") {
+        writeJson(res, 405, { error: "Method Not Allowed: /orchestra/close-tab requires POST" }, { Allow: "POST" });
+        return;
+      }
+      if (!extConn) {
+        writeJson(res, 503, { closed: false, error: "Browser extension bridge is not connected" });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, err.statusCode || 400, { closed: false, error: err.message || "Invalid request body" });
+        return;
+      }
+      const tabIdStr = String(body.tab_id || "").trim();
+      const expectedUrl = String(body.expected_url || "").trim();
+      const expectedBinding = String(body.expected_document_binding || "").trim();
+
+      if (!/^[1-9][0-9]{0,15}$/.test(tabIdStr) || !Number.isSafeInteger(Number(tabIdStr))) {
+        writeJson(res, 400, { closed: false, error: "Invalid tab_id" });
+        return;
+      }
+      if (!/^[a-f0-9]{48}$/.test(expectedBinding)) {
+        writeJson(res, 400, { closed: false, error: "Invalid expected_document_binding" });
+        return;
+      }
+      const tracked = launchedBindings.get(tabIdStr);
+      if (!tracked || tracked.bridgeGeneration !== bridgeGeneration ||
+          !constantTimeTokenMatch(tracked.bindingId, expectedBinding)) {
+        writeJson(res, 403, { closed: false, error: "Refusing to close untracked tab or mismatched document_binding_id" });
+        return;
+      }
+      if (pageOwners.has(tabIdStr)) {
+        writeJson(res, 409, { closed: false, error: "Target tab currently has an active exclusive page owner" });
+        return;
+      }
+      try {
+        const closedRes = await sendToExtension("close_tab", {
+          tabId: Number(tabIdStr),
+          expectedUrl: expectedUrl || tracked.url,
+          bindingId: expectedBinding,
+        });
+        launchedBindings.delete(tabIdStr);
+        writeJson(res, 200, { closed: Boolean(closedRes && closedRes.closed !== false), tab_id: tabIdStr });
+      } catch (err) {
+        writeJson(res, 502, { closed: false, error: (err && err.message) || "Extension close_tab failed" });
       }
       return;
     }
