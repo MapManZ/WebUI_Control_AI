@@ -187,3 +187,28 @@ Passing one gate does not imply passing the next. No merge or production activat
 6. Live provider acceptance remains a separately authorized gate. Do not create tunnels, expose endpoints, or use provider credentials as part of routine CI.
 7. Reconcile interfaces at integration checkpoints rather than serializing independent workstreams.
 
+
+
+## 9. Status refresh addendum — 2026-12-30 10:37 UTC
+
+This addendum supersedes conflicting status details in the earlier Section 6 snapshot where noted. It is based on a fresh GitHub read at the timestamp above; it is not a test execution.
+
+### Exact-head and CI recheck
+
+| PR | Current state | Exact head | Current evidence / action |
+|---|---|---|---|
+| #3 Tab Lifecycle | OPEN | `d400684ce36985c15a5de1cf5ed2fe30edf6ab8d` | Existing Gatekeeper ACCEPTED — Code Review remains scoped to this exact SHA. PR description still asks for AGY's raw clean-archive regression output; reported tests are not independently reproduced. |
+| #7 Pair Enrollment | OPEN | `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd` | Existing Gatekeeper ACCEPTED — Code Review remains scoped to this exact SHA. PR description now contains the current 19-file diff and AGY-reported evidence; no GitHub Actions run/status was found on this head in the prior exact-head check. |
+| #11 Windows Regression CI | OPEN | `db539f2f09e596d0eb911e0d515c264e48a1778e` | Latest associated PR workflow run remains `52709815684`, conclusion `failure`; combined commit statuses returned no entries. The recorded run has two Cross Context jobs passing and Core Orchestra + Relay failing 5/383. No new run was found in this refresh. |
+| #12 TaskStore Benchmark | OPEN | `06386f063064efc15569f1cb6a981b23adb13302` | No new PR head. The technical findings posted by WebUI remain outstanding in the available PR discussion; no AGY response was present in the fetched PR comments. WAL peak sampling and post-revocation read classification remain unresolved. |
+| #13 Core Baseline Test Fixes | OPEN | `f97aa5c315205ce89fe0aa0b9b9173a503dd967a` | Existing Gatekeeper ACCEPTED — Code Review remains scoped to this exact SHA. AGY-reported 56/56 targeted and 383/383 clean-archive results are not GitHub Actions evidence; no workflow run/status was present in the prior exact-head check. |
+| #14 Roadmap Status Refresh | OPEN | `b916e207400073e2224efe6131c6ff4fb03302f5` | This addendum is a follow-up documentation commit on the same WebUI-owned PR branch. |
+
+### Authority and execution notes
+
+- PRs #3, #7, #12, and #13 remain AGY-owned. This refresh did not write to their branches.
+- PRs #4 and #6 remain OPEN documentation PRs; no merge decision is inferred from their mergeable metadata.
+- No tests, benchmark, local archive run, provider acceptance, or production operation was executed as part of this refresh.
+- The PR #11 Core CI failure remains fail-visible. PR #13 integration and an exact-head PR #11 rerun are still required before a green Core CI claim.
+- The PR #12 findings require a new exact-head review after AGY publishes corrections; prior comments do not establish acceptance of a future head.
+- Project Owner authority over merge, release, deployment, tunnel exposure, and production activation is unchanged.
