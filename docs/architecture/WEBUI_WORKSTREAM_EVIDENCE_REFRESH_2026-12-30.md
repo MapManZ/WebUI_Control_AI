@@ -54,7 +54,7 @@ A separate push run, [52748275547](https://github.com/MapManZ/WebUI_Control_AI/a
 
 - **Hosted CI:** PASS for all three workflow jobs on exact main SHA `29e87299c4d3e18a9388dc1fab300110d9b0175e`.
 - **Core regression:** 385/385 executed tests passed; 3 environment-bound acceptance tests were skipped.
-- **Cross Context stdlib:** 40/40 passed.
+- **Cross Context stdlib:** 39 passed; 1 optional HTTP-dependent test skipped (40 discovered).
 - **Cross Context HTTP/JWT + bridge:** 73/73 passed across the two test invocations.
 - **Live ChatGPT / Claude / Gemini acceptance:** NOT RUN / BLOCKED. Hosted CI does not authenticate to live provider accounts or prove provider-specific conversation identity.
 - **Production acceptance:** NOT RUN. CI success is not release or production authorization.
