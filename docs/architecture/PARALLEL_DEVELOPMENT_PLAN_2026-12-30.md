@@ -258,3 +258,47 @@ The five failures are the known baseline failures. PR #13's proposed test repair
 - No AGY-owned branch or implementation file was modified.
 - PR #13 remains a separate, unmerged dependency; its reported local results are not hosted CI evidence.
 - Project Owner authority over merge, release, deployment, tunnel exposure, provider access, and production activation is unchanged.
+
+
+## 12. Outstanding PR and issue recheck — 2026-12-30
+
+This addendum records a fresh GitHub metadata, discussion, branch-comparison, and workflow-evidence review. It does not execute tests or change any AGY-owned branch.
+
+### Open PR inventory
+
+| PR | Owner / workstream | Current head | State and next action |
+|---|---|---|---|
+| #3 | AGY — Tab Lifecycle | `d400684ce36985c15a5de1cf5ed2fe30edf6ab8d` | OPEN. Gatekeeper source acceptance remains scoped to this SHA. AGY's clean-archive evidence is present in the discussion; it is developer-reported, not Gatekeeper-executed. No newer head found. |
+| #4 | WebUI — Cross-Context Governance | `c4d79345ab73ed1c700c67697e08bfa85347b71d` | OPEN. Branch is 2 commits ahead / 3 behind current main; changed surface is README plus the governance workflow. No merge decision inferred. |
+| #6 | WebUI — Context Continuity / Handoff | `06dc9101057ae6c3686079c06fda8e2f136ee261` | OPEN. Branch is 8 commits ahead / 3 behind current main; adds continuity protocol, review checklist, and dated handoffs. No merge decision inferred. |
+| #7 | AGY — Pair Enrollment | `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd` | OPEN. Gatekeeper source acceptance remains scoped to this SHA. Issue #5 implementation is represented by this PR; provider-level conversation identity remains unproven and live provider acceptance remains blocked. |
+| #11 | WebUI — Windows Regression CI | `f8f611351957f1e77de0ce46c291059906fda8bc` | OPEN. Exact-head run #52742376094 completed FAILURE: stdlib and HTTP/JWT jobs succeeded; Core failed 5/383. This is the current workflow evidence, not a green gate. |
+| #12 | AGY — TaskStore contention benchmark | `06386f063064efc15569f1cb6a981b23adb13302` | OPEN. Same head; two evidence-validity findings remain unresolved in the PR diff: WAL peak sampling is post-operation without an anchor connection, and revocation leak accounting classifies only by read start time. AGY acknowledged both findings in PR #14 discussion and indicated planned correction, but no updated PR #12 head was present at this recheck. |
+| #13 | AGY — Core baseline test fixes | `f97aa5c315205ce89fe0aa0b9b9173a503dd967a` | OPEN. Gatekeeper source acceptance remains scoped to this SHA. AGY-reported 56/56 targeted and 383/383 clean-archive results remain local evidence; no Actions run was found for this exact head. |
+| #14 | WebUI — Roadmap status | `d52c99d1e2924c80e265cd4bb8194a95d4b2a78a` | OPEN. This addendum updates the same documentation PR with the latest open-work inventory and dependency status. |
+| #15 | WebUI — CI operations runbook | `5832735875c0ff4a7b840225580a87630272dc1f` | OPEN. One documentation-only commit, 1 ahead / 0 behind current main. Self-review is recorded; no independent review or merge is recorded. |
+
+### Issue inventory
+
+- **Issue #5 — Cross Context Gateway: explicit conversation-pair enrollment and session binding:** OPEN. Its implementation is linked to PR #7, which is also OPEN at the reviewed head. Do not close the issue or infer completion from PR existence; Project Owner should decide closure after integration and acceptance.
+- The repository search for open issues returned Issue #5 as the only open issue at this recheck. This is a search result, not proof that no unindexed or permission-hidden issue exists.
+
+### Dependency and branch observations
+
+- Current `main` is `a6550c7159b2ef61c42cd5a70ff38e7c13fbe24b`.
+- PR #4, #6, #11, and #13 were created from the earlier baseline `1c482c175474bd06453cd8c14bd6300f52bbdb65` and are 3 commits behind current main. GitHub reports them mergeable at this recheck, but mergeability is not approval. Their changed-file scopes were inspected; no branch was rebased or modified.
+- PR #14 and #15 are based directly on current main and are respectively 4 ahead / 0 behind and 1 ahead / 0 behind.
+- PR #12 remains stacked on PR #7. Its benchmark conclusions must not be accepted until the two measurement issues are corrected and the new exact head is reviewed.
+- PR #13 remains the proposed test-fix dependency for PR #11. The latest PR #11 Core failure predates those fixes; a valid green Core result requires a new run on a revision that actually includes the PR #13 changes after Project Owner integration.
+- No PR was merged or closed, no issue was closed, and no AGY-owned branch was modified in this refresh.
+- No tests, benchmarks, clean-archive runs, live provider tests, deployments, or production operations were executed by this refresh.
+
+### Required next actions
+
+1. AGY: publish the two PR #12 benchmark corrections on its existing branch, update the report and raw evidence, then request exact-head re-review.
+2. Project Owner: decide integration order for PR #13 and PR #11; after PR #13 is integrated, require a new PR #11 run and inspect the exact tested SHA and all job logs.
+3. AGY: refresh PR #3 and #7 evidence only if their branch heads change; existing Gatekeeper source acceptance does not automatically extend to a new SHA.
+4. Project Owner: decide whether the still-open Issue #5 is ready for closure after PR #7 integration and provider-boundary acceptance review.
+5. Project Owner: decide merge order for WebUI documentation PRs #4, #6, #14, and #15. Their open/mergeable state is not authorization to merge.
+
+No merge, release, deployment, tunnel exposure, live provider acceptance, or production activation is authorized by this status addendum.
