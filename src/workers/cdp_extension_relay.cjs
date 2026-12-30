@@ -530,6 +530,9 @@ function createRelayServer({
         writeJson(res, 409, { closed: false, error: "Target tab currently has an active exclusive page owner" });
         return;
       }
+      const closeOwner = { closing: true };
+      pageOwners.set(tabIdStr, closeOwner);
+      let closeUncertain = false;
       try {
         const closedRes = await sendToExtension("close_tab", {
           tabId: Number(tabIdStr),
@@ -539,7 +542,14 @@ function createRelayServer({
         launchedBindings.delete(tabIdStr);
         writeJson(res, 200, { closed: Boolean(closedRes && closedRes.closed !== false), tab_id: tabIdStr });
       } catch (err) {
+        if (/timed out|disconnected|not connected/i.test(String(err && err.message))) {
+          closeUncertain = true;
+        }
         writeJson(res, 502, { closed: false, error: (err && err.message) || "Extension close_tab failed" });
+      } finally {
+        if (!closeUncertain && pageOwners.get(tabIdStr) === closeOwner) {
+          pageOwners.delete(tabIdStr);
+        }
       }
       return;
     }

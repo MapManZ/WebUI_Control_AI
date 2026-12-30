@@ -158,7 +158,11 @@ const chrome = {
       return { id: t.id, url: t.url, title: t.title, status: 'complete' };
     },
     async remove(tabId) {
-      if (!tabs.has(tabId)) throw new Error('Tab not found ' + tabId);
+      const t = tabs.get(tabId);
+      if (!t) throw new Error('Tab not found ' + tabId);
+      if (t.closeDelayMs && t.closeDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, t.closeDelayMs));
+      }
       tabs.delete(tabId);
       tabRemoved.emit(tabId);
     },
@@ -262,6 +266,8 @@ const ctrl = http.createServer((req, res) => {
     if (!t) { res.writeHead(404); res.end('{}'); return; }
     if (req.url === '/set-dom') {
       t.bodyText = String(body.text || '');
+    } else if (req.url === '/set-close-delay') {
+      t.closeDelayMs = Number(body.delay_ms || 0);
     } else if (req.url === '/reload-tab') {
       dbgEvents.emit({ tabId: t.id }, 'Runtime.executionContextsCleared', {});
       t.loaderId = t.loaderId + '-reloaded';
@@ -1223,6 +1229,129 @@ console.log('P1_SCOPED_SUBMIT_OK');
             urllib.request.urlopen(req_replay, timeout=5)
         self.assertEqual(ctx3.exception.code, 403)
         ctx3.exception.close()
+
+    def test_07_close_tab_local_binding_and_toctou_page_owner_reservation(self) -> None:
+        """Prove Finding 1 (local documentBindings check) & Finding 2 (in-flight pageOwners TOCTOU guard)."""
+        import concurrent.futures
+        import time
+
+        def open_tab(url: str) -> dict:
+            encoded = urllib.parse.quote(url, safe="")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}/json/new?{encoded}",
+                method="PUT",
+                headers={"X-Orchestra-Worker-Token": WORKER_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        def list_open_tab_ids() -> set[str]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}/json/list",
+                headers={"X-Orchestra-Worker-Token": WORKER_TOKEN},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return {str(t["id"]) for t in json.loads(r.read().decode("utf-8"))}
+
+        def post_relay(path: str, payload: dict) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.relay_port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Orchestra-Worker-Token": WORKER_TOKEN,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                body = json.loads(exc.read().decode("utf-8"))
+                exc.close()
+                return code, body
+
+        # 1. Finding 1: Reloading tab invalidates local document binding -> close_tab MUST fail closed!
+        t_reloaded = open_tab("https://gemini.google.com/app")
+        tid_r = str(t_reloaded["id"])
+        bind_r = str(t_reloaded["document_binding_id"])
+        self._ctrl_post("/reload-tab", {"tab_id": tid_r})
+        code_r, body_r = post_relay(
+            "/orchestra/close-tab",
+            {"tab_id": tid_r, "expected_url": t_reloaded["url"], "expected_document_binding": bind_r},
+        )
+        self.assertEqual(code_r, 502, f"Reloaded tab must be refused by extension: {code_r} {body_r}")
+        self.assertFalse(body_r.get("closed"))
+        self.assertIn(tid_r, list_open_tab_ids(), "Reloaded tab must NOT be closed")
+
+        # 1b. Direct background.js unit check: mismatched / missing local documentBindings rejected
+        node = shutil.which("node")
+        if node:
+            ext_dir = REPO_ROOT / "src" / "webui" / "cdp_extension"
+            driver = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const ext = process.argv[1];
+const noop = { addListener() {} };
+let removedCount = 0;
+const chrome = {
+  debugger: { onEvent: noop, onDetach: noop, async attach() {}, async detach() {}, async sendCommand() { return {}; } },
+  tabs: { onRemoved: noop, async get() { return { id: 7, url: 'https://gemini.google.com/app', status: 'complete' }; }, async remove() { removedCount++; } },
+  alarms: { create() {}, onAlarm: noop },
+  runtime: { onInstalled: noop, onStartup: noop },
+};
+const ctx = vm.createContext({ chrome, URL, setTimeout, clearTimeout, OrchestraBrowserActions: require(path.join(ext, 'browser_actions.js')) });
+vm.runInContext(fs.readFileSync(path.join(ext, 'background.js'), 'utf8'), ctx);
+(async () => {
+  await assert.rejects(
+    ctx.handleAction('close_tab', { tabId: 7, bindingId: 'a'.repeat(48), expectedUrl: 'https://gemini.google.com/app' }),
+    /Local document binding missing, invalidated, or mismatched/
+  );
+  assert.equal(removedCount, 0);
+  console.log('LOCAL_BINDING_CLOSE_CHECK_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+            proc = subprocess.run([node, "-e", driver, str(ext_dir)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("LOCAL_BINDING_CLOSE_CHECK_OK", proc.stdout)
+
+        # 2. Finding 2: Real concurrent TOCTOU race during in-flight close-tab -> pageOwners reserves tab (409)
+        t_race = open_tab("https://gemini.google.com/app")
+        tid_c = str(t_race["id"])
+        bind_c = str(t_race["document_binding_id"])
+        self._ctrl_post("/set-close-delay", {"tab_id": tid_c, "delay_ms": 250})
+
+        close_payload = {"tab_id": tid_c, "expected_url": t_race["url"], "expected_document_binding": bind_c}
+        verify_payload = {
+            "tab_id": tid_c,
+            "expected_url": t_race["url"],
+            "expected_document_binding": bind_c,
+            "restore_challenge_nonce": "rc_race_probe",
+            "expected_handoff_sha256": "a" * 64,
+            "expected_task_snapshot_hash": "b" * 64,
+            "expected_evidence_hash": None,
+        }
+
+        def delayed_racer(path: str, payload: dict) -> tuple[int, dict]:
+            time.sleep(0.06)
+            return post_relay(path, payload)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_primary = pool.submit(post_relay, "/orchestra/close-tab", close_payload)
+            f_dup_close = pool.submit(delayed_racer, "/orchestra/close-tab", close_payload)
+            f_verify = pool.submit(delayed_racer, "/orchestra/verify-restore", verify_payload)
+            res_primary = f_primary.result(timeout=10)
+            res_dup_close = f_dup_close.result(timeout=10)
+            res_verify = f_verify.result(timeout=10)
+
+        self.assertEqual(res_primary[0], 200, f"Primary close-tab failed: {res_primary}")
+        self.assertTrue(res_primary[1].get("closed"))
+        self.assertEqual(res_dup_close[0], 409, f"Concurrent close-tab must be blocked with 409: {res_dup_close}")
+        self.assertEqual(res_verify[0], 409, f"Concurrent verify-restore mid-close must be blocked with 409: {res_verify}")
+        self.assertNotIn(tid_c, list_open_tab_ids())
 
 
 if __name__ == "__main__":
