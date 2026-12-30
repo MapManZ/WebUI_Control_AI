@@ -133,6 +133,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ---
 
 ## Documentation
+- [Cross-Context Development & Independent Review Workflow](docs/CROSS_CONTEXT_DEVELOPMENT_REVIEW_WORKFLOW.md) — shared collaboration, GitHub handoff, review, evidence, and merge-authority rules.
 - [Beginner Step-by-Step Guide (คู่มือสำหรับมือใหม่แบบจับมือทำ)](docs/BEGINNER_STEP_BY_STEP_TH.md)
 - [Thai User Manual (คู่มือการใช้งานฉบับสมบูรณ์ภาษาไทย)](docs/USER_MANUAL_TH.md)
 - [Architecture Decision Record (ADR-001)](docs/architecture/ADR-001-open-multi-orchestra.md)
