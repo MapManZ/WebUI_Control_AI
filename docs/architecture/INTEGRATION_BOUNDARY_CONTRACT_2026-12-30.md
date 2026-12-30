@@ -1,13 +1,14 @@
 # Integration Boundary Contract — 2026-12-30
 
-**Status:** Source-backed inventory; not a new runtime API specification.  
+**Status:** Post-integration, source-backed architecture and interface inventory; not a new runtime API specification.  
 **Repository:** `MapManZ/WebUI_Control_AI`  
-**Baseline:** `main` at `1c482c175474bd06453cd8c14bd6300f52bbdb65`  
-**Reviewed implementation refs:**
-- Tab lifecycle / relay: `dev/agy-desktop` at `d400684ce36985c15a5de1cf5ed2fe30edf6ab8d`
-- Pair enrollment / Gateway: `feat/cross-context-pair-enrollment` at `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd`
+**Verified main revision:** `29e87299c4d3e18a9388dc1fab300110d9b0175e`  
+**Integrated implementation refs:**
+- Tab lifecycle / Relay / Context Continuity: PR #3 merge `d17e6268fc8cdf7c5936fa49270fe252c19e488d`
+- Pair enrollment / Gateway: PR #7 merge `8b3ac6e97084e0dd2aa7e47785d7fa4afcd2c859`
+- Contention benchmark: PR #12 merge `29e87299c4d3e18a9388dc1fab300110d9b0175e`
 
-This document records observed module boundaries and test seams to allow parallel work. It does not claim these PRs are merged or authorize changes to shared interfaces. Re-check source at the exact target SHA before implementation.
+This document records the currently integrated module boundaries and test seams. It does not authorize changes to shared interfaces, release, deployment, or production activation. Re-check source at the exact target SHA before implementation.
 
 ## 1. System boundary overview
 
@@ -50,7 +51,7 @@ The relay/context-continuity path and the Cross Context task-exchange path are d
 - `src/webui/cdp_extension/background.js` — Manifest V3 extension bridge, tab/document lifecycle.
 - `src/orchestra/context_continuity.py` — relay client adapters and handoff/restore state machine.
 
-Reviewed refs: `dev/agy-desktop` at PR #3 head `d400684ce36985c15a5de1cf5ed2fe30edf6ab8d`.
+Integrated source ref: PR #3 merge `d17e6268fc8cdf7c5936fa49270fe252c19e488d`; current integrated baseline `main` at `29e87299c4d3e18a9388dc1fab300110d9b0175e`.
 
 ### Observed contract
 
@@ -85,7 +86,7 @@ Required regression dimensions: both close/verify ownership race orderings, stal
 - `src/orchestra/context_continuity.py`
 - Supporting authorization: `src/orchestra/action_policy.py` and operator approval/session-grant modules.
 
-Reviewed ref: `dev/agy-desktop` at PR #3 head `d400684ce36985c15a5de1cf5ed2fe30edf6ab8d`.
+Integrated source ref: PR #3 merge `d17e6268fc8cdf7c5936fa49270fe252c19e488d`; current integrated baseline `main` at `29e87299c4d3e18a9388dc1fab300110d9b0175e`.
 
 ### Observed lifecycle
 
@@ -109,7 +110,7 @@ The module documents and implements the following high-level sequence:
 - `tests/test_context_continuity.py`
 - `tests/test_relay_restore_integration.py`
 
-The exact test module set should be refreshed from the PR head before adding CI jobs. Existing integration coverage is referenced in PR #3's test evidence and must be treated as AGY-reported unless independently run by CI/Gatekeeper.
+The Windows Regression workflow now includes the repository's Core Orchestra + Relay lane. The exact-main run recorded in Section 9 is hosted CI evidence; it is distinct from live-provider acceptance and production acceptance.
 
 ## 4. Cross Context Gateway
 
@@ -121,7 +122,7 @@ The exact test module set should be refreshed from the PR head before adding CI 
 - `extensions/cross_context/enroll_pair.py` — operator enrollment/revocation CLI.
 - `extensions/cross_context/THREAT_MODEL_PAIR_ENROLLMENT.md` — proof boundary and threat model.
 
-Reviewed ref: `feat/cross-context-pair-enrollment` at PR #7 head `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd`.
+Integrated source ref: PR #7 merge `8b3ac6e97084e0dd2aa7e47785d7fa4afcd2c859`; current integrated baseline `main` at `29e87299c4d3e18a9388dc1fab300110d9b0175e`.
 
 ### Transport identity
 
@@ -150,7 +151,7 @@ Reviewed ref: `feat/cross-context-pair-enrollment` at PR #7 head `c1a7a1c9c408cd
 ### Revocation and concurrency
 
 - `TaskStore._serialized_read()` and `_write()` use SQLite `BEGIN IMMEDIATE` to serialize enrollment-dependent reads and writes with revocation.
-- PR #7's source review acceptance is tied to exact SHA `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd`; it does not certify AGY-reported tests, CI, provider acceptance, or performance under contention.
+- PR #7 is integrated. Its earlier source review was scoped to exact head `c1a7a1c9c408cd7086a8edabd29c67b9d1103fcd`; merge does not convert that review into live-provider acceptance. PR #12 adds synthetic contention characterization but does not establish production capacity under all deployment workloads.
 - Benchmark lock wait, read latency, revocation latency, and WAL behavior separately. Do not weaken the revocation ordering to improve throughput without a new security review.
 
 ### Test seams
@@ -173,7 +174,7 @@ Separate stdlib-only core from optional HTTP dependency tests. Live provider tes
 - `src/mcp/proxy_mcp.py`
 - `src/orchestra/action_policy.py`
 
-Reviewed refs: `main` at `1c482c175474bd06453cd8c14bd6300f52bbdb65`.
+Integrated source ref: `main` at `29e87299c4d3e18a9388dc1fab300110d9b0175e`.
 
 ### Observed contract
 
@@ -224,9 +225,24 @@ If any of these capabilities are required, define a separate versioned design an
 
 ## 8. Parallel implementation rules
 
-1. AGY may continue PR #3 and PR #7 independently against their existing module boundaries.
+1. PR #3 and PR #7 are integrated into `main`; follow-up implementation must use a new branch and must not rewrite their historical review evidence.
 2. Changes to tool names, argument schemas, authentication requirements, relay routes, binding formats, or state-transition semantics require a GitHub contract update before implementation.
-3. WebUI can prepare CI and integration checks against the source-backed seams above without modifying AGY branches.
+3. WebUI and AGY may develop follow-up work in parallel, with exact source SHAs and explicit ownership recorded in GitHub.
 4. Fixtures and loopback tests may unblock development but must not be represented as real provider acceptance.
-5. Reconcile cross-workstream behavior on an agreed integration base after independent PRs are review-ready.
+5. Integration checks must exercise Relay / Context Continuity and Gateway / TaskStore separately and at their explicit boundary; do not infer a cross-ledger transaction or identity binding.
 6. Gatekeeper acceptance remains exact-SHA and does not authorize merge or production activation.
+
+
+## 9. Post-integration regression evidence
+
+The Windows Regression workflow completed successfully on exact `main` revision `29e87299c4d3e18a9388dc1fab300110d9b0175e`:
+
+- Run: [52747989707](https://github.com/MapManZ/WebUI_Control_AI/actions/runs/52747989707)
+- Core Orchestra + Relay: **385 tests passed**; 3 environment-bound acceptance tests were explicitly skipped.
+- Cross Context stdlib: **39 passed; 1 optional HTTP-dependent test skipped (40 discovered)**.
+- Cross Context HTTP + JWT/JWKS: **70 tests passed**, plus **3 Orchestra proxy bridge tests passed**.
+- All three jobs concluded SUCCESS; raw logs are retained as workflow artifacts.
+
+The Core log also contains non-gating preflight diagnostics reporting unavailable optional/local tools and a missing machine-specific protected REA path. The test runner itself ended with `Ran 385 tests` / `OK`; those diagnostics do not establish hosted-runner availability of those tools or protected paths.
+
+Live ChatGPT / Claude / Gemini provider acceptance remains **NOT RUN / BLOCKED**. Synthetic and hosted regression tests do not prove provider-signed conversation identity, live OAuth entitlement, or production readiness. Issue #5 remains open pending Project Owner decision; no issue closure is inferred from PR #7's merge.
