@@ -95,18 +95,18 @@ class BenchmarkWorkerCleanupFailureTests(unittest.TestCase):
         self.assertGreaterEqual(started.communicate_calls, 1)
 
     def test_communication_failure_terminates_remaining_workers(self):
-        completed = _FakeProcess()
         failed = _FakeProcess(communicate_error=OSError("pipe read failed"))
+        sibling = _FakeProcess()
 
         with self.assertRaisesRegex(OSError, "pipe read failed"):
             benchmark_contention._communicate_workers(
-                [completed, failed], timeout_seconds=0.01
+                [failed, sibling], timeout_seconds=0.01
             )
 
-        self.assertEqual(completed.returncode, 0)
-        self.assertFalse(completed.terminated)
         self.assertTrue(failed.terminated)
+        self.assertTrue(sibling.terminated)
         self.assertGreaterEqual(failed.communicate_calls, 2)
+        self.assertGreaterEqual(sibling.communicate_calls, 1)
 
 
 if __name__ == "__main__":
