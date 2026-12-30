@@ -21,6 +21,12 @@ from task_store import (
 
 
 ROOT = Path(__file__).resolve().parent
+REPO_ROOT = ROOT.parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.sandbox.secret_file_acl import SecretFileACLError, write_secret_file_owner_only
+
 DEFAULT_DB = ROOT / ".runtime" / "cross_context_tasks.sqlite3"
 _PROTECTED_MARKERS = ("9121", "rea project", "summoningremake", ".git")
 
@@ -50,16 +56,10 @@ def _preflight_binding_file(target_path: Path) -> Path:
 
 def _write_binding_file(target_path: Path, binding_token: str) -> None:
     safe = _preflight_binding_file(target_path)
-    safe.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
-        fd = os.open(str(safe), flags, 0o600)
-    except FileExistsError as exc:
-        raise ValueError(
-            "Binding file already exists; remove it explicitly before writing a new binding"
-        ) from exc
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(binding_token + "\n")
+        write_secret_file_owner_only(safe, binding_token, trailing_newline=True)
+    except SecretFileACLError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def main(argv: list[str] | None = None) -> int:
