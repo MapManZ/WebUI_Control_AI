@@ -993,11 +993,17 @@ function emitContext(tabId, uniqueId) {
   });
 }
 
+let runtimeEvaluateCalls = 0;
+
 function createDocumentContext(tab) {
-  const docWin = {};
+  // Faithful MV3 separation: wakeup_receiver.js runs in an ISOLATED content-script world
+  // (`tab.contentScriptListeners`), NOT in the page MAIN world seen by Runtime.evaluate.
+  const csWin = {};
+  const csListeners = [];
   const docChrome = {
     runtime: {
       lastError: null,
+      onMessage: { addListener(fn) { csListeners.push(fn); } },
       sendMessage(msg, cb) {
         const sender = { tab: { id: tab.id, url: tab.url } };
         for (const fn of runtimeMessageListeners) {
@@ -1007,7 +1013,7 @@ function createDocumentContext(tab) {
     },
   };
   const docCtx = vm.createContext({
-    window: docWin,
+    window: csWin,
     chrome: docChrome,
     location: { href: tab.url },
     Set, Promise, JSON, Error, String, Boolean, Object, Array,
@@ -1015,6 +1021,15 @@ function createDocumentContext(tab) {
   docCtx.globalThis = docCtx;
   // Load REAL production content script src/webui/cdp_extension/wakeup_receiver.js
   vm.runInContext(wakeupReceiverSrc, docCtx, { filename: "wakeup_receiver.js" });
+  tab.contentScriptListeners = csListeners;
+  // Separate empty MAIN world (cannot see content-script globals like real Chrome/Edge!)
+  const mainCtx = vm.createContext({
+    window: {},
+    location: { href: tab.url },
+    Set, Promise, JSON, Error, String, Boolean, Object, Array,
+  });
+  mainCtx.globalThis = mainCtx;
+  tab.mainCtx = mainCtx;
   return docCtx;
 }
 
@@ -1043,12 +1058,13 @@ const chrome = {
         return { frameTree: { frame: { id: "main-frame", url: t.url, loaderId: t.loaderId } } };
       }
       if (method === "Runtime.evaluate") {
+        runtimeEvaluateCalls += 1;
         if (params.uniqueContextId && params.uniqueContextId !== t.uniqueId) {
           throw new Error("Execution context with uniqueId not found (stale document)");
         }
         if (!t.docCtx) t.docCtx = createDocumentContext(t);
-        t.docCtx.location.href = t.url;
-        const val = await vm.runInContext(params.expression, t.docCtx);
+        t.mainCtx.location.href = t.url;
+        const val = await vm.runInContext(params.expression, t.mainCtx);
         return { result: { value: val } };
       }
       throw new Error("Unsupported CDP method in harness: " + method);
@@ -1070,6 +1086,31 @@ const chrome = {
       return { id: t.id, title: t.title, url: t.url, status: t.status };
     },
     async remove(id) { tabs.delete(id); tabRemoved.emit(id); },
+    async sendMessage(tabId, msg, opts) {
+      const t = tabs.get(tabId);
+      if (!t || !t.contentScriptListeners || t.contentScriptListeners.length === 0) {
+        throw new Error("receiver_not_installed");
+      }
+      if (!opts || opts.frameId !== 0) {
+        throw new Error("missing_top_frame_binding");
+      }
+      if (t.docCtx) t.docCtx.location.href = t.url;
+      return await new Promise((resolve, reject) => {
+        let responded = false;
+        const sendResponse = (resp) => {
+          if (!responded) {
+            responded = true;
+            resolve(resp);
+          }
+        };
+        let keepOpen = false;
+        for (const fn of t.contentScriptListeners) {
+          // Empty sender (no sender.tab) represents trusted extension service worker
+          if (fn(msg, {}, sendResponse) === true) keepOpen = true;
+        }
+        if (!keepOpen && !responded) reject(new Error("no_receiver_response"));
+      });
+    },
   },
   storage: {
     local: storageLocal,
@@ -1178,6 +1219,21 @@ process.stdin.on("data", (chunk) => {
       optionsMod.provisionA2AIpcConfig(cmd.config, storageLocal)
         .then((res) => process.stdout.write(JSON.stringify({ event: "provisioned", ok: true, access_level: storageAccessLevel, result: res }) + "\n"))
         .catch((err) => process.stdout.write(JSON.stringify({ event: "provisioned", ok: false, error: (err && err.message) || "rejected" }) + "\n"));
+    } else if (cmd.cmd === "get_eval_count") {
+      process.stdout.write(JSON.stringify({ event: "eval_count", count: runtimeEvaluateCalls }) + "\n");
+    } else if (cmd.cmd === "spoof_tab_sender") {
+      const t = tabs.get(Number(cmd.tab_id));
+      if (!t || !t.contentScriptListeners) {
+        process.stdout.write(JSON.stringify({ event: "spoof_result", resp: { delivered: false, error: "missing" } }) + "\n");
+      } else {
+        let captured = null;
+        t.contentScriptListeners[0](
+          { type: "orchestra:deliver_wakeup_hint", wakeup_hint: cmd.hint, expected_url: t.url },
+          { tab: { id: 999, url: "https://evil.example/" } },
+          (r) => { captured = r; }
+        );
+        process.stdout.write(JSON.stringify({ event: "spoof_result", resp: captured }) + "\n");
+      }
     }
   }
 });
@@ -1339,6 +1395,7 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
         self.assertEqual(prov["access_level"], "TRUSTED_CONTEXTS")
 
         # 4) FULL 4-LAYER PRODUCTION E2E using REAL options.js-provisioned session!
+        # Delivered strictly via MV3 isolated-world chrome.tabs.sendMessage({ frameId: 0 }) — ZERO Runtime.evaluate!
         dispatched = real_adapter.dispatch_wakeup(
             message_id=msg_id,
             target_tab_id=real_tab_id,
@@ -1346,6 +1403,16 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
             document_binding_id=real_binding,
         )
         self.assertEqual(dispatched["status"], "DISPATCHED")
+        node_proc.stdin.write(json.dumps({"cmd": "get_eval_count"}) + "\n")
+        node_proc.stdin.flush()
+        self.assertEqual(json.loads(node_proc.stdout.readline())["count"], 0)
+        node_proc.stdin.write(
+            json.dumps({"cmd": "spoof_tab_sender", "tab_id": real_tab_id, "hint": dispatched["hint"]}) + "\n"
+        )
+        node_proc.stdin.flush()
+        spoof_resp = json.loads(node_proc.stdout.readline())["resp"]
+        self.assertFalse(spoof_resp["delivered"])
+        self.assertEqual(spoof_resp["error"], "untrusted_sender")
         receipt = dispatched["delivery_receipt"]
         self.assertTrue(receipt["delivered"])
         self.assertEqual(receipt["receiver_agent_id"], "webui")

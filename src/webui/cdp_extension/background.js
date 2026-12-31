@@ -333,33 +333,35 @@ async function handleAction(action, payload) {
       bound.invalid = true;
       throw new Error("Browser target changed before deliver_wakeup_hint evaluation");
     }
-    const expr =
-      "(async () => {" +
-      "const hint = " + JSON.stringify(wakeupHint) + ";" +
-      "const expectedUrl = " + JSON.stringify(tab.url) + ";" +
-      "const actualUrl = String((typeof location !== 'undefined' && location.href) || '');" +
-      "if (actualUrl && actualUrl !== expectedUrl) return { delivered: false, error: 'url_mismatch' };" +
-      "if (typeof window === 'undefined' || typeof window.__orchestraA2AWakeupReceive !== 'function') {" +
-      "  return { delivered: false, error: 'receiver_not_installed' };" +
-      "}" +
-      "const res = await window.__orchestraA2AWakeupReceive(hint);" +
-      "const ack = Boolean(res && res.accepted === true && String(res.wakeup_id || '') === hint.wakeup_id && String(res.receiver_agent_id || '') === hint.target_agent_id);" +
-      "return {" +
-      "  delivered: ack," +
-      "  wakeup_id: ack ? String(res.wakeup_id) : ''," +
-      "  receiver_agent_id: ack ? String(res.receiver_agent_id) : ''," +
-      "  control_plane_status: ack ? String(res.control_plane_status || '') : ''," +
-      "  url: actualUrl || expectedUrl," +
-      "  error: ack ? '' : String((res && res.error) || 'receiver_rejected')" +
-      "};" +
-      "})()";
-    const evalResp = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-      expression: expr,
-      returnByValue: true,
-      awaitPromise: true,
-      uniqueContextId: bound.uniqueId,
-    });
-    const val = (evalResp && evalResp.result && evalResp.result.value) || {};
+    // Deliver directly into the MV3 content-script ISOLATED world (`wakeup_receiver.js`)
+    // via `chrome.tabs.sendMessage(..., { frameId: 0 })` instead of CDP `Runtime.evaluate`
+    // (which runs in the untrusted page MAIN world and cannot see content-script globals).
+    if (!chrome.tabs || typeof chrome.tabs.sendMessage !== "function") {
+      throw new Error("chrome.tabs.sendMessage unavailable for deliver_wakeup_hint");
+    }
+    let val;
+    try {
+      val = await chrome.tabs.sendMessage(
+        tabId,
+        {
+          type: "orchestra:deliver_wakeup_hint",
+          wakeup_hint: wakeupHint,
+          expected_url: tab.url,
+        },
+        { frameId: 0 }
+      );
+    } catch (err) {
+      throw new Error(
+        "Target document did not acknowledge wakeup_hint delivery: " +
+          String((err && err.message) || "receiver_not_installed")
+      );
+    }
+    const afterTab = await chrome.tabs.get(tabId);
+    if (!afterTab || afterTab.url !== tab.url || (afterTab.pendingUrl && afterTab.pendingUrl !== afterTab.url) ||
+        bound.invalid || !attachedTabs.has(tabId)) {
+      bound.invalid = true;
+      throw new Error("Browser target changed during deliver_wakeup_hint");
+    }
     if (!val || val.delivered !== true ||
         String(val.wakeup_id || "") !== wakeupHint.wakeup_id ||
         String(val.receiver_agent_id || "") !== wakeupHint.target_agent_id) {

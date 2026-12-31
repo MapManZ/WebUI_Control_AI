@@ -108,6 +108,57 @@
     if (targetWindow && typeof targetWindow === "object") {
       targetWindow.__orchestraA2AWakeupReceive = receiveWakeupHint;
     }
+
+    // MV3 Isolated World message listener: receives `orchestra:deliver_wakeup_hint`
+    // directly from the extension service worker via `chrome.tabs.sendMessage(..., { frameId: 0 })`.
+    // Rejects any message carrying `sender.tab` so untrusted page/tab senders cannot spoof delivery.
+    const runtimeOnMessage =
+      (opts && opts.onMessage) ||
+      (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage);
+    if (runtimeOnMessage && typeof runtimeOnMessage.addListener === "function") {
+      runtimeOnMessage.addListener((msg, sender, sendResponse) => {
+        if (!msg || msg.type !== "orchestra:deliver_wakeup_hint") return false;
+        if (sender && sender.tab) {
+          sendResponse({ delivered: false, error: "untrusted_sender" });
+          return false;
+        }
+        const hint = msg.wakeup_hint;
+        const expectedUrl = typeof msg.expected_url === "string" ? msg.expected_url : "";
+        const actualUrl =
+          typeof location !== "undefined" && typeof location.href === "string"
+            ? location.href
+            : "";
+        if (expectedUrl && actualUrl && actualUrl !== expectedUrl) {
+          sendResponse({ delivered: false, error: "url_mismatch" });
+          return false;
+        }
+        receiveWakeupHint(hint)
+          .then((res) => {
+            const ack = Boolean(
+              res &&
+                res.accepted === true &&
+                hint &&
+                String(res.wakeup_id || "") === hint.wakeup_id &&
+                String(res.receiver_agent_id || "") === hint.target_agent_id
+            );
+            sendResponse({
+              delivered: ack,
+              wakeup_id: ack ? String(res.wakeup_id) : "",
+              receiver_agent_id: ack ? String(res.receiver_agent_id) : "",
+              control_plane_status: ack ? String(res.control_plane_status || "") : "",
+              url: actualUrl || expectedUrl,
+              error: ack ? "" : String((res && res.error) || "receiver_rejected"),
+            });
+          })
+          .catch((err) => {
+            sendResponse({
+              delivered: false,
+              error: (err && err.message) || "receiver_error",
+            });
+          });
+        return true;
+      });
+    }
     return { receiveWakeupHint };
   }
 
