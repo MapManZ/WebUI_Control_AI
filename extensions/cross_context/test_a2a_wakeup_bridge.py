@@ -1,28 +1,35 @@
 """Regression and adversarial tests for Phase 2 Authenticated Real-Time Wakeup & Poller Fallback.
 
 Covers all Phase 2 acceptance criteria in `docs/architecture/A2A_COORDINATOR_CONTRACT.md`
-(Section 9 & Section 12):
+(Section 9 & Section 12) plus all findings from Gatekeeper Review #6568047734:
+- Strict `urlsplit` loopback relay URL validation (userinfo, suffix-host, malformed port,
+  path/query/fragment) + cross-origin redirect rejection (zero worker token leakage)
 - Dedicated isolated relay profile boundary & HTTPS target origin allowlist
-- Authenticated CDP Extension Relay preflight & minimal secret-free signed wakeup hints
+- Real authenticated relay delivery (`POST /orchestra/wakeup-hint`) with live tab &
+  target `document_binding_id` verification (never marks DISPATCHED on preflight alone)
 - Process-isolated receiver-side ledger revalidation (`WakeupReceiver` -> `AgentIPCClient`
   -> separate OS process `A2AControlPlaneServer`) with zero object/key reachability
+- Deterministic SQLite TOCTOU concurrency tests proving `verify_and_ack_wakeup_for_agent`
+  cannot race past concurrent Owner Stop or stale-SHA GitHub snapshot updates
 - Duplicate, delayed/expired, tampered/forged, replayed, wrong-target, wrong-session,
   revoked-session, and stale-SHA rejection
-- Project Owner stop controls (task-level & global)
-- Fail-closed unavailable/unauthenticated relay + idempotent `GitHubPollerFallback`
+- Fail-closed unavailable/unauthenticated relay + idempotent, expiry-filtered `GitHubPollerFallback`
 """
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 import gc
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 import uuid
@@ -47,6 +54,7 @@ from a2a_wakeup_bridge import (
     WakeupReceiver,
     _sign_wakeup_hint,
     validate_dedicated_relay_profile,
+    validate_relay_base_url,
     validate_target_origin,
 )
 from task_store import TaskStore
@@ -55,6 +63,8 @@ REPO = "MapManZ/WebUI_Control_AI"
 SHA_1 = "a" * 40
 SHA_2 = "b" * 40
 DOC_BINDING = "f" * 48
+WRONG_BINDING = "0" * 48
+TAB_ID = "101"
 ALICE_SECRET = "alice_owner_secret_0123456789abcdef"
 WORKER_TOKEN = "relay_worker_token_0123456789abcdef012345"
 WAKEUP_KEY = "W" * 44
@@ -66,25 +76,48 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+class _ManualClock:
+    def __init__(self, start: float | None = None):
+        self.now = start if start is not None else datetime.now(tz=timezone.utc).timestamp()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class _MockAuthenticatedRelay:
-    """Loopback HTTP server mirroring `cdp_extension_relay.cjs` auth & status endpoints."""
+    """Loopback HTTP server mirroring `cdp_extension_relay.cjs` auth, tab binding & wakeup delivery."""
 
     def __init__(self, *, worker_token: str = WORKER_TOKEN):
         self.worker_token = worker_token
         self.authentication_required = True
         self.extension_connected = True
-        self.tabs: list[dict] = [{"id": "101", "title": "ChatGPT", "url": "https://chatgpt.com/c/demo"}]
+        self.redirect_list_to: str | None = None
+        self.force_unconfirmed_delivery = False
+        self.bound_tabs: dict[str, dict] = {
+            TAB_ID: {
+                "id": TAB_ID,
+                "title": "ChatGPT",
+                "url": "https://chatgpt.com/c/demo",
+                "document_binding_id": DOC_BINDING,
+            }
+        }
+        self.delivered_hints: dict[str, list[dict]] = {}
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
                 return
 
-            def _send(self, code: int, obj) -> None:
+            def _send(self, code: int, obj, extra_headers: dict | None = None) -> None:
                 data = json.dumps(obj).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -103,9 +136,50 @@ class _MockAuthenticatedRelay:
                     self._send(403, {"error": "Forbidden"})
                     return
                 if self.path == "/json/list":
-                    self._send(200, outer.tabs if outer.extension_connected else [])
+                    if outer.redirect_list_to:
+                        self._send(302, {"error": "redirect"}, {"Location": outer.redirect_list_to})
+                        return
+                    self._send(200, list(outer.bound_tabs.values()) if outer.extension_connected else [])
                     return
                 self._send(404, {"error": "not_found"})
+
+            def do_POST(self):
+                if self.headers.get("X-Orchestra-Worker-Token") != outer.worker_token:
+                    self._send(403, {"error": "Forbidden"})
+                    return
+                if self.path != "/orchestra/wakeup-hint":
+                    self._send(404, {"error": "not_found"})
+                    return
+                if not outer.extension_connected:
+                    self._send(503, {"delivered": False, "error": "Extension disconnected"})
+                    return
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                tid = str(body.get("tab_id") or "")
+                tab = outer.bound_tabs.get(tid)
+                if tab is None:
+                    self._send(404, {"delivered": False, "error": "Unknown tab_id"})
+                    return
+                if body.get("expected_url") != tab["url"]:
+                    self._send(403, {"delivered": False, "error": "Target URL mismatch"})
+                    return
+                if body.get("expected_document_binding") != tab["document_binding_id"]:
+                    self._send(403, {"delivered": False, "error": "Target document_binding_id mismatch"})
+                    return
+                hint = body["wakeup_hint"]
+                if outer.force_unconfirmed_delivery:
+                    self._send(200, {"delivered": False, "tab_id": tid})
+                    return
+                outer.delivered_hints.setdefault(tid, []).append(hint)
+                self._send(
+                    200,
+                    {
+                        "delivered": True,
+                        "tab_id": tid,
+                        "document_binding_id": tab["document_binding_id"],
+                        "wakeup_id": hint["wakeup_id"],
+                    },
+                )
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = f"http://127.0.0.1:{self.httpd.server_port}"
@@ -188,9 +262,9 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _setup_ipc_env(self):
+    def _setup_ipc_env(self, *, clock=None):
         db_path = self.root / f"p2_{uuid.uuid4().hex[:8]}.sqlite3"
-        store = TaskStore(db_path)
+        store = TaskStore(db_path, clock=clock) if clock is not None else TaskStore(db_path)
         enr1 = store.create_pair_enrollment(
             "ep.agy", "local:ep.agy", "ep.webui", "oauth:webui|gatekeeper", session_ttl_seconds=3600
         )
@@ -234,7 +308,7 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
             session_binding=cb1["session_binding"],
             transport_id="authenticated_cdp_relay",
         )
-        now = datetime.now(tz=timezone.utc).timestamp()
+        now = float(store.clock())
         msg_id = str(uuid.uuid4())
         env = {
             "schema_version": CONTRACT_VERSION,
@@ -263,12 +337,30 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         )
         return store, coord, base_url, enr1, task, msg_id, agy_ipc, webui_ipc, adapter
 
-    def test_01_dedicated_profile_and_origin_boundaries(self):
-        # Valid dedicated profile under isolated allowed_root passes
+    def test_01_dedicated_profile_origin_and_relay_url_security(self):
+        # P1 Review #6568047734: Reject userinfo, suffix-host, malformed port, non-http, path/query/fragment
+        for bad_relay in (
+            "http://127.0.0.1:9000@attacker.example",
+            "http://user:pass@127.0.0.1:9000",
+            "http://127.0.0.1.attacker.example:9000",
+            "http://localhost:9000",
+            "https://127.0.0.1:9000",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1",
+            "http://127.0.0.1:9000/extra",
+            "http://127.0.0.1:9000?x=1",
+            "http://127.0.0.1:9000#frag",
+        ):
+            with self.assertRaises(WakeupError) as rerr:
+                validate_relay_base_url(bad_relay)
+            self.assertEqual(rerr.exception.code, "invalid_relay_url", f"Failed to reject {bad_relay!r}")
+
+        self.assertEqual(validate_relay_base_url("http://127.0.0.1:9222/"), "http://127.0.0.1:9222")
+
+        # Dedicated profile boundary
         ok = validate_dedicated_relay_profile(self.dedicated_profile, allowed_root=self.profile_root)
         self.assertEqual(ok, self.dedicated_profile.resolve())
-
-        # Escaping allowed_root or personal browser profiles rejected
         outside = self.root / "outside_profile"
         outside.mkdir()
         chrome_like = self.profile_root / "Google" / "Chrome" / "User Data" / "Default"
@@ -282,6 +374,7 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         self.assertEqual(validate_target_origin("https://chatgpt.com/c/abc"), "https://chatgpt.com")
         for bad_url in (
             "http://chatgpt.com/c/abc",
+            "https://user@chatgpt.com/c/abc",
             "file:///C:/Windows/win.ini",
             "chrome://settings",
             "https://evil.example.com/phish",
@@ -290,19 +383,83 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
                 validate_target_origin(bad_url)
             self.assertEqual(uerr.exception.code, "invalid_target_origin")
 
-    def test_02_authenticated_relay_wakeup_and_process_isolated_receiver_revalidation(self):
+        # Cross-origin redirect on relay MUST fail closed without forwarding worker token
+        _store, _coord, _base_url, _enr1, _task, msg_id, _agy_ipc, _webui_ipc, adapter = self._setup_ipc_env()
+        self.relay.redirect_list_to = "http://attacker.example/steal"
+        try:
+            with self.assertRaises(WakeupError) as redir:
+                adapter.dispatch_wakeup(
+                    message_id=msg_id,
+                    target_tab_id=TAB_ID,
+                    target_url="https://chatgpt.com/c/demo",
+                    document_binding_id=DOC_BINDING,
+                )
+            self.assertEqual(redir.exception.code, "relay_redirect_denied")
+        finally:
+            self.relay.redirect_list_to = None
+
+    def test_02_real_authenticated_relay_delivery_binding_and_isolated_receiver(self):
         _store, _coord, _base_url, _enr1, _task, msg_id, _agy_ipc, webui_ipc, adapter = self._setup_ipc_env()
 
+        # P1 Review #6568047734: Absent tab, mismatched URL, mismatched document binding,
+        # and unconfirmed delivery MUST fail closed and NOT record DISPATCHED!
+        with self.assertRaises(WakeupError) as e_tab:
+            adapter.dispatch_wakeup(
+                message_id=msg_id,
+                target_tab_id="999",
+                target_url="https://chatgpt.com/c/demo",
+                document_binding_id=DOC_BINDING,
+            )
+        self.assertEqual(e_tab.exception.code, "target_tab_not_found")
+
+        with self.assertRaises(WakeupError) as e_url:
+            adapter.dispatch_wakeup(
+                message_id=msg_id,
+                target_tab_id=TAB_ID,
+                target_url="https://chatgpt.com/c/other",
+                document_binding_id=DOC_BINDING,
+            )
+        self.assertEqual(e_url.exception.code, "target_url_mismatch")
+
+        with self.assertRaises(WakeupError) as e_bind:
+            adapter.dispatch_wakeup(
+                message_id=msg_id,
+                target_tab_id=TAB_ID,
+                target_url="https://chatgpt.com/c/demo",
+                document_binding_id=WRONG_BINDING,
+            )
+        self.assertEqual(e_bind.exception.code, "document_binding_mismatch")
+
+        self.relay.force_unconfirmed_delivery = True
+        try:
+            with self.assertRaises(WakeupError) as e_unconf:
+                adapter.dispatch_wakeup(
+                    message_id=msg_id,
+                    target_tab_id=TAB_ID,
+                    target_url="https://chatgpt.com/c/demo",
+                    document_binding_id=DOC_BINDING,
+                )
+            self.assertEqual(e_unconf.exception.code, "relay_delivery_failed")
+        finally:
+            self.relay.force_unconfirmed_delivery = False
+
+        # ZERO DISPATCHED wakeups recorded from failed deliveries
+        self.assertEqual(adapter.ledger.list_wakeups(task_id="T-P2-1"), [])
+        self.assertEqual(self.relay.delivered_hints.get(TAB_ID, []), [])
+
+        # Real authenticated HTTP delivery over POST /orchestra/wakeup-hint succeeds
         dispatched = adapter.dispatch_wakeup(
             message_id=msg_id,
+            target_tab_id=TAB_ID,
             target_url="https://chatgpt.com/c/demo",
             document_binding_id=DOC_BINDING,
         )
         self.assertEqual(dispatched["status"], "DISPATCHED")
-        hint = dispatched["hint"]
-        self.assertIsNotNone(hint)
-        # Hint MUST be minimal & secret-free (no raw payload body, no worker token)
-        hint_json = json.dumps(hint)
+        self.assertTrue(dispatched["delivery_receipt"]["delivered"])
+        # Pull hint directly from the relay's bound tab inbox (proving real HTTP delivery!)
+        self.assertEqual(len(self.relay.delivered_hints[TAB_ID]), 1)
+        delivered_hint = self.relay.delivered_hints[TAB_ID][0]
+        hint_json = json.dumps(delivered_hint)
         self.assertNotIn("DO_NOT_PUT_IN_WAKEUP_HINT", hint_json)
         self.assertNotIn(WORKER_TOKEN, hint_json)
         self.assertNotIn(ALICE_SECRET, hint_json)
@@ -334,8 +491,8 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
                 if not isinstance(ref, (type, str, int, float, bool, bytes)):
                     queue.append(ref)
 
-        # Process-isolated receiver revalidates durable message from ledger & acks
-        acked = receiver.receive_and_revalidate(hint)
+        # Process-isolated receiver revalidates the relay-delivered hint & acks
+        acked = receiver.receive_and_revalidate(delivered_hint)
         self.assertEqual(acked["status"], "REVALIDATED_AND_ACKED")
         self.assertFalse(acked["duplicate"])
         self.assertTrue(acked["untrusted_payload"])
@@ -343,12 +500,13 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
 
         # Replaying exact same wakeup hint fails closed with wakeup_replay
         with self.assertRaises(CoordinatorError) as rep:
-            receiver.receive_and_revalidate(hint)
+            receiver.receive_and_revalidate(delivered_hint)
         self.assertEqual(rep.exception.code, "wakeup_replay")
 
-        # Duplicate dispatch for already-acked message is idempotent (no duplicate execution)
+        # Duplicate dispatch for already-acked message is idempotent
         dup_dispatch = adapter.dispatch_wakeup(
             message_id=msg_id,
+            target_tab_id=TAB_ID,
             target_url="https://chatgpt.com/c/demo",
             document_binding_id=DOC_BINDING,
         )
@@ -357,11 +515,13 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
 
     def test_03_tampered_expired_wrong_target_wrong_session_revoked_and_stale_sha(self):
         store, coord, base_url, enr1, _task, msg_id, agy_ipc, webui_ipc, adapter = self._setup_ipc_env()
-        hint = adapter.dispatch_wakeup(
+        adapter.dispatch_wakeup(
             message_id=msg_id,
+            target_tab_id=TAB_ID,
             target_url="https://chatgpt.com/c/demo",
             document_binding_id=DOC_BINDING,
-        )["hint"]
+        )
+        hint = self.relay.delivered_hints[TAB_ID][-1]
         webui_rx = WakeupReceiver(ipc_client=webui_ipc)
         agy_rx = WakeupReceiver(ipc_client=agy_ipc)
 
@@ -387,7 +547,7 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
             webui_rx.receive_and_revalidate(exp_hint)
         self.assertEqual(e_exp.exception.code, "wakeup_expired")
 
-        # 3) Wrong target receiver (agy trying to consume webui's wakeup) rejected
+        # 3) Wrong target receiver rejected
         with self.assertRaises(CoordinatorError) as e_target:
             agy_rx.receive_and_revalidate(hint)
         self.assertEqual(e_target.exception.code, "wakeup_target_mismatch")
@@ -424,18 +584,23 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
 
     def test_04_owner_stop_controls_block_dispatch_and_receiver(self):
         _store, _coord, base_url, _enr1, _task, msg_id, _agy_ipc, webui_ipc, adapter = self._setup_ipc_env()
-        hint = adapter.dispatch_wakeup(
+        adapter.dispatch_wakeup(
             message_id=msg_id,
+            target_tab_id=TAB_ID,
             target_url="https://chatgpt.com/c/demo",
             document_binding_id=DOC_BINDING,
-        )["hint"]
+        )
+        hint = self.relay.delivered_hints[TAB_ID][-1]
         webui_rx = WakeupReceiver(ipc_client=webui_ipc)
 
         # Global stop blocks both dispatch and receiver
         self._owner_post(base_url, "/a2a/owner/set_global_stop", {"stopped": True})
         with self.assertRaises(WakeupError) as d_stop:
             adapter.dispatch_wakeup(
-                message_id=msg_id, target_url="https://chatgpt.com/c/demo", document_binding_id=DOC_BINDING
+                message_id=msg_id,
+                target_tab_id=TAB_ID,
+                target_url="https://chatgpt.com/c/demo",
+                document_binding_id=DOC_BINDING,
             )
         self.assertEqual(d_stop.exception.code, "owner_stopped")
         with self.assertRaises(CoordinatorError) as r_stop:
@@ -447,21 +612,30 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         self._owner_post(base_url, "/a2a/owner/stop_task", {"task_id": "T-P2-1", "reason": "owner_halt"})
         with self.assertRaises(WakeupError) as dt_stop:
             adapter.dispatch_wakeup(
-                message_id=msg_id, target_url="https://chatgpt.com/c/demo", document_binding_id=DOC_BINDING
+                message_id=msg_id,
+                target_tab_id=TAB_ID,
+                target_url="https://chatgpt.com/c/demo",
+                document_binding_id=DOC_BINDING,
             )
         self.assertEqual(dt_stop.exception.code, "owner_stopped")
         with self.assertRaises(CoordinatorError) as rt_stop:
             webui_rx.receive_and_revalidate(hint)
         self.assertEqual(rt_stop.exception.code, "owner_stopped")
 
-    def test_05_unavailable_relay_fail_closed_and_github_poller_fallback(self):
-        _store, coord, _base_url, _enr1, _task, msg_id, _agy_ipc, _webui_ipc, adapter = self._setup_ipc_env()
+    def test_05_unavailable_relay_fail_closed_dedup_and_expiry_poller_fallback(self):
+        clock = _ManualClock()
+        _store, coord, _base_url, _enr1, _task, msg_id, _agy_ipc, _webui_ipc, adapter = self._setup_ipc_env(
+            clock=clock
+        )
 
         # 1) Unauthenticated relay MUST fail closed (NOT silently fall back!)
         self.relay.authentication_required = False
         with self.assertRaises(WakeupError) as e_unauth:
             adapter.dispatch_wakeup(
-                message_id=msg_id, target_url="https://chatgpt.com/c/demo", document_binding_id=DOC_BINDING
+                message_id=msg_id,
+                target_tab_id=TAB_ID,
+                target_url="https://chatgpt.com/c/demo",
+                document_binding_id=DOC_BINDING,
             )
         self.assertEqual(e_unauth.exception.code, "relay_unauthenticated")
         self.relay.authentication_required = True
@@ -477,21 +651,40 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         )
         with self.assertRaises(WakeupError) as e_tok:
             bad_adapter.dispatch_wakeup(
-                message_id=msg_id, target_url="https://chatgpt.com/c/demo", document_binding_id=DOC_BINDING
+                message_id=msg_id,
+                target_tab_id=TAB_ID,
+                target_url="https://chatgpt.com/c/demo",
+                document_binding_id=DOC_BINDING,
             )
         self.assertEqual(e_tok.exception.code, "relay_unauthorized")
 
-        # 3) Disconnected relay transitions cleanly to FALLBACK_QUEUED with secret-free prompt
+        # 3) P2 Review #6568047734: Disconnected relay deduplicates FALLBACK_QUEUED per (message_id, target)
         self.relay.extension_connected = False
-        fb = adapter.dispatch_wakeup(
-            message_id=msg_id, target_url="https://chatgpt.com/c/demo", document_binding_id=DOC_BINDING
+        fb1 = adapter.dispatch_wakeup(
+            message_id=msg_id,
+            target_tab_id=TAB_ID,
+            target_url="https://chatgpt.com/c/demo",
+            document_binding_id=DOC_BINDING,
+            ttl_seconds=60,
         )
-        self.assertEqual(fb["status"], "FALLBACK_QUEUED")
-        self.assertIn(SHA_1, fb["fallback_prompt"])
-        self.assertNotIn("DO_NOT_PUT_IN_WAKEUP_HINT", fb["fallback_prompt"])
+        self.assertEqual(fb1["status"], "FALLBACK_QUEUED")
+        self.assertFalse(fb1["duplicate"])
+        self.assertIn(SHA_1, fb1["fallback_prompt"])
+        self.assertNotIn("DO_NOT_PUT_IN_WAKEUP_HINT", fb1["fallback_prompt"])
 
-        # 4) GitHubPollerFallback syncs exact SHA, emits pending fallback, deduplicates,
-        #    and stops emitting stale fallbacks when PR head advances to SHA_2
+        fb2 = adapter.dispatch_wakeup(
+            message_id=msg_id,
+            target_tab_id=TAB_ID,
+            target_url="https://chatgpt.com/c/demo",
+            document_binding_id=DOC_BINDING,
+            ttl_seconds=60,
+        )
+        self.assertEqual(fb2["status"], "FALLBACK_QUEUED")
+        self.assertTrue(fb2["duplicate"])
+        self.assertEqual(fb2["wakeup_id"], fb1["wakeup_id"])
+        self.assertEqual(len(adapter.ledger.list_wakeups(task_id="T-P2-1")), 1)
+
+        # 4) GitHubPollerFallback emits 1 handoff while active, deduplicates poll, and expires when TTL passes
         current_head = {"head_sha": SHA_1, "ci_conclusion": "success", "run_id": "run-100"}
         poller = GitHubPollerFallback(coord, fetch_pr_snapshot_fn=lambda _r, _p: dict(current_head))
 
@@ -503,11 +696,149 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         p1_dup = poller.poll_pr(repo=REPO, pr_number=28)
         self.assertTrue(p1_dup["sync"]["duplicate"])
 
-        current_head["head_sha"] = SHA_2
-        current_head["run_id"] = "run-101"
-        p2 = poller.poll_pr(repo=REPO, pr_number=28)
-        self.assertEqual(p2["sync"]["stale_reviews_marked"], 1)
-        self.assertEqual(p2["pending_handoffs"], [])
+        # Advance clock past fallback TTL (60s) -> poll_pr transitions row to EXPIRED & emits []
+        clock.advance(65)
+        p_exp = poller.poll_pr(repo=REPO, pr_number=28)
+        self.assertEqual(p_exp["pending_handoffs"], [])
+        rows = adapter.ledger.list_wakeups(task_id="T-P2-1")
+        self.assertEqual(rows[0]["status"], "EXPIRED")
+
+    def test_06_atomic_ack_zero_toctou_race_against_owner_stop_and_stale_sha(self):
+        """P1 Review #6568047734 deterministic concurrency regression:
+        Proves single-transaction `verify_and_ack_wakeup_for_agent` cannot race past
+        concurrent (a) Owner stop_task or (b) GitHub stale-SHA invalidation."""
+        for scenario in ("owner_stop", "stale_sha"):
+            with self.subTest(scenario=scenario):
+                db_path = self.root / f"race_{scenario}_{uuid.uuid4().hex[:6]}.sqlite3"
+                store = TaskStore(db_path)
+                enr = store.create_pair_enrollment(
+                    "ep.agy", "local:ep.agy", "ep.webui", "oauth:webui|gatekeeper", session_ttl_seconds=3600
+                )
+                ca = store.confirm_pair_enrollment("ep.agy", "local:ep.agy", enr["enrollment_id"], enr["challenge_a"])
+                cb = store.confirm_pair_enrollment(
+                    "ep.webui", "oauth:webui|gatekeeper", enr["enrollment_id"], enr["challenge_b"]
+                )
+                coord = A2ACoordinator(store, owner_signing_key=OWNER_KEY, transport_signing_key=TRANSPORT_KEY)
+                owner_auth = OwnerAuthenticator.from_plaintext_secrets({"owner.alice": ALICE_SECRET})
+                owner_issuer = OwnerAuthorityIssuer(OWNER_KEY, audience=coord.audience, clock=store.clock)
+                tr_auth = TransportAuthenticator(store, {"ep.agy": "agy", "ep.webui": "webui"})
+                tr_issuer = TransportIdentityIssuer(TRANSPORT_KEY, audience=coord.audience, clock=store.clock)
+
+                def _og(action: str, target: str) -> str:
+                    return owner_issuer.issue_owner_grant(
+                        owner_auth.authenticate(ALICE_SECRET), action=action, target=target
+                    )
+
+                coord.register_agent(
+                    agent_id="agy", display_name="AGY", transport_ids=["github"],
+                    capabilities=["implement"], owner_grant=_og("register_agent", "agy"),
+                )
+                coord.register_agent(
+                    agent_id="webui", display_name="WebUI", transport_ids=["github", "authenticated_cdp_relay"],
+                    capabilities=["review"], owner_grant=_og("register_agent", "webui"),
+                )
+                task = coord.create_task(
+                    task_id="T-RACE-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui",
+                    pr_number=28, exact_sha=SHA_1,
+                )
+                now = float(store.clock())
+                msg_id = str(uuid.uuid4())
+                agy_att = tr_issuer.issue_sender_attestation(
+                    tr_auth.authenticate(
+                        endpoint="ep.agy", principal="local:ep.agy",
+                        session_id=enr["session_id"], session_binding=ca["session_binding"], transport_id="github",
+                    )
+                )
+                webui_att = tr_issuer.issue_sender_attestation(
+                    tr_auth.authenticate(
+                        endpoint="ep.webui", principal="oauth:webui|gatekeeper",
+                        session_id=enr["session_id"], session_binding=cb["session_binding"],
+                        transport_id="authenticated_cdp_relay",
+                    )
+                )
+                coord.submit_message(
+                    {
+                        "schema_version": CONTRACT_VERSION,
+                        "message_id": msg_id,
+                        "correlation_id": task["correlation_id"],
+                        "task_id": "T-RACE-1",
+                        "sender_id": "agy",
+                        "target_id": "webui",
+                        "msg_type": "REVIEW_REQUEST",
+                        "sequence": 1,
+                        "created_at": _iso(now),
+                        "expires_at": _iso(now + 600),
+                        "repo": REPO,
+                        "pr_number": 28,
+                        "exact_sha": SHA_1,
+                        "payload": {"content_type": "application/json", "body": {"race": scenario}},
+                    },
+                    sender_attestation=agy_att,
+                )
+                adapter = AuthenticatedRelayWakeupAdapter(
+                    coord,
+                    relay_base_url=self.relay.base_url,
+                    worker_token=WORKER_TOKEN,
+                    wakeup_signing_key=WAKEUP_KEY,
+                    dedicated_profile_dir=self.dedicated_profile,
+                    allowed_profile_root=self.profile_root,
+                )
+                adapter.dispatch_wakeup(
+                    message_id=msg_id,
+                    target_tab_id=TAB_ID,
+                    target_url="https://chatgpt.com/c/demo",
+                    document_binding_id=DOC_BINDING,
+                )
+                hint = self.relay.delivered_hints[TAB_ID][-1]
+
+                # Deterministic interleaving: hold an exclusive BEGIN IMMEDIATE lock on a separate
+                # SQLite connection while ACK thread enters verify_and_ack_wakeup_for_agent().
+                ack_started = threading.Event()
+                ack_result: dict[str, object] = {}
+
+                def _ack_worker():
+                    ack_started.set()
+                    try:
+                        ack_result["ok"] = adapter.ledger.verify_and_ack_wakeup_for_agent(
+                            hint=hint,
+                            verified_agent_id="webui",
+                            sender_attestation=webui_att,
+                            wakeup_signing_key=WAKEUP_KEY,
+                        )
+                    except CoordinatorError as exc:
+                        ack_result["err"] = exc.code
+
+                with closing(sqlite3.connect(db_path, timeout=15.0, isolation_level=None)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    t = threading.Thread(target=_ack_worker)
+                    t.start()
+                    self.assertTrue(ack_started.wait(timeout=5))
+                    time.sleep(0.08)  # Let ACK thread block on SQLite BEGIN IMMEDIATE
+                    if scenario == "owner_stop":
+                        blocker.execute(
+                            "UPDATE a2a_tasks SET stopped=1, status='CANCELLED' WHERE task_id='T-RACE-1'"
+                        )
+                    else:
+                        blocker.execute(
+                            "UPDATE a2a_messages SET status='STALE' WHERE message_id=?", (msg_id,)
+                        )
+                    blocker.execute("COMMIT")
+                    t.join(timeout=10)
+                    self.assertFalse(t.is_alive())
+
+                expected = "owner_stopped" if scenario == "owner_stop" else "message_stale"
+                self.assertEqual(ack_result.get("err"), expected)
+                self.assertNotIn("ok", ack_result)
+                # Wakeup MUST NOT be marked ACKED and nonce MUST NOT be consumed!
+                with closing(sqlite3.connect(db_path)) as chk:
+                    w_status = chk.execute(
+                        "SELECT status FROM a2a_wakeups WHERE wakeup_id=?", (hint["wakeup_id"],)
+                    ).fetchone()[0]
+                    nonce_cnt = chk.execute(
+                        "SELECT COUNT(*) FROM a2a_used_wakeup_nonces WHERE wakeup_nonce=?", (hint["wakeup_nonce"],)
+                    ).fetchone()[0]
+                self.assertEqual(w_status, "DISPATCHED")
+                self.assertEqual(nonce_cnt, 0)
 
 
 if __name__ == "__main__":

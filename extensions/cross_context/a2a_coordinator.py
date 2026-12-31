@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
@@ -1987,6 +1988,32 @@ class A2ACoordinator:
 # 7. Process-Isolated Control Plane Server & Pure Authenticated IPC Client
 # ---------------------------------------------------------------------------
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects are forbidden ({code})", headers, fp)
+
+
+def _validate_loopback_http_base_url(url: str, *, error_code: str = "invalid_ipc_url") -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise CoordinatorError(error_code, "Loopback base URL must be a non-empty string")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme != "http":
+        raise CoordinatorError(error_code, "Loopback base URL must use http scheme")
+    if parsed.username is not None or parsed.password is not None:
+        raise CoordinatorError(error_code, "Userinfo in loopback base URL is forbidden")
+    if parsed.hostname != "127.0.0.1":
+        raise CoordinatorError(error_code, "Loopback base URL hostname must be strictly 127.0.0.1")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise CoordinatorError(error_code, "Malformed port in loopback base URL") from None
+    if port is None or not (1 <= port <= 65535):
+        raise CoordinatorError(error_code, "Loopback base URL requires a valid port (1..65535)")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise CoordinatorError(error_code, "Loopback base URL must not contain path, query, or fragment")
+    return f"http://127.0.0.1:{port}"
+
+
 class AgentIPCClient:
     """Pure authenticated loopback IPC client exposed to an untrusted agent runtime.
 
@@ -2012,9 +2039,7 @@ class AgentIPCClient:
         session_binding: str,
         transport_id: str,
     ):
-        if not isinstance(base_url, str) or not base_url.startswith("http://127.0.0.1:"):
-            raise CoordinatorError("invalid_ipc_url", "AgentIPCClient only permits loopback http://127.0.0.1:<port>")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_loopback_http_base_url(base_url, error_code="invalid_ipc_url")
         self.endpoint = endpoint
         self.principal = principal
         self.session_id = session_id
@@ -2040,8 +2065,9 @@ class AgentIPCClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with opener.open(req, timeout=15) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:

@@ -4,26 +4,29 @@ Implements Section 9 & Section 12 (Phase 2) of `docs/architecture/A2A_COORDINATO
 - Async `TaskStore` / `A2ACoordinator` ledger remains the single source of truth;
   a wakeup is strictly a minimal, secret-free notification hint (never a privileged command).
 - Authenticated CDP Extension Relay adapter (`AuthenticatedRelayWakeupAdapter`) enforcing:
-  * Loopback-only relay URL (`http://127.0.0.1:<port>`)
-  * Dedicated isolated relay browser profile boundary (explicitly rejects personal/default
-    Chrome/Edge/Brave/Firefox user data profiles)
+  * Strict `urlsplit` loopback-only relay URL (`http://127.0.0.1:<port>`, rejecting
+    userinfo, non-loopback hostnames, malformed ports, paths/queries/fragments, and
+    HTTP redirects so `X-Orchestra-Worker-Token` can never leak off-box)
+  * Dedicated isolated relay browser profile boundary (rejecting personal/default
+    Chrome/Edge/Brave/Firefox user data profiles, symlinks, and root escapes)
   * Authenticated relay preflight (`/json/version` requires `authentication_required=true`
-    and `extension_connected=true`; `/json/list` requires valid `X-Orchestra-Worker-Token`)
-  * Origin/target allowlist + active `document_binding_id` validation
+    and `extension_connected=true`; `/json/list` verifies `X-Orchestra-Worker-Token` and
+    matches live `target_tab_id`, `target_url`, and HTTPS origin allowlist)
+  * Real authenticated HTTP delivery (`POST /orchestra/wakeup-hint`) binding
+    `tab_id`, `expected_url`, `expected_document_binding`, and signed `wakeup_hint`;
+    `DISPATCHED` is recorded ONLY after authenticated delivery confirmation
   * Project Owner stop controls (`global_stopped` & `task.stopped`) checked before dispatch
-  * Domain-separated HMAC-SHA256 signed wakeup hints (`kind="a2a_wakeup_hint"`) with
-    single-use `wakeup_nonce` and bounded TTL
-- Receiver-side ledger revalidation (`WakeupReceiver`):
-  * Verifies wakeup signature, TTL, single-use nonce, target agent match, and active session
-  * Fetches & revalidates the durable task + message from the ledger via process-isolated
-    `AgentIPCClient` (`get_task` + `get_message`) before returning `untrusted_payload=True`
-  * Rejects stale (`status != 'ACCEPTED'`), expired, stopped, revoked, or SHA-mismatched work
-  * Idempotent on duplicate delivery (never duplicates task execution or consumes extra turns)
-- GitHub Event Poller Fallback (`GitHubPollerFallback`):
-  * Fail-closed fallback when the relay is unavailable/disconnected: records `FALLBACK_QUEUED`
-    in the durable `a2a_wakeups` table and produces a deterministic, secret-free exact-SHA
-    handoff notification without bypassing any security gate
-  * Idempotently syncs GitHub PR/CI snapshots via `A2ACoordinator.record_github_snapshot()`
+- Atomic single-transaction control-plane ACK (`WakeupLedger.verify_and_ack_wakeup_for_agent`):
+  * Inside a single serialized `BEGIN IMMEDIATE` write transaction, re-reads and
+    revalidates `a2a_control`, `a2a_tasks`, `a2a_messages`, `a2a_wakeups`, active
+    task participant membership, exact SHA, expiry, and single-use `wakeup_nonce`
+    (eliminating TOCTOU races with owner stop and stale-SHA GitHub updates)
+- Zero-secret agent-side receiver (`WakeupReceiver`, `__slots__ = ("ipc_client",)`):
+  * Delegates verification and ledger fetch strictly to the isolated control-plane
+    OS process over `/a2a/agent/ack_wakeup`.
+- Idempotent GitHub Event Poller Fallback (`GitHubPollerFallback`):
+  * Deduplicates pending `FALLBACK_QUEUED` wakeups per `(message_id, target_agent_id)`
+    and expires stale/expired fallback rows before returning `pending_handoffs`.
 
 No merge, deploy, or production activation path is introduced.
 """
@@ -37,7 +40,6 @@ import json
 from pathlib import Path
 import re
 import secrets
-import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -50,9 +52,10 @@ from a2a_coordinator import (
     CONTRACT_VERSION,
     CoordinatorError,
     TERMINAL_TASK_STATES,
+    _NoRedirectHandler,
     _canonical_json,
-    _sha256_text,
     _utc_iso,
+    _validate_loopback_http_base_url,
 )
 
 WAKEUP_HINT_KIND = "a2a_wakeup_hint"
@@ -67,6 +70,7 @@ ALLOWED_WAKEUP_ORIGINS = frozenset(
     }
 )
 _DOC_BINDING_RE = re.compile(r"^[a-f0-9]{48}$")
+_TAB_ID_RE = re.compile(r"^[1-9][0-9]{0,15}$")
 _FORBIDDEN_PROFILE_MARKERS = (
     "google/chrome/user data",
     "microsoft/edge/user data",
@@ -98,12 +102,16 @@ class WakeupError(CoordinatorError):
     """Fail-closed error raised by the Phase 2 Wakeup Bridge or Receiver."""
 
 
-def validate_dedicated_relay_profile(profile_dir: str | Path, *, allowed_root: str | Path) -> Path:
-    """Enforce dedicated relay profile boundary (Contract Section 9).
+def validate_relay_base_url(relay_base_url: str) -> str:
+    """Strictly validate loopback-only relay base URL via `urlsplit` (no userinfo/suffix/path)."""
+    try:
+        return _validate_loopback_http_base_url(relay_base_url, error_code="invalid_relay_url")
+    except CoordinatorError as exc:
+        raise WakeupError(exc.code, str(exc)) from None
 
-    Refuses any personal/default browser profile path, symlink/reparse escape,
-    or path outside the explicitly configured isolated `allowed_root`.
-    """
+
+def validate_dedicated_relay_profile(profile_dir: str | Path, *, allowed_root: str | Path) -> Path:
+    """Enforce dedicated relay profile boundary (Contract Section 9)."""
     if not profile_dir or not allowed_root:
         raise WakeupError("profile_boundary_denied", "Dedicated relay profile and allowed_root are required")
     raw_p = Path(profile_dir)
@@ -137,8 +145,8 @@ def validate_target_origin(target_url: str, *, allowed_origins: frozenset[str] =
     if not isinstance(target_url, str) or not target_url.strip():
         raise WakeupError("invalid_target_origin", "target_url must be non-empty")
     parsed = urllib.parse.urlsplit(target_url.strip())
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise WakeupError("invalid_target_origin", f"Only HTTPS allowlisted origins are permitted: {parsed.scheme!r}")
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise WakeupError("invalid_target_origin", f"Only HTTPS allowlisted origins without userinfo are permitted")
     origin = f"{parsed.scheme}://{parsed.netloc}".lower()
     if origin not in allowed_origins:
         raise WakeupError("invalid_target_origin", f"Target origin {origin!r} is not in allowlist")
@@ -180,10 +188,7 @@ def _parse_iso(ts_str: str) -> float:
 
 
 class WakeupLedger:
-    """Additive wakeup & nonce persistence on the existing `TaskStore` SQLite DB.
-
-    Never creates a parallel database; uses `coordinator.store` directly.
-    """
+    """Additive wakeup & nonce persistence on the existing `TaskStore` SQLite DB."""
 
     def __init__(self, coordinator: A2ACoordinator):
         self.coordinator = coordinator
@@ -203,7 +208,7 @@ class WakeupLedger:
                     wakeup_nonce TEXT NOT NULL UNIQUE,
                     transport TEXT NOT NULL CHECK (transport IN ('authenticated_cdp_relay','github_poller_fallback')),
                     status TEXT NOT NULL CHECK (
-                        status IN ('DISPATCHED','ACKED','FAILED','STOPPED','FALLBACK_QUEUED')
+                        status IN ('DISPATCHED','ACKED','FAILED','STOPPED','FALLBACK_QUEUED','EXPIRED')
                     ),
                     exact_sha TEXT,
                     reason_code TEXT NOT NULL DEFAULT '',
@@ -252,60 +257,71 @@ class WakeupLedger:
         sender_attestation: str,
         wakeup_signing_key: str,
     ) -> dict[str, Any]:
-        """Server-side control-plane wakeup verification, anti-replay, and ledger revalidation.
+        """Atomic single-transaction control-plane wakeup verification, anti-replay, and ACK.
 
-        Executed exclusively inside the trusted control-plane OS process (`A2AControlPlane`).
+        P1 zero-TOCTOU guarantee: all authoritative reads (`a2a_control`, `a2a_tasks`,
+        `a2a_messages`, `a2a_wakeups`, `a2a_task_participants`, `a2a_used_wakeup_nonces`)
+        and the ACK mutation happen inside ONE serialized `BEGIN IMMEDIATE` SQLite
+        write transaction so concurrent owner-stop or stale-SHA updates cannot race.
         """
         _verify_wakeup_hint_signature(hint, wakeup_signing_key)
-        now = float(self.clock())
-        if _parse_iso(hint["expires_at"]) <= now:
-            raise WakeupError("wakeup_expired", "Wakeup hint has expired")
+        hint_expires_ts = _parse_iso(hint["expires_at"])
         if hint["target_agent_id"] != verified_agent_id:
             raise WakeupError(
                 "wakeup_target_mismatch",
                 f"Wakeup target {hint['target_agent_id']!r} != authenticated agent {verified_agent_id!r}",
             )
 
-        # Revalidate durable task + message via coordinator's attested participant-scoped reads
-        task = self.coordinator.get_task_for_agent(hint["task_id"], sender_attestation=sender_attestation)
-        msg = self.coordinator.get_message_for_agent(hint["message_id"], sender_attestation=sender_attestation)
-
-        with self.store._serialized_read() as db:
-            ctrl = db.execute("SELECT global_stopped FROM a2a_control WHERE id=1").fetchone()
-            if ctrl and ctrl["global_stopped"]:
-                raise WakeupError("owner_stopped", "Receiver blocked: coordinator is globally stopped")
-
-        if task["stopped"]:
-            raise WakeupError("owner_stopped", f"Task {task['task_id']} is stopped by Project Owner")
-        if task["status"] in TERMINAL_TASK_STATES:
-            raise WakeupError("task_terminal", f"Task {task['task_id']} is in terminal state {task['status']}")
-        if _parse_iso(task["expires_at"]) <= now:
-            raise WakeupError("task_expired", f"Task {task['task_id']} has expired")
-        if msg["task_id"] != hint["task_id"] or msg["correlation_id"] != hint["correlation_id"]:
-            raise WakeupError("ledger_mismatch", "Wakeup hint does not match durable ledger task/correlation")
-        if msg["target_id"] != verified_agent_id:
-            raise WakeupError("wakeup_target_mismatch", "Durable message target does not match receiver")
-        if msg["status"] != "ACCEPTED":
-            raise WakeupError("message_stale", f"Durable message is no longer ACCEPTED ({msg['status']})")
-        if hint["exact_sha"] is not None and msg["exact_sha"] != hint["exact_sha"]:
-            raise WakeupError("stale_sha", "Wakeup hint exact_sha does not match durable message exact_sha")
-
         with self.store._write() as db:
+            now = float(self.clock())
+            if hint_expires_ts <= now:
+                raise WakeupError("wakeup_expired", "Wakeup hint has expired")
+
+            attested_agent_id, _transport_id = self.coordinator._verify_transport_sender(db, sender_attestation)
+            if attested_agent_id != verified_agent_id:
+                raise WakeupError("sender_mismatch", "Attested agent does not match verified IPC agent")
+
             self.coordinator._assert_not_globally_stopped(db)
+
+            task_row = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (hint["task_id"],)).fetchone()
+            if task_row is None:
+                raise WakeupError("unknown_task", f"Unknown task: {hint['task_id']}")
+            if task_row["stopped"]:
+                raise WakeupError("owner_stopped", f"Task {task_row['task_id']} is stopped by Project Owner")
+            if task_row["status"] in TERMINAL_TASK_STATES:
+                raise WakeupError("task_terminal", f"Task {task_row['task_id']} is in terminal state {task_row['status']}")
+            if float(task_row["expires_at"]) <= now:
+                raise WakeupError("task_expired", f"Task {task_row['task_id']} has expired")
+
             self.coordinator._assert_task_participant(
-                db, task_id=task["task_id"], agent_id=verified_agent_id, role_label="receiver"
+                db, task_id=task_row["task_id"], agent_id=verified_agent_id, role_label="receiver"
             )
+
+            msg_row = db.execute("SELECT * FROM a2a_messages WHERE message_id=?", (hint["message_id"],)).fetchone()
+            if msg_row is None:
+                raise WakeupError("unknown_message", f"Unknown message: {hint['message_id']}")
+            if msg_row["task_id"] != hint["task_id"] or msg_row["correlation_id"] != hint["correlation_id"]:
+                raise WakeupError("ledger_mismatch", "Wakeup hint does not match durable ledger task/correlation")
+            if msg_row["target_id"] != verified_agent_id:
+                raise WakeupError("wakeup_target_mismatch", "Durable message target does not match receiver")
+            if msg_row["status"] != "ACCEPTED":
+                raise WakeupError("message_stale", f"Durable message is no longer ACCEPTED ({msg_row['status']})")
+            if hint["exact_sha"] is not None and msg_row["exact_sha"] != hint["exact_sha"]:
+                raise WakeupError("stale_sha", "Wakeup hint exact_sha does not match durable message exact_sha")
+
             wakeup_row = db.execute(
                 "SELECT * FROM a2a_wakeups WHERE wakeup_id=?", (hint["wakeup_id"],)
             ).fetchone()
             if (
                 wakeup_row is None
-                or wakeup_row["message_id"] != msg["message_id"]
-                or wakeup_row["task_id"] != task["task_id"]
+                or wakeup_row["message_id"] != msg_row["message_id"]
+                or wakeup_row["task_id"] != task_row["task_id"]
                 or wakeup_row["target_agent_id"] != verified_agent_id
                 or wakeup_row["wakeup_nonce"] != hint["wakeup_nonce"]
             ):
                 raise WakeupError("unknown_wakeup", "Wakeup hint does not match a dispatched wakeup record")
+            if float(wakeup_row["expires_at"]) <= now:
+                raise WakeupError("wakeup_expired", "Dispatched wakeup record has expired")
 
             nonce_seen = db.execute(
                 "SELECT 1 FROM a2a_used_wakeup_nonces WHERE wakeup_nonce=?", (hint["wakeup_nonce"],)
@@ -314,20 +330,42 @@ class WakeupLedger:
                 raise WakeupError("wakeup_replay", "Wakeup nonce has already been consumed")
             db.execute(
                 "INSERT INTO a2a_used_wakeup_nonces(wakeup_nonce, message_id, target_agent_id, consumed_at) VALUES (?,?,?,?)",
-                (hint["wakeup_nonce"], msg["message_id"], verified_agent_id, now),
+                (hint["wakeup_nonce"], msg_row["message_id"], verified_agent_id, now),
             )
+
+            task_dict = self.coordinator._task_dict(task_row)
+            msg_dict = {
+                "message_id": msg_row["message_id"],
+                "correlation_id": msg_row["correlation_id"],
+                "task_id": msg_row["task_id"],
+                "sender_id": msg_row["sender_id"],
+                "target_id": msg_row["target_id"],
+                "msg_type": msg_row["msg_type"],
+                "sequence": msg_row["sequence"],
+                "schema_version": msg_row["schema_version"],
+                "repo": msg_row["repo"],
+                "pr_number": msg_row["pr_number"],
+                "exact_sha": msg_row["exact_sha"],
+                "content_type": msg_row["content_type"],
+                "payload": json.loads(msg_row["payload_json"]),
+                "status": msg_row["status"],
+                "created_at": _utc_iso(msg_row["created_at"]),
+                "expires_at": _utc_iso(msg_row["expires_at"]),
+                "accepted_at": _utc_iso(msg_row["accepted_at"]),
+                "untrusted_payload": True,
+            }
 
             already_acked = db.execute(
                 "SELECT wakeup_id FROM a2a_wakeups WHERE message_id=? AND target_agent_id=? AND status='ACKED' LIMIT 1",
-                (msg["message_id"], verified_agent_id),
+                (msg_row["message_id"], verified_agent_id),
             ).fetchone()
             if already_acked is not None:
                 return {
                     "status": "DUPLICATE_IGNORED",
                     "duplicate": True,
                     "wakeup_id": already_acked["wakeup_id"],
-                    "task": task,
-                    "message": msg,
+                    "task": task_dict,
+                    "message": msg_dict,
                     "untrusted_payload": True,
                 }
 
@@ -339,10 +377,10 @@ class WakeupLedger:
                 db,
                 event_type="wakeup_acked",
                 actor_id=verified_agent_id,
-                task_id=task["task_id"],
-                message_id=msg["message_id"],
-                correlation_id=msg["correlation_id"],
-                exact_sha=msg["exact_sha"],
+                task_id=task_row["task_id"],
+                message_id=msg_row["message_id"],
+                correlation_id=msg_row["correlation_id"],
+                exact_sha=msg_row["exact_sha"],
                 resulting_state="ACKED",
                 reason_code=f"wakeup={hint['wakeup_id']}",
             )
@@ -351,8 +389,8 @@ class WakeupLedger:
             "status": "REVALIDATED_AND_ACKED",
             "duplicate": False,
             "wakeup_id": hint["wakeup_id"],
-            "task": task,
-            "message": msg,
+            "task": task_dict,
+            "message": msg_dict,
             "untrusted_payload": True,
         }
 
@@ -360,11 +398,12 @@ class WakeupLedger:
 class AuthenticatedRelayWakeupAdapter:
     """Phase 2 Real-Time Wakeup Dispatcher over the Authenticated CDP Extension Relay.
 
-    - Strictly enforces dedicated profile boundary, loopback-only relay URL,
-      authenticated relay preflight, origin allowlist, active document_binding_id,
-      and Project Owner stop controls.
-    - Emits ONLY minimal, secret-free, HMAC-signed wakeup hints (no tokens/payloads).
-    - Falls back cleanly (fail-closed) to `FALLBACK_QUEUED` if relay is unavailable.
+    - Validates relay URL strictly via `urlsplit` (`http://127.0.0.1:<port>`, no userinfo,
+      no redirects) so `X-Orchestra-Worker-Token` can never leak to external hosts.
+    - Verifies live tab & target-document binding via `/json/list` + authenticated
+      `POST /orchestra/wakeup-hint` delivery; records `DISPATCHED` ONLY after confirmed
+      delivery (never on preflight alone).
+    - Deduplicates `FALLBACK_QUEUED` entries per `(message_id, target_agent_id)`.
     """
 
     def __init__(
@@ -379,8 +418,7 @@ class AuthenticatedRelayWakeupAdapter:
         allowed_origins: frozenset[str] = ALLOWED_WAKEUP_ORIGINS,
         deliver_fn: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     ):
-        if not isinstance(relay_base_url, str) or not relay_base_url.startswith("http://127.0.0.1:"):
-            raise WakeupError("invalid_relay_url", "Relay URL must be loopback http://127.0.0.1:<port>")
+        self.relay_base_url = validate_relay_base_url(relay_base_url)
         if not isinstance(worker_token, str) or len(worker_token) < 32:
             raise WakeupError("invalid_relay_token", "worker_token must be >= 32 chars")
         if not isinstance(wakeup_signing_key, str) or len(wakeup_signing_key) < 32:
@@ -390,69 +428,143 @@ class AuthenticatedRelayWakeupAdapter:
         )
         self.coordinator = coordinator
         self.ledger = WakeupLedger(coordinator)
-        self.relay_base_url = relay_base_url.rstrip("/")
         self._worker_token = worker_token
         self._wakeup_signing_key = wakeup_signing_key
         self.allowed_origins = allowed_origins
         self._deliver_fn = deliver_fn
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
-    def _relay_get_json(self, path: str, *, include_auth: bool = True) -> Any:
+    def _relay_request_json(
+        self,
+        path: str,
+        *,
+        method: str = "GET",
+        body: dict[str, Any] | None = None,
+        include_auth: bool = True,
+    ) -> Any:
         headers = {"Accept": "application/json"}
+        data: bytes | None = None
         if include_auth:
             headers["X-Orchestra-Worker-Token"] = self._worker_token
-        req = urllib.request.Request(f"{self.relay_base_url}{path}", headers=headers, method="GET")
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"{self.relay_base_url}{path}", data=data, headers=headers, method=method
+        )
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with self._opener.open(req, timeout=5) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
                 raw = exc.read().decode("utf-8", errors="replace")
             finally:
                 exc.close()
+            if exc.code in (301, 302, 303, 307, 308):
+                raise WakeupError("relay_redirect_denied", f"Relay HTTP redirect ({exc.code}) rejected") from None
             if exc.code in (401, 403):
+                if "binding" in raw.lower():
+                    raise WakeupError("document_binding_mismatch", f"Relay rejected document binding: {raw[:120]}") from None
                 raise WakeupError("relay_unauthorized", f"Relay authentication failed (HTTP {exc.code})") from None
+            if exc.code == 409:
+                raise WakeupError("relay_tab_busy", f"Relay target tab busy (HTTP 409)") from None
             if exc.code == 503:
                 raise WakeupError("relay_unavailable", f"Relay unavailable (HTTP 503): {raw[:120]}") from None
-            raise WakeupError("relay_error", f"Relay HTTP {exc.code}") from None
+            raise WakeupError("relay_error", f"Relay HTTP {exc.code}: {raw[:120]}") from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise WakeupError("relay_unavailable", "Authenticated CDP relay is unreachable") from None
 
-    def preflight_relay(self, *, target_url: str, document_binding_id: str) -> dict[str, Any]:
-        """Verify relay authentication, extension bridge liveness, target origin, and document binding."""
+    def preflight_relay(
+        self, *, target_tab_id: str, target_url: str, document_binding_id: str
+    ) -> dict[str, Any]:
+        """Verify relay authentication, extension bridge liveness, live target tab URL/origin, and binding."""
+        if not isinstance(target_tab_id, str) or not _TAB_ID_RE.fullmatch(target_tab_id.strip()):
+            raise WakeupError("invalid_tab_id", "target_tab_id must be a positive numeric string")
+        tab_id = target_tab_id.strip()
         origin = validate_target_origin(target_url, allowed_origins=self.allowed_origins)
         if not isinstance(document_binding_id, str) or not _DOC_BINDING_RE.fullmatch(document_binding_id):
             raise WakeupError("invalid_document_binding", "document_binding_id must be 48-char lowercase hex")
-        version = self._relay_get_json("/json/version", include_auth=False)
+
+        version = self._relay_request_json("/json/version", method="GET", include_auth=False)
         if not isinstance(version, dict) or not version.get("authentication_required"):
             raise WakeupError("relay_unauthenticated", "Relay must enforce authentication_required=true")
         if not version.get("extension_connected"):
             raise WakeupError("relay_unavailable", "Browser extension bridge is not connected to relay")
-        # Authenticated probe against /json/list confirms worker_token validity
-        tabs = self._relay_get_json("/json/list", include_auth=True)
+
+        tabs = self._relay_request_json("/json/list", method="GET", include_auth=True)
         if not isinstance(tabs, list):
             raise WakeupError("relay_error", "Unexpected /json/list payload from relay")
+        matched_tab = None
+        for t in tabs:
+            if isinstance(t, dict) and str(t.get("id", "")) == tab_id:
+                matched_tab = t
+                break
+        if matched_tab is None:
+            raise WakeupError("target_tab_not_found", f"Live relay tab {tab_id!r} not found")
+        live_url = str(matched_tab.get("url") or "")
+        live_origin = validate_target_origin(live_url, allowed_origins=self.allowed_origins)
+        if live_origin != origin or live_url != target_url:
+            raise WakeupError(
+                "target_url_mismatch",
+                f"Live relay tab {tab_id!r} URL does not match requested target_url",
+            )
+        tab_binding = matched_tab.get("document_binding_id")
+        if tab_binding is not None and not hmac.compare_digest(str(tab_binding), document_binding_id):
+            raise WakeupError("document_binding_mismatch", "Live tab document_binding_id does not match")
+
         return {
+            "tab_id": tab_id,
+            "target_url": live_url,
             "origin": origin,
             "document_binding_id": document_binding_id,
             "profile_dir": str(self.profile_dir),
             "tab_count": len(tabs),
         }
 
+    def _deliver_over_relay(self, hint: dict[str, Any], relay_ctx: dict[str, Any]) -> dict[str, Any]:
+        """Deliver signed wakeup hint to the bound tab over authenticated loopback HTTP."""
+        if self._deliver_fn is not None:
+            receipt = self._deliver_fn(hint, relay_ctx)
+        else:
+            receipt = self._relay_request_json(
+                "/orchestra/wakeup-hint",
+                method="POST",
+                body={
+                    "tab_id": relay_ctx["tab_id"],
+                    "expected_url": relay_ctx["target_url"],
+                    "expected_document_binding": relay_ctx["document_binding_id"],
+                    "wakeup_hint": hint,
+                },
+                include_auth=True,
+            )
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("delivered") is not True
+            or str(receipt.get("tab_id", "")) != relay_ctx["tab_id"]
+            or not hmac.compare_digest(str(receipt.get("document_binding_id", "")), relay_ctx["document_binding_id"])
+            or str(receipt.get("wakeup_id", "")) != hint["wakeup_id"]
+        ):
+            raise WakeupError(
+                "relay_delivery_failed",
+                "Authenticated relay did not confirm wakeup delivery to bound target tab/document",
+            )
+        return receipt
+
     def dispatch_wakeup(
         self,
         *,
         message_id: str,
+        target_tab_id: str,
         target_url: str,
         document_binding_id: str,
         ttl_seconds: int = DEFAULT_WAKEUP_TTL_SECONDS,
         allow_poller_fallback: bool = True,
     ) -> dict[str, Any]:
-        """Build and dispatch a minimal signed wakeup hint for an accepted ledger message."""
+        """Build, deliver over authenticated relay, and record a minimal signed wakeup hint."""
         if type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 600:
             raise WakeupError("invalid_input", "ttl_seconds must be 1..600")
         now = float(self.coordinator.clock())
 
-        # 1) Validate durable ledger state, active membership, and Project Owner stop controls
         with self.coordinator.store._serialized_read() as db:
             ctrl = db.execute("SELECT global_stopped FROM a2a_control WHERE id=1").fetchone()
             if ctrl and ctrl["global_stopped"]:
@@ -467,7 +579,7 @@ class AuthenticatedRelayWakeupAdapter:
                 raise WakeupError("unknown_task", f"Unknown task: {msg['task_id']}")
             if task["stopped"]:
                 raise WakeupError("owner_stopped", f"Wakeup blocked: task {task['task_id']} stopped by Project Owner")
-            if task["status"] in TERMINAL_TASK_STATES or task["expires_at"] <= now:
+            if task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
                 raise WakeupError("task_unavailable", f"Task {task['task_id']} is terminal or expired")
             target_agent_id = msg["target_id"]
             self.coordinator._assert_task_participant(
@@ -489,7 +601,6 @@ class AuthenticatedRelayWakeupAdapter:
                 }
             msg_dict = dict(msg)
 
-        # 2) Build minimal secret-free signed wakeup hint (NO secrets, NO untrusted payload body)
         wakeup_id = str(uuid.uuid4())
         wakeup_nonce = secrets.token_urlsafe(24)
         unsigned_hint = {
@@ -507,14 +618,42 @@ class AuthenticatedRelayWakeupAdapter:
         }
         hint = dict(unsigned_hint, sig=_sign_wakeup_hint(unsigned_hint, self._wakeup_signing_key))
 
-        # 3) Preflight authenticated relay; fail closed or transition to poller fallback on unavailability
+        # Preflight AND deliver over authenticated relay BEFORE marking DISPATCHED!
         try:
             relay_ctx = self.preflight_relay(
-                target_url=target_url, document_binding_id=document_binding_id
+                target_tab_id=target_tab_id,
+                target_url=target_url,
+                document_binding_id=document_binding_id,
             )
+            delivery_receipt = self._deliver_over_relay(hint, relay_ctx)
         except WakeupError as exc:
             if exc.code == "relay_unavailable" and allow_poller_fallback:
                 with self.coordinator.store._write() as db:
+                    # Expire stale fallback rows first, then deduplicate active pending fallback (P2)
+                    db.execute(
+                        "UPDATE a2a_wakeups SET status='EXPIRED', updated_at=? WHERE status='FALLBACK_QUEUED' AND expires_at <= ?",
+                        (now, now),
+                    )
+                    existing_fb = db.execute(
+                        """
+                        SELECT wakeup_id FROM a2a_wakeups
+                        WHERE message_id=? AND target_agent_id=?
+                          AND status='FALLBACK_QUEUED' AND expires_at > ?
+                        LIMIT 1
+                        """,
+                        (msg_dict["message_id"], msg_dict["target_id"], now),
+                    ).fetchone()
+                    if existing_fb is not None:
+                        return {
+                            "wakeup_id": existing_fb["wakeup_id"],
+                            "message_id": msg_dict["message_id"],
+                            "task_id": msg_dict["task_id"],
+                            "target_agent_id": msg_dict["target_id"],
+                            "status": "FALLBACK_QUEUED",
+                            "duplicate": True,
+                            "fallback_prompt": build_fallback_handoff_prompt(msg_dict),
+                            "hint": None,
+                        }
                     db.execute(
                         """
                         INSERT INTO a2a_wakeups(
@@ -569,14 +708,13 @@ class AuthenticatedRelayWakeupAdapter:
                 )
             raise
 
-        # 4) Record DISPATCHED and invoke optional transport delivery hook
         with self.coordinator.store._write() as db:
             db.execute(
                 """
                 INSERT INTO a2a_wakeups(
                     wakeup_id, message_id, task_id, target_agent_id, wakeup_nonce,
                     transport, status, exact_sha, reason_code, created_at, updated_at, expires_at
-                ) VALUES (?,?,?,?,?,'authenticated_cdp_relay','DISPATCHED',?,'ok',?,?,?)
+                ) VALUES (?,?,?,?,?,'authenticated_cdp_relay','DISPATCHED',?,'delivered',?,?,?)
                 """,
                 (
                     wakeup_id,
@@ -599,12 +737,8 @@ class AuthenticatedRelayWakeupAdapter:
                 correlation_id=msg_dict["correlation_id"],
                 exact_sha=msg_dict["exact_sha"],
                 resulting_state="DISPATCHED",
-                reason_code=f"origin={relay_ctx['origin']}",
+                reason_code=f"origin={relay_ctx['origin']};tab={relay_ctx['tab_id']}",
             )
-
-        delivery_receipt = None
-        if self._deliver_fn is not None:
-            delivery_receipt = self._deliver_fn(hint, relay_ctx)
 
         return {
             "wakeup_id": wakeup_id,
@@ -620,15 +754,7 @@ class AuthenticatedRelayWakeupAdapter:
 
 
 class WakeupReceiver:
-    """Zero-secret receiver wrapper exposed to an untrusted agent runtime.
-
-    Security boundary:
-    - Holds ONLY a pure `AgentIPCClient` (`__slots__ = ("ipc_client",)`): ZERO signing
-      keys, ZERO `A2ACoordinator` / `WakeupLedger` / DB references, ZERO callables.
-    - Delegates wakeup HMAC verification, nonce anti-replay, session/participant
-      authorization, and durable ledger revalidation strictly to the isolated
-      control-plane OS process over `/a2a/agent/ack_wakeup`.
-    """
+    """Zero-secret receiver wrapper exposed to an untrusted agent runtime."""
 
     __slots__ = ("ipc_client",)
 
@@ -655,12 +781,7 @@ def build_fallback_handoff_prompt(msg_row: dict[str, Any]) -> str:
 
 
 class GitHubPollerFallback:
-    """Idempotent GitHub PR/CI Event Poller Fallback (Phase 2 Fallback C).
-
-    Syncs authoritative GitHub PR snapshots into `A2ACoordinator.record_github_snapshot()`,
-    invalidates stale reviews on head SHA changes, and drains `FALLBACK_QUEUED` wakeups
-    into deterministic exact-SHA handoff notifications when the Relay is down.
-    """
+    """Idempotent GitHub PR/CI Event Poller Fallback (Phase 2 Fallback C)."""
 
     def __init__(
         self,
@@ -673,7 +794,8 @@ class GitHubPollerFallback:
         self._fetch_pr_snapshot_fn = fetch_pr_snapshot_fn
 
     def poll_pr(self, *, repo: str, pr_number: int) -> dict[str, Any]:
-        """Poll a PR once, idempotently sync its head SHA & CI status, and list pending fallbacks."""
+        """Poll a PR once, sync head SHA & CI, expire ineligible fallbacks, and list active handoffs."""
+        now = float(self.coordinator.clock())
         snap = self._fetch_pr_snapshot_fn(repo, pr_number)
         head_sha = str(snap["head_sha"])
         ci_conclusion = snap.get("ci_conclusion")
@@ -693,28 +815,54 @@ class GitHubPollerFallback:
             actor_id="github_poller_fallback",
         )
 
-        # Collect any FALLBACK_QUEUED wakeups for this PR whose message is still ACCEPTED & matches head_sha
+        # Transition expired / ineligible FALLBACK_QUEUED rows to EXPIRED before returning handoffs (P2)
         pending_handoffs: list[dict[str, Any]] = []
-        with self.coordinator.store._serialized_read() as db:
+        seen_pairs: set[tuple[str, str]] = set()
+        with self.coordinator.store._write() as db:
+            db.execute(
+                """
+                UPDATE a2a_wakeups
+                SET status='EXPIRED', updated_at=?
+                WHERE status='FALLBACK_QUEUED'
+                  AND (
+                    expires_at <= ?
+                    OR task_id IN (
+                        SELECT task_id FROM a2a_tasks
+                        WHERE stopped=1 OR expires_at <= ? OR status IN ('COMPLETED','CANCELLED','EXPIRED','FAILED')
+                    )
+                    OR message_id IN (
+                        SELECT message_id FROM a2a_messages WHERE status != 'ACCEPTED'
+                    )
+                  )
+                """,
+                (now, now, now),
+            )
             ctrl = db.execute("SELECT global_stopped FROM a2a_control WHERE id=1").fetchone()
             if not (ctrl and ctrl["global_stopped"]):
                 rows = db.execute(
                     """
-                    SELECT w.wakeup_id, m.*
+                    SELECT w.wakeup_id, w.expires_at AS wakeup_expires_at, m.*
                     FROM a2a_wakeups w
                     JOIN a2a_messages m ON m.message_id = w.message_id
                     JOIN a2a_tasks t ON t.task_id = w.task_id
                     WHERE w.status='FALLBACK_QUEUED'
+                      AND w.expires_at > ?
                       AND m.repo=? AND m.pr_number=?
                       AND m.status='ACCEPTED'
                       AND t.stopped=0
+                      AND t.expires_at > ?
+                      AND t.status NOT IN ('COMPLETED','CANCELLED','EXPIRED','FAILED')
                     ORDER BY w.created_at ASC
                     """,
-                    (repo, pr_number),
+                    (now, repo, pr_number, now),
                 ).fetchall()
                 for r in rows:
                     rd = dict(r)
+                    pair = (rd["message_id"], rd["target_id"])
+                    if pair in seen_pairs:
+                        continue
                     if rd["exact_sha"] is None or rd["exact_sha"] == head_sha:
+                        seen_pairs.add(pair)
                         pending_handoffs.append(
                             {
                                 "wakeup_id": rd["wakeup_id"],
