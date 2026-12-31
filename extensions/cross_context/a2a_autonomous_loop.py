@@ -27,7 +27,9 @@ on top of the single `TaskStore` SQLite DB and Phase 1/2 trust boundaries:
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 from typing import Any, Callable
 import uuid
@@ -53,6 +55,13 @@ DEFAULT_PROPOSAL_TTL_SECONDS = 300
 DEFAULT_MAX_REWORK_CYCLES = 2
 DEFAULT_ALLOWED_CI_EVENTS = frozenset({"pull_request"})
 DEFAULT_ALLOWED_CI_WORKFLOWS = frozenset({".github/workflows/windows-regression.yml"})
+_ALLOWED_GH_API_FIELDS = frozenset({"per_page", "page"})
+_ALLOWED_GH_API_PATH_RE = re.compile(
+    r"^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[0-9]{1,12}|actions/runs/[0-9]{1,20}(?:/jobs)?)$"
+)
+_WINDOWS_DISALLOWED_SHIM_SUFFIXES = frozenset({".cmd", ".bat", ".ps1", ".com"})
+_GH_MAX_PER_PAGE = 100
+_GH_MAX_PAGE = 50
 REWORK_VERDICTS = frozenset({"BLOCKED", "CHANGES_REQUESTED", "REWORK", "REJECTED"})
 RECOGNIZED_VERDICTS = frozenset({"PASS"}) | REWORK_VERDICTS
 LOOP_STAGES = frozenset(
@@ -87,6 +96,85 @@ class LoopError(CoordinatorError):
     """Fail-closed error raised by Phase 3 Autonomous Routing / Loop / Handoff / Approval Gate."""
 
 
+def resolve_gh_executable(
+    *,
+    is_windows: bool | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> str:
+    """Resolve the GitHub CLI binary safely without ever returning a Windows .cmd/.bat shim."""
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    lookup = which or shutil.which
+    if win:
+        exe = lookup("gh.exe")
+        if exe:
+            suffix = os.path.splitext(exe)[1].lower()
+            if suffix != ".exe":
+                raise LoopError(
+                    "gh_executable_invalid",
+                    f"Refusing non-binary GitHub CLI executable on Windows: {exe!r}",
+                )
+            return exe
+        fallback = lookup("gh")
+        if fallback:
+            suffix = os.path.splitext(fallback)[1].lower()
+            if suffix in _WINDOWS_DISALLOWED_SHIM_SUFFIXES or suffix != ".exe":
+                raise LoopError(
+                    "gh_executable_invalid",
+                    f"Only a non-binary GitHub CLI shim ({suffix or 'unknown'}) was found on PATH; install gh.exe",
+                )
+            return fallback
+        raise LoopError(
+            "github_api_unavailable",
+            "GitHub CLI executable (gh.exe) not found on PATH",
+        )
+    exe = lookup("gh")
+    if not exe:
+        raise LoopError("github_api_unavailable", "GitHub CLI executable (gh) not found on PATH")
+    suffix = os.path.splitext(exe)[1].lower()
+    if suffix in _WINDOWS_DISALLOWED_SHIM_SUFFIXES:
+        raise LoopError(
+            "gh_executable_invalid",
+            f"Refusing Windows batch/script shim as GitHub CLI executable: {exe!r}",
+        )
+    return exe
+
+
+def build_gh_api_command(
+    gh_exe: str,
+    api_path: str,
+    params: dict[str, int] | None = None,
+) -> list[str]:
+    """Build a shell-free `gh api` argument list using allowlisted paths and typed integer fields."""
+    if not isinstance(gh_exe, str) or not gh_exe.strip() or gh_exe.startswith("-"):
+        raise LoopError("gh_executable_invalid", f"Invalid GitHub CLI executable path: {gh_exe!r}")
+    if os.path.splitext(gh_exe)[1].lower() in _WINDOWS_DISALLOWED_SHIM_SUFFIXES:
+        raise LoopError("gh_executable_invalid", f"Refusing shell shim executable: {gh_exe!r}")
+    if (
+        not isinstance(api_path, str)
+        or api_path.startswith("-")
+        or not _ALLOWED_GH_API_PATH_RE.fullmatch(api_path)
+    ):
+        raise LoopError("invalid_gh_api_endpoint", f"Disallowed GitHub API path: {api_path!r}")
+    cmd = [gh_exe, "api", "-X", "GET", api_path]
+    if params:
+        if not isinstance(params, dict):
+            raise LoopError("invalid_gh_api_param", "params must be a dict of allowlisted integer fields")
+        for key in sorted(params.keys()):
+            if not isinstance(key, str) or key not in _ALLOWED_GH_API_FIELDS:
+                raise LoopError("invalid_gh_api_field", f"Disallowed GitHub API field: {key!r}")
+            val = params[key]
+            if type(val) is not int:
+                raise LoopError("invalid_gh_api_param", f"GitHub API field {key!r} must be an integer")
+            max_val = _GH_MAX_PER_PAGE if key == "per_page" else _GH_MAX_PAGE
+            if not (1 <= val <= max_val):
+                raise LoopError(
+                    "invalid_gh_api_param",
+                    f"GitHub API field {key!r}={val} out of allowed range 1..{max_val}",
+                )
+            cmd.extend(["-F", f"{key}={val}"])
+    return cmd
+
+
 def fetch_paginated_github_jobs(
     api_get: Callable[[str], dict[str, Any]],
     repo: str,
@@ -94,12 +182,26 @@ def fetch_paginated_github_jobs(
     *,
     per_page: int = 100,
     max_pages: int = 50,
+    api_get_params: Callable[[str, dict[str, int]], dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch every page of GitHub Actions run jobs, failing closed on incomplete pagination."""
+    if not _REPO_RE.fullmatch(repo):
+        raise LoopError("invalid_input", f"Invalid repo: {repo!r}")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{1,20}", run_id):
+        raise LoopError("invalid_input", "run_id must be a numeric GitHub Actions run ID")
+    if type(per_page) is not int or not (1 <= per_page <= _GH_MAX_PER_PAGE):
+        raise LoopError("invalid_gh_api_param", f"per_page must be 1..{_GH_MAX_PER_PAGE}")
+    if type(max_pages) is not int or not (1 <= max_pages <= _GH_MAX_PAGE):
+        raise LoopError("invalid_gh_api_param", f"max_pages must be 1..{_GH_MAX_PAGE}")
+
+    jobs_path = f"repos/{repo}/actions/runs/{run_id}/jobs"
     all_jobs: list[dict[str, Any]] = []
     total_count: int | None = None
     for page in range(1, max_pages + 1):
-        jobs_obj = api_get(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page={per_page}&page={page}")
+        if api_get_params is not None:
+            jobs_obj = api_get_params(jobs_path, {"per_page": per_page, "page": page})
+        else:
+            jobs_obj = api_get(f"{jobs_path}?per_page={per_page}&page={page}")
         if not isinstance(jobs_obj, dict):
             raise LoopError("invalid_github_evidence", "GitHub Actions jobs page returned invalid payload")
         if total_count is None:
@@ -143,26 +245,47 @@ def default_github_actions_verifier(
     if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{1,20}", run_id):
         raise LoopError("invalid_input", "run_id must be a numeric GitHub Actions run ID")
 
-    def _gh_api_get(endpoint: str) -> dict[str, Any]:
+    gh_exe_cache: list[str] = []
+
+    def _gh_api_get_params(api_path: str, params: dict[str, int] | None = None) -> dict[str, Any]:
+        if not gh_exe_cache:
+            gh_exe_cache.append(resolve_gh_executable())
+        cmd = build_gh_api_command(gh_exe_cache[0], api_path, params)
         try:
-            raw = subprocess.check_output(["gh", "api", endpoint], text=True, timeout=15)
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
         except Exception as exc:
             raise LoopError(
                 "github_api_unavailable",
                 f"Failed to verify CI run via GitHub API: {type(exc).__name__}",
             ) from None
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(proc.stdout)
         except Exception:
             raise LoopError("invalid_github_evidence", "GitHub API returned non-JSON response") from None
         if not isinstance(parsed, dict):
             raise LoopError("invalid_github_evidence", "GitHub API returned unexpected payload")
         return parsed
 
-    getter = api_get or _gh_api_get
-    pr_obj = getter(f"repos/{repo}/pulls/{pr_number}")
-    run_obj = getter(f"repos/{repo}/actions/runs/{run_id}")
-    all_jobs, jobs_total_count = fetch_paginated_github_jobs(getter, repo, run_id)
+    if api_get is not None:
+        pr_obj = api_get(f"repos/{repo}/pulls/{pr_number}")
+        run_obj = api_get(f"repos/{repo}/actions/runs/{run_id}")
+        all_jobs, jobs_total_count = fetch_paginated_github_jobs(api_get, repo, run_id)
+    else:
+        pr_obj = _gh_api_get_params(f"repos/{repo}/pulls/{pr_number}")
+        run_obj = _gh_api_get_params(f"repos/{repo}/actions/runs/{run_id}")
+        all_jobs, jobs_total_count = fetch_paginated_github_jobs(
+            lambda _ep: {},
+            repo,
+            run_id,
+            api_get_params=_gh_api_get_params,
+        )
 
     pull_requests: list[dict[str, Any]] = []
     for pr_ref in run_obj.get("pull_requests") or []:
