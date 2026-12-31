@@ -2095,6 +2095,44 @@ class AgentIPCClient:
     def ack_wakeup(self, hint: dict[str, Any]) -> dict[str, Any]:
         return self._post("/a2a/agent/ack_wakeup", {"hint": hint})
 
+    def claim_route_proposal(self, proposal_id: str) -> dict[str, Any]:
+        return self._post("/a2a/agent/claim_route_proposal", {"proposal_id": proposal_id})
+
+    def create_context_handoff(
+        self,
+        *,
+        task_id: str,
+        to_agent_id: str,
+        exact_sha: str,
+        accepted_message_ids: list[str],
+        unresolved_findings: list[dict[str, Any]],
+        dependencies: list[str],
+        claim_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._post(
+            "/a2a/agent/create_handoff",
+            {
+                "task_id": task_id,
+                "to_agent_id": to_agent_id,
+                "exact_sha": exact_sha,
+                "accepted_message_ids": accepted_message_ids,
+                "unresolved_findings": unresolved_findings,
+                "dependencies": dependencies,
+                "claim_id": claim_id,
+            },
+        )
+
+    def accept_context_handoff(self, handoff_id: str) -> dict[str, Any]:
+        return self._post("/a2a/agent/accept_handoff", {"handoff_id": handoff_id})
+
+    def request_owner_approval(
+        self, *, task_id: str, action: str, exact_sha: str, summary: str = ""
+    ) -> dict[str, Any]:
+        return self._post(
+            "/a2a/agent/request_owner_approval",
+            {"task_id": task_id, "action": action, "exact_sha": exact_sha, "summary": summary},
+        )
+
     def acquire_claim(
         self,
         *,
@@ -2259,6 +2297,19 @@ class A2AControlPlane:
             task_id=task_id, agent_id=agent_id, owner_grant=grant, reason=reason
         )
 
+    def owner_resolve_approval(
+        self, *, owner_secret: str, approval_id: str, decision: str, reason: str = ""
+    ) -> dict[str, Any]:
+        from a2a_autonomous_loop import A2AAutonomousLoop
+        verified = self.__owner_auth.authenticate(owner_secret)
+        grant = self.__owner_issuer.issue_owner_grant(
+            verified, action="resolve_owner_approval", target=f"{approval_id}:{decision}"
+        )
+        loop = A2AAutonomousLoop(self.coordinator)
+        return loop.resolve_owner_approval(
+            approval_id=approval_id, decision=decision, owner_grant=grant, reason=reason
+        )
+
     def _authenticate_agent_and_attest(self, auth: dict[str, Any]) -> tuple[VerifiedTransportPrincipal, str]:
         if not isinstance(auth, dict):
             raise CoordinatorError("authority_denied", "Missing IPC auth object")
@@ -2293,6 +2344,39 @@ class A2AControlPlane:
                 verified_agent_id=verified.agent_id,
                 sender_attestation=att,
                 wakeup_signing_key=self.__wakeup_signing_key,
+            )
+        if route == "/a2a/agent/claim_route_proposal":
+            from a2a_autonomous_loop import A2AAutonomousLoop
+            return A2AAutonomousLoop(self.coordinator).claim_route_proposal(
+                proposal_id=str(params.get("proposal_id") or ""),
+                sender_attestation=att,
+            )
+        if route == "/a2a/agent/create_handoff":
+            from a2a_autonomous_loop import A2AAutonomousLoop
+            return A2AAutonomousLoop(self.coordinator).create_context_handoff(
+                task_id=str(params.get("task_id") or ""),
+                to_agent_id=str(params.get("to_agent_id") or ""),
+                exact_sha=str(params.get("exact_sha") or ""),
+                accepted_message_ids=params.get("accepted_message_ids") or [],
+                unresolved_findings=params.get("unresolved_findings") or [],
+                dependencies=params.get("dependencies") or [],
+                claim_id=params.get("claim_id"),
+                sender_attestation=att,
+            )
+        if route == "/a2a/agent/accept_handoff":
+            from a2a_autonomous_loop import A2AAutonomousLoop
+            return A2AAutonomousLoop(self.coordinator).accept_context_handoff(
+                handoff_id=str(params.get("handoff_id") or ""),
+                sender_attestation=att,
+            )
+        if route == "/a2a/agent/request_owner_approval":
+            from a2a_autonomous_loop import A2AAutonomousLoop
+            return A2AAutonomousLoop(self.coordinator).request_owner_approval(
+                task_id=str(params.get("task_id") or ""),
+                action=str(params.get("action") or ""),
+                exact_sha=str(params.get("exact_sha") or ""),
+                summary=str(params.get("summary") or ""),
+                sender_attestation=att,
             )
         if route == "/a2a/agent/acquire_claim":
             return self.coordinator.acquire_claim(
@@ -2355,6 +2439,13 @@ class A2AControlPlane:
                 task_id=params.get("task_id"),
                 agent_id=params.get("agent_id"),
                 reason=params.get("reason", "owner_removed"),
+            )
+        if route == "/a2a/owner/resolve_owner_approval":
+            return self.owner_resolve_approval(
+                owner_secret=owner_secret,
+                approval_id=params.get("approval_id"),
+                decision=params.get("decision"),
+                reason=params.get("reason", ""),
             )
         raise CoordinatorError("unknown_route", f"Unknown owner IPC route: {route}")
 

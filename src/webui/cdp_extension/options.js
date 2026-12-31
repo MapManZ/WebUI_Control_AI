@@ -45,10 +45,11 @@ async function provisionA2AIpcConfig(raw, storageLocal) {
   if (!storage || typeof storage.set !== "function") {
     throw new Error("chrome_storage_unavailable");
   }
-  const normalized = validateAndNormalizeA2AIpcConfig(raw);
-  if (typeof storage.setAccessLevel === "function") {
-    await storage.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+  if (typeof storage.setAccessLevel !== "function") {
+    throw new Error("trusted_storage_access_level_unavailable");
   }
+  const normalized = validateAndNormalizeA2AIpcConfig(raw);
+  await storage.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
   await storage.set({ a2aIpcConfig: normalized });
   return {
     provisioned: true,
