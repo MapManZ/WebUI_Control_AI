@@ -27,13 +27,16 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 import uuid
 
 from a2a_autonomous_loop import (
     A2AAutonomousLoop,
     DEFAULT_ALLOWED_CI_WORKFLOWS,
     LoopError,
+    build_gh_api_command,
     default_github_actions_verifier,
+    resolve_gh_executable,
 )
 from a2a_coordinator import (
     A2ACoordinator,
@@ -907,6 +910,209 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         accepted = clients["webui"].accept_context_handoff(ho["handoff_id"])
         self.assertEqual(accepted["status"], "ACCEPTED")
         self.assertEqual(accepted["dependencies"], ["PR#28"])
+
+    def test_05_windows_gh_cli_resolution_and_safe_api_args(self):
+        """Regression tests for Windows gh.CMD shim bugs & shell-free argument building."""
+        # 1. Windows PATH with .CMD shim BEFORE gh.exe -> resolves gh.exe directly
+        shim_dir = self.root / "shims"
+        bin_dir = self.root / "bin"
+        shim_dir.mkdir()
+        bin_dir.mkdir()
+        cmd_shim = shim_dir / "gh.cmd"
+        gh_exe = bin_dir / "gh.exe"
+        cmd_shim.write_text("@echo off\n", encoding="utf-8")
+        gh_exe.write_bytes(b"MZ")
+        path_both = f"{shim_dir};{bin_dir}"
+
+        def _which_both(name: str) -> str | None:
+            if name.lower() == "gh.exe":
+                return str(gh_exe)
+            if name.lower() == "gh":
+                return str(cmd_shim)
+            return None
+
+        resolved = resolve_gh_executable(is_windows=True, which=_which_both)
+        self.assertEqual(resolved, str(gh_exe))
+        # Also verify real shutil.which on Windows skips gh.cmd when gh.exe is later on PATH
+        if sys.platform == "win32":
+            import shutil as _shutil
+
+            real_resolved = resolve_gh_executable(
+                is_windows=True, which=lambda n: _shutil.which(n, path=path_both)
+            )
+            self.assertEqual(Path(real_resolved).resolve(), gh_exe.resolve())
+
+        # 2. Windows PATH with ONLY .CMD shim (no gh.exe) -> fails closed
+        def _which_shim_only(name: str) -> str | None:
+            if name.lower() == "gh.exe":
+                return None
+            if name.lower() == "gh":
+                return str(cmd_shim)
+            return None
+
+        with self.assertRaises(LoopError) as shim_err:
+            resolve_gh_executable(is_windows=True, which=_which_shim_only)
+        self.assertEqual(shim_err.exception.code, "gh_executable_invalid")
+
+        # 3. Multi-param jobs endpoint produces list args with -X GET -F and NO '&'
+        cmd = build_gh_api_command(
+            str(gh_exe),
+            f"repos/{REPO}/actions/runs/52906213351/jobs",
+            {"per_page": 100, "page": 2},
+        )
+        self.assertEqual(
+            cmd,
+            [
+                str(gh_exe),
+                "api",
+                "-X",
+                "GET",
+                f"repos/{REPO}/actions/runs/52906213351/jobs",
+                "-F",
+                "page=2",
+                "-F",
+                "per_page=100",
+            ],
+        )
+        self.assertTrue(all("&" not in part and "?" not in part for part in cmd))
+
+        # 4. Rejects &, ;, |, quotes, leading dash, query strings, dot-segments, and traversal in path/exe
+        for bad_path in (
+            f"repos/{REPO}/actions/runs/1/jobs?per_page=100&page=1",
+            f"repos/{REPO}/actions/runs/1&whoami",
+            f"repos/{REPO}/actions/runs/1;calc",
+            f"repos/{REPO}/actions/runs/1|echo",
+            f"repos/{REPO}/actions/runs/'1'",
+            f'repos/{REPO}/actions/runs/"1"',
+            "-XDELETE",
+            f"repos/{REPO}/../evil/pulls/1",
+            "repos/./WebUI_Control_AI/pulls/1",
+            "repos/../WebUI_Control_AI/pulls/1",
+            "repos/MapManZ/./pulls/1",
+            "repos/MapManZ/../pulls/1",
+            "repos/./../actions/runs/1",
+            "repos/MapManZ/./actions/runs/1/jobs",
+            "repos/../MapManZ/actions/runs/1/jobs",
+        ):
+            with self.assertRaises(LoopError) as bad_path_err:
+                build_gh_api_command(str(gh_exe), bad_path)
+            self.assertEqual(bad_path_err.exception.code, "invalid_gh_api_endpoint")
+
+        with self.assertRaises(LoopError) as bad_exe_cmd:
+            build_gh_api_command(str(cmd_shim), f"repos/{REPO}/pulls/29")
+        self.assertEqual(bad_exe_cmd.exception.code, "gh_executable_invalid")
+        with self.assertRaises(LoopError) as bad_exe_dash:
+            build_gh_api_command("-gh.exe", f"repos/{REPO}/pulls/29")
+        self.assertEqual(bad_exe_dash.exception.code, "gh_executable_invalid")
+
+        # 5. Rejects invalid field names and invalid numeric values
+        for bad_field in ("method", "raw_field", "-F", "page&x", "extra"):
+            with self.assertRaises(LoopError) as fld_err:
+                build_gh_api_command(
+                    str(gh_exe), f"repos/{REPO}/actions/runs/1/jobs", {bad_field: 1}
+                )
+            self.assertEqual(fld_err.exception.code, "invalid_gh_api_field")
+
+        for bad_params in (
+            {"per_page": 0},
+            {"per_page": 101},
+            {"per_page": -1},
+            {"per_page": True},
+            {"per_page": "100"},
+            {"page": 0},
+            {"page": 51},
+            {"page": 1.5},
+        ):
+            with self.assertRaises(LoopError) as val_err:
+                build_gh_api_command(
+                    str(gh_exe), f"repos/{REPO}/actions/runs/1/jobs", bad_params
+                )
+            self.assertEqual(val_err.exception.code, "invalid_gh_api_param")
+
+        # 6. Verify default_github_actions_verifier invokes subprocess.run with shell=False
+        # and list args (never shell=True, never '&' query strings, never .CMD shim).
+        recorded_calls: list[tuple[list[str], bool]] = []
+
+        def _fake_run(args, **kwargs):
+            self.assertIsInstance(args, list)
+            self.assertIs(kwargs.get("shell"), False)
+            self.assertTrue(all("&" not in str(a) and "?" not in str(a) for a in args))
+            recorded_calls.append((list(args), bool(kwargs.get("shell"))))
+            if args[-1].endswith("/pulls/29"):
+                out = {"head": {"sha": SHA_1}}
+            elif args[-1].endswith("/actions/runs/5555"):
+                out = {
+                    "id": 5555,
+                    "repository": {"full_name": REPO},
+                    "head_sha": SHA_1,
+                    "event": "pull_request",
+                    "path": WORKFLOW_PATH,
+                    "name": "Windows Regression",
+                    "pull_requests": [{"number": 29, "head": {"sha": SHA_1}}],
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": f"https://github.com/{REPO}/actions/runs/5555",
+                }
+            elif "/jobs" in args[4]:
+                out = {
+                    "total_count": 1,
+                    "jobs": [{"name": "core", "status": "completed", "conclusion": "success"}],
+                }
+            else:
+                raise AssertionError(f"Unexpected cmd: {args}")
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=json.dumps(out), stderr="")
+
+        with (
+            mock.patch("a2a_autonomous_loop.resolve_gh_executable", return_value=str(gh_exe)),
+            mock.patch("a2a_autonomous_loop.subprocess.run", side_effect=_fake_run),
+        ):
+            res = default_github_actions_verifier(REPO, 29, "5555")
+        self.assertEqual(res["run_id"], "5555")
+        self.assertEqual(len(recorded_calls), 3)
+        self.assertTrue(all(shell_flag is False for _cmd, shell_flag in recorded_calls))
+        self.assertEqual(
+            recorded_calls[2][0],
+            [
+                str(gh_exe),
+                "api",
+                "-X",
+                "GET",
+                f"repos/{REPO}/actions/runs/5555/jobs",
+                "-F",
+                "page=1",
+                "-F",
+                "per_page=100",
+            ],
+        )
+
+        # Injection & dot-segment attempts in repo / run_id are rejected before subprocess.run is called
+        with mock.patch("a2a_autonomous_loop.subprocess.run") as spy_run:
+            for bad_repo, bad_rid in (
+                ("MapManZ/WebUI&whoami", "5555"),
+                ("MapManZ/WebUI;calc", "5555"),
+                ("./WebUI_Control_AI", "5555"),
+                ("../WebUI_Control_AI", "5555"),
+                ("MapManZ/.", "5555"),
+                ("MapManZ/..", "5555"),
+                ("./..", "5555"),
+                (REPO, "5555&whoami"),
+                (REPO, "-5555"),
+                (REPO, "5555|echo"),
+            ):
+                with self.assertRaises(LoopError):
+                    default_github_actions_verifier(bad_repo, 29, bad_rid)
+            spy_run.assert_not_called()
+
+        # When only a .CMD shim is available, default_github_actions_verifier fails closed without subprocess.run
+        with (
+            mock.patch("a2a_autonomous_loop.shutil.which", side_effect=_which_shim_only),
+            mock.patch("a2a_autonomous_loop.os.name", "nt"),
+            mock.patch("a2a_autonomous_loop.subprocess.run") as spy_run,
+        ):
+            with self.assertRaises(LoopError) as blocked_shim:
+                default_github_actions_verifier(REPO, 29, "5555")
+            self.assertEqual(blocked_shim.exception.code, "gh_executable_invalid")
+            spy_run.assert_not_called()
 
 
 if __name__ == "__main__":
