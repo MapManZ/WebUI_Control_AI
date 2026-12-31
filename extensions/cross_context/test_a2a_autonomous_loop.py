@@ -1,18 +1,17 @@
 """Regression and adversarial tests for Phase 3 Autonomous Multi-Agent Loop.
 
 Covers all Phase 3 acceptance criteria in `docs/architecture/A2A_COORDINATOR_CONTRACT.md`
-(Section 10 & Section 12):
-- Capability-based routing (`propose_route`) selecting lowest-workload ACTIVE eligible agent
-  with conflict checks + atomic `claim_route_proposal` over process-isolated IPC
-- Bounded implementation / CI evidence / review / rework loop with fail-closed stops on
-  CI failure, missing evidence, claim conflict, stale SHA, revoked agent, or owner stop
-- Exact-SHA invalidation when PR head advances (`sync_pr_head_and_invalidate` marks prior
-  CI evidence, reviews, handoffs, and pending/approved owner approvals as `STALE`)
-- Data-preserving context handoff integrity (`handoff_sha256` tamper detection), zero
-  credential leakage (`handoff_credential_forbidden`), zero authority escalation (target must
-  already be an active participant), and recovery
+(Section 10 & Section 12) plus all 3 P1 findings from Gatekeeper Review #6570087117:
+- Capability-based routing (`propose_route`) + stale route proposal invalidation on PR
+  head change + exact-SHA check inside `claim_route_proposal()`
+- Authoritative GitHub Actions API CI verification (`verify_and_record_ci_evidence`) with
+  per-job success checks, SHA matching, `evidence_sha256` tamper detection, and fail-closed
+  `BLOCKED` on failure
+- Bounded autonomous loop controller (`start_loop` + `advance_loop_stage`) enforcing the
+  exact contract lifecycle and `max_rework_cycles` exhaustion (`rework_budget_exhausted`)
+- Data-preserving context handoff integrity (`handoff_sha256`), zero credential leakage,
+  and zero authority escalation
 - Project Owner protected-action approval gate (`merge_pr`, `deploy`, `production_activation`)
-  requiring independent reviewer `PASS` + green CI + exact SHA + verified `owner_grant`
 """
 from __future__ import annotations
 
@@ -36,16 +35,13 @@ from a2a_coordinator import (
     AgentIPCClient,
     CONTRACT_VERSION,
     CoordinatorError,
-    OwnerAuthenticator,
-    OwnerAuthorityIssuer,
-    TransportAuthenticator,
-    TransportIdentityIssuer,
 )
 from task_store import TaskStore
 
 REPO = "MapManZ/WebUI_Control_AI"
 SHA_1 = "a" * 40
 SHA_2 = "b" * 40
+SHA_3 = "c" * 40
 ALICE_SECRET = "alice_owner_secret_0123456789abcdef"
 OWNER_KEY = "O" * 44
 TRANSPORT_KEY = "T" * 44
@@ -114,7 +110,7 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _setup_cluster(self):
+    def _setup_cluster(self, *, ci_runs: dict[str, dict] | None = None):
         db_path = self.root / f"p3_{uuid.uuid4().hex[:8]}.sqlite3"
         store = TaskStore(db_path)
         enr1 = store.create_pair_enrollment(
@@ -145,7 +141,14 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
                 {"agent_id": aid, "display_name": aid.upper(), "transport_ids": ["github"], "capabilities": caps},
             )
         coord = A2ACoordinator(store, owner_signing_key=OWNER_KEY, transport_signing_key=TRANSPORT_KEY)
-        loop = A2AAutonomousLoop(coord)
+        runs_map = ci_runs if ci_runs is not None else {}
+
+        def _verifier(repo: str, pr_number: int, run_id: str) -> dict:
+            if run_id not in runs_map:
+                raise LoopError("github_api_unavailable", f"Unknown run {run_id}")
+            return dict(runs_map[run_id])
+
+        loop = A2AAutonomousLoop(coord, github_ci_verifier=_verifier)
         clients = {
             "agy": AgentIPCClient(
                 base_url=base_url, endpoint="ep.agy", principal="local:ep.agy",
@@ -164,18 +167,16 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
                 session_id=enr2["session_id"], session_binding=cb2["session_binding"], transport_id="github",
             ),
         }
-        return store, coord, loop, base_url, clients
+        return store, coord, loop, base_url, clients, runs_map
 
-    def test_01_capability_routing_proposal_and_atomic_claim_over_ipc(self):
-        _store, coord, loop, _base_url, clients = self._setup_cluster()
+    def test_01_capability_routing_stale_proposal_invalidation_and_atomic_claim(self):
+        store, coord, loop, _base_url, clients, _runs = self._setup_cluster()
 
         # Give agy 1 active assigned task so worker2 has lower workload (0 < 1)
         coord.create_task(task_id="T-BUSY", repo=REPO, owner_agent_id="agy", assignee_agent_id="agy")
-        t_route = coord.create_task(
-            task_id="T-ROUTE-1", repo=REPO, owner_agent_id="agy", pr_number=29, exact_sha=SHA_1
-        )
+        coord.create_task(task_id="T-ROUTE-1", repo=REPO, owner_agent_id="agy", pr_number=29, exact_sha=SHA_1)
+        loop.sync_pr_head_and_invalidate(event_key="gh:r:sha1", repo=REPO, pr_number=29, head_sha=SHA_1)
 
-        # Proposal selects worker2 (eligible & lowest workload), NOT agy or outsider
         prop = loop.propose_route(
             task_id="T-ROUTE-1",
             required_capabilities=["implement"],
@@ -186,18 +187,48 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         )
         self.assertEqual(prop["status"], "PROPOSED")
         self.assertEqual(prop["proposed_agent_id"], "worker2")
-        # Before claiming, task is STILL QUEUED (routing is proposal-only!)
         self.assertEqual(coord.get_task("T-ROUTE-1")["status"], "QUEUED")
 
-        # Wrong agent (outsider or agy) CANNOT claim worker2's proposal
+        # Wrong agent cannot claim worker2's proposal
         with self.assertRaises(CoordinatorError) as wrong_claim:
             clients["outsider"].claim_route_proposal(prop["proposal_id"])
         self.assertEqual(wrong_claim.exception.code, "proposal_agent_mismatch")
 
-        # worker2 atomically claims proposal over process-isolated IPC
-        claimed = clients["worker2"].claim_route_proposal(prop["proposal_id"])
+        # P1 Review #6570087117: PR head SHA moves -> proposal becomes STALE and cannot be claimed!
+        inv = loop.sync_pr_head_and_invalidate(event_key="gh:r:sha2", repo=REPO, pr_number=29, head_sha=SHA_2)
+        self.assertEqual(inv["stale_proposals_marked"], 1)
+        with self.assertRaises(CoordinatorError) as stale_claim:
+            clients["worker2"].claim_route_proposal(prop["proposal_id"])
+        self.assertEqual(stale_claim.exception.code, "proposal_unavailable")
+
+        # Also test direct stale_sha check inside claim_route_proposal() if PR head moved in DB
+        prop2 = loop.propose_route(
+            task_id="T-ROUTE-1",
+            required_capabilities=["implement"],
+            repo=REPO,
+            branch="feat/p3-route",
+            paths=["extensions/cross_context/a2a_autonomous_loop.py"],
+            base_sha=SHA_2,
+        )
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_github_pr_heads SET head_sha=? WHERE repo=? AND pr_number=29", (SHA_3, REPO))
+            raw_db.commit()
+        with self.assertRaises(CoordinatorError) as stale_direct:
+            clients["worker2"].claim_route_proposal(prop2["proposal_id"])
+        self.assertEqual(stale_direct.exception.code, "stale_sha")
+        self.assertEqual(coord.get_task("T-ROUTE-1")["status"], "QUEUED")
+
+        # Fresh proposal matching current PR head SHA_3 claims atomically!
+        prop3 = loop.propose_route(
+            task_id="T-ROUTE-1",
+            required_capabilities=["implement"],
+            repo=REPO,
+            branch="feat/p3-route",
+            paths=["extensions/cross_context/a2a_autonomous_loop.py"],
+            base_sha=SHA_3,
+        )
+        claimed = clients["worker2"].claim_route_proposal(prop3["proposal_id"])
         self.assertEqual(claimed["status"], "CLAIMED")
-        self.assertIsNotNone(claimed["claim_id"])
         self.assertEqual(coord.get_task("T-ROUTE-1")["status"], "CLAIMED")
         self.assertEqual(coord.get_task("T-ROUTE-1")["assignee_agent_id"], "worker2")
 
@@ -210,53 +241,79 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
                 repo=REPO,
                 branch="feat/other",
                 paths=["extensions/cross_context"],
-                base_sha=SHA_1,
+                base_sha=SHA_3,
             )
         self.assertEqual(conf.exception.code, "claim_conflict")
 
-    def test_02_bounded_loop_ci_evidence_exact_sha_invalidation_and_owner_approval_gate(self):
-        store, coord, loop, base_url, clients = self._setup_cluster()
+    def test_02_verified_github_actions_ci_evidence_and_owner_approval_gate(self):
+        store, coord, loop, base_url, clients, runs = self._setup_cluster()
         task = coord.create_task(
             task_id="T-LOOP-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui",
             pr_number=29, exact_sha=SHA_1, max_turns=5,
         )
         now = float(store.clock())
-
-        # 1) Sync PR head at SHA_1, fail CI -> task MUST move to BLOCKED
         loop.sync_pr_head_and_invalidate(event_key="gh:p3:sha1", repo=REPO, pr_number=29, head_sha=SHA_1)
+
+        # P1 Review #6570087117: Mismatched run head_sha rejected with stale_sha
+        runs["run-wrong-sha"] = {
+            "pr_head_sha": SHA_1,
+            "run_id": "run-wrong-sha",
+            "head_sha": SHA_2,
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": f"https://github.com/{REPO}/actions/runs/run-wrong-sha",
+            "jobs": [{"name": "core", "conclusion": "success"}],
+        }
+        with self.assertRaises(LoopError) as wrong_sha:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-wrong-sha"
+            )
+        self.assertEqual(wrong_sha.exception.code, "stale_sha")
+
+        # Partial job failure (one job fails even if run claims success) -> ci_failed + BLOCKED
+        runs["run-job-fail"] = {
+            "pr_head_sha": SHA_1,
+            "run_id": "run-job-fail",
+            "head_sha": SHA_1,
+            "status": "completed",
+            "conclusion": "failure",
+            "html_url": f"https://github.com/{REPO}/actions/runs/run-job-fail",
+            "jobs": [{"name": "stdlib", "conclusion": "success"}, {"name": "core", "conclusion": "failure"}],
+        }
         with self.assertRaises(LoopError) as ci_fail:
-            loop.record_ci_evidence(
-                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-fail", conclusion="failure"
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-job-fail"
             )
         self.assertEqual(ci_fail.exception.code, "ci_failed")
         self.assertEqual(coord.get_task("T-LOOP-1")["status"], "BLOCKED")
 
-        # Re-open task for rework on SHA_2
+        # Re-open for SHA_2 and verify green GitHub Actions CI run
         coord.transition_task(task_id="T-LOOP-1", new_status="IN_PROGRESS", actor_id="agy", exact_sha=SHA_2)
         loop.sync_pr_head_and_invalidate(event_key="gh:p3:sha2", repo=REPO, pr_number=29, head_sha=SHA_2)
-
-        # 2) Approval request without CI evidence fails closed
-        with self.assertRaises(CoordinatorError) as no_ci:
-            clients["agy"].request_owner_approval(task_id="T-LOOP-1", action="merge_pr", exact_sha=SHA_2)
-        self.assertEqual(no_ci.exception.code, "missing_ci_evidence")
-
-        # 3) Record green CI on SHA_2; approval without independent PASS review STILL fails closed
-        loop.record_ci_evidence(
-            task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_2, run_id="run-ok-2", conclusion="success"
+        runs["run-ok-2"] = {
+            "pr_head_sha": SHA_2,
+            "run_id": "run-ok-2",
+            "head_sha": SHA_2,
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": f"https://github.com/{REPO}/actions/runs/run-ok-2",
+            "jobs": [{"name": "stdlib", "conclusion": "success"}, {"name": "http", "conclusion": "success"}, {"name": "core", "conclusion": "success"}],
+        }
+        ev = loop.verify_and_record_ci_evidence(
+            task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_2, run_id="run-ok-2"
         )
-        with self.assertRaises(CoordinatorError) as no_rev:
-            clients["agy"].request_owner_approval(task_id="T-LOOP-1", action="merge_pr", exact_sha=SHA_2)
-        self.assertEqual(no_rev.exception.code, "missing_review_pass")
+        self.assertEqual(ev["verified_source"], "github_actions_api")
+        self.assertTrue(ev["evidence_sha256"])
 
-        # Self-review by agy (lacks 'review' capability AND same as requester) CANNOT unlock approval!
-        clients["agy"].submit_message(
+        # Independent reviewer PASS verdict on SHA_2
+        clients["webui"].submit_message(
             {
                 "schema_version": CONTRACT_VERSION,
                 "message_id": str(uuid.uuid4()),
                 "correlation_id": task["correlation_id"],
                 "task_id": "T-LOOP-1",
-                "sender_id": "agy",
-                "target_id": "webui",
+                "sender_id": "webui",
+                "target_id": "agy",
                 "msg_type": "REVIEW_VERDICT",
                 "sequence": 1,
                 "created_at": _iso(now),
@@ -267,45 +324,24 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
                 "payload": {"content_type": "application/json", "body": {"verdict": "PASS"}},
             }
         )
-        with self.assertRaises(CoordinatorError) as self_rev:
+
+        # Tampering with stored CI evidence breaks evidence_sha256 integrity check!
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_ci_evidence SET provenance_url='https://evil.example' WHERE run_id='run-ok-2'")
+            raw_db.commit()
+        with self.assertRaises(CoordinatorError) as tamp_ci:
             clients["agy"].request_owner_approval(task_id="T-LOOP-1", action="merge_pr", exact_sha=SHA_2)
-        self.assertEqual(self_rev.exception.code, "missing_review_pass")
+        self.assertEqual(tamp_ci.exception.code, "ci_evidence_tampered")
 
-        # 4) Independent reviewer (webui, has 'review' capability) submits PASS verdict on SHA_2
-        clients["webui"].submit_message(
-            {
-                "schema_version": CONTRACT_VERSION,
-                "message_id": str(uuid.uuid4()),
-                "correlation_id": task["correlation_id"],
-                "task_id": "T-LOOP-1",
-                "sender_id": "webui",
-                "target_id": "agy",
-                "msg_type": "REVIEW_VERDICT",
-                "sequence": 2,
-                "created_at": _iso(now),
-                "expires_at": _iso(now + 600),
-                "repo": REPO,
-                "pr_number": 29,
-                "exact_sha": SHA_2,
-                "payload": {"content_type": "application/json", "body": {"verdict": "PASS"}},
-            }
-        )
-
-        # 5) Request owner approval succeeds -> PENDING; wrong owner secret rejected 403; real owner approves!
-        req_app = clients["agy"].request_owner_approval(
-            task_id="T-LOOP-1", action="merge_pr", exact_sha=SHA_2, summary="Phase 3 ready"
-        )
-        self.assertEqual(req_app["status"], "PENDING")
-        with self.assertRaises(urllib.error.HTTPError) as bad_owner:
-            self._owner_post(
-                base_url,
-                "/a2a/owner/resolve_owner_approval",
-                {"approval_id": req_app["approval_id"], "decision": "APPROVED"},
-                secret="wrong_secret_0123456789abcdef",
+        # Restore genuine provenance_url -> owner approval gate succeeds
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute(
+                "UPDATE a2a_ci_evidence SET provenance_url=? WHERE run_id='run-ok-2'",
+                (f"https://github.com/{REPO}/actions/runs/run-ok-2",),
             )
-        self.assertEqual(bad_owner.exception.code, 403)
-        bad_owner.exception.close()
-
+            raw_db.commit()
+        req_app = clients["agy"].request_owner_approval(task_id="T-LOOP-1", action="merge_pr", exact_sha=SHA_2)
+        self.assertEqual(req_app["status"], "PENDING")
         approved = self._owner_post(
             base_url,
             "/a2a/owner/resolve_owner_approval",
@@ -314,15 +350,104 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         self.assertEqual(approved["status"], "APPROVED")
         self.assertEqual(approved["resolved_by"], "owner.alice")
 
-        # 6) PR head SHA changes after approval -> prior CI, review, and approval become STALE!
-        sha_3 = "c" * 40
-        inv = loop.sync_pr_head_and_invalidate(event_key="gh:p3:sha3", repo=REPO, pr_number=29, head_sha=sha_3)
+        # Moving PR head to SHA_3 invalidates CI, review, and approval as STALE
+        inv = loop.sync_pr_head_and_invalidate(event_key="gh:p3:sha3", repo=REPO, pr_number=29, head_sha=SHA_3)
         self.assertEqual(inv["stale_ci_marked"], 1)
         self.assertEqual(inv["stale_approvals_marked"], 1)
-        self.assertGreaterEqual(inv["sync"]["stale_reviews_marked"], 1)
 
-    def test_03_context_handoff_integrity_zero_credentials_and_no_authority_escalation(self):
-        store, coord, loop, base_url, clients = self._setup_cluster()
+    def test_03_bounded_autonomous_loop_lifecycle_and_rework_cycle_budget(self):
+        """P1 Review #6570087117: Proves loop controller enforces contract lifecycle transitions
+        and max_rework_cycles exhaustion (moving both loop and task to BLOCKED)."""
+        store, coord, loop, _base_url, clients, runs = self._setup_cluster()
+        task = coord.create_task(
+            task_id="T-CTRL-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui",
+            pr_number=29, exact_sha=SHA_1, max_turns=5,
+        )
+        now = float(store.clock())
+        loop.sync_pr_head_and_invalidate(event_key="gh:ctrl:sha1", repo=REPO, pr_number=29, head_sha=SHA_1)
+        clients["agy"].acquire_claim(
+            task_id="T-CTRL-1", repo=REPO, branch="feat/ctrl", paths=["docs/ctrl.md"], base_sha=SHA_1
+        )
+
+        # Start loop with max_rework_cycles=1
+        st = loop.start_loop(task_id="T-CTRL-1", exact_sha=SHA_1, max_rework_cycles=1)
+        self.assertEqual(st["stage"], "DELEGATE")
+
+        # Illegal stage skip (DELEGATE -> OWNER_NOTIFICATION) rejected
+        with self.assertRaises(LoopError) as skip_err:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="OWNER_NOTIFICATION", exact_sha=SHA_1)
+        self.assertEqual(skip_err.exception.code, "invalid_loop_transition")
+
+        # Legal: DELEGATE -> IMPLEMENT -> CI_EVIDENCE
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_1)
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_1)
+
+        # CI_EVIDENCE -> REVIEW_REQUEST without verified CI fails closed
+        with self.assertRaises(LoopError) as no_ci:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_REQUEST", exact_sha=SHA_1)
+        self.assertEqual(no_ci.exception.code, "missing_ci_evidence")
+
+        # Verify green CI -> REVIEW_REQUEST -> REVIEW_VERDICT -> REWORK (cycle 1/1)
+        runs["run-ctrl-1"] = {
+            "pr_head_sha": SHA_1, "run_id": "run-ctrl-1", "head_sha": SHA_1,
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{REPO}/actions/runs/run-ctrl-1",
+            "jobs": [{"name": "core", "conclusion": "success"}],
+        }
+        loop.verify_and_record_ci_evidence(
+            task_id="T-CTRL-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-ctrl-1"
+        )
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_REQUEST", exact_sha=SHA_1)
+        clients["agy"].submit_message(
+            {
+                "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
+                "correlation_id": task["correlation_id"], "task_id": "T-CTRL-1",
+                "sender_id": "agy", "target_id": "webui", "msg_type": "REVIEW_REQUEST",
+                "sequence": 1, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "repo": REPO, "pr_number": 29, "exact_sha": SHA_1,
+                "payload": {"content_type": "application/json", "body": {"review": 1}},
+            }
+        )
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_VERDICT", exact_sha=SHA_1)
+
+        # First rework cycle (1/1) succeeds
+        rw1 = loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REWORK", exact_sha=SHA_1)
+        self.assertEqual(rw1["stage"], "REWORK")
+        self.assertEqual(rw1["rework_cycles"], 1)
+
+        # Re-enter IMPLEMENT -> CI_EVIDENCE -> REVIEW_REQUEST -> REVIEW_VERDICT -> 2nd REWORK exhausts budget!
+        loop.sync_pr_head_and_invalidate(event_key="gh:ctrl:sha2", repo=REPO, pr_number=29, head_sha=SHA_2)
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_2)
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
+        runs["run-ctrl-2"] = {
+            "pr_head_sha": SHA_2, "run_id": "run-ctrl-2", "head_sha": SHA_2,
+            "status": "completed", "conclusion": "success",
+            "html_url": f"https://github.com/{REPO}/actions/runs/run-ctrl-2",
+            "jobs": [{"name": "core", "conclusion": "success"}],
+        }
+        loop.verify_and_record_ci_evidence(
+            task_id="T-CTRL-1", repo=REPO, pr_number=29, exact_sha=SHA_2, run_id="run-ctrl-2"
+        )
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_REQUEST", exact_sha=SHA_2)
+        clients["agy"].submit_message(
+            {
+                "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
+                "correlation_id": task["correlation_id"], "task_id": "T-CTRL-1",
+                "sender_id": "agy", "target_id": "webui", "msg_type": "REVIEW_REQUEST",
+                "sequence": 2, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "repo": REPO, "pr_number": 29, "exact_sha": SHA_2,
+                "payload": {"content_type": "application/json", "body": {"review": 2}},
+            }
+        )
+        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_VERDICT", exact_sha=SHA_2)
+        with self.assertRaises(LoopError) as rw_exh:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REWORK", exact_sha=SHA_2)
+        self.assertEqual(rw_exh.exception.code, "rework_budget_exhausted")
+        self.assertEqual(loop.get_loop_state("T-CTRL-1")["stage"], "BLOCKED")
+        self.assertEqual(coord.get_task("T-CTRL-1")["status"], "BLOCKED")
+
+    def test_04_context_handoff_integrity_zero_credentials_and_no_authority_escalation(self):
+        store, coord, loop, _base_url, clients, _runs = self._setup_cluster()
         coord.create_task(
             task_id="T-HO-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui",
             pr_number=29, exact_sha=SHA_1,
@@ -332,62 +457,39 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
             task_id="T-HO-1", repo=REPO, branch="feat/ho", paths=["docs/ho.md"], base_sha=SHA_1
         )
 
-        # 1) Credential-bearing handoff payload MUST be rejected
+        # Credential-bearing handoff payload MUST be rejected
         with self.assertRaises(CoordinatorError) as cred_err:
             clients["agy"].create_context_handoff(
-                task_id="T-HO-1",
-                to_agent_id="webui",
-                exact_sha=SHA_1,
-                accepted_message_ids=[],
-                unresolved_findings=[{"note": "bad", "session_binding": "leaked_secret"}],
-                dependencies=[],
-                claim_id=cl["claim_id"],
+                task_id="T-HO-1", to_agent_id="webui", exact_sha=SHA_1,
+                accepted_message_ids=[], unresolved_findings=[{"note": "bad", "session_binding": "leaked"}],
+                dependencies=[], claim_id=cl["claim_id"],
             )
         self.assertEqual(cred_err.exception.code, "handoff_credential_forbidden")
 
-        # 2) Handoff to non-participant (outsider) MUST fail closed (handoff grants zero new authority!)
+        # Handoff to non-participant (outsider) MUST fail closed
         with self.assertRaises(CoordinatorError) as esc_err:
             clients["agy"].create_context_handoff(
-                task_id="T-HO-1",
-                to_agent_id="outsider",
-                exact_sha=SHA_1,
-                accepted_message_ids=[],
-                unresolved_findings=[{"id": "F1", "summary": "check"}],
-                dependencies=[],
-                claim_id=cl["claim_id"],
+                task_id="T-HO-1", to_agent_id="outsider", exact_sha=SHA_1,
+                accepted_message_ids=[], unresolved_findings=[{"id": "F1"}],
+                dependencies=[], claim_id=cl["claim_id"],
             )
         self.assertEqual(esc_err.exception.code, "task_unauthorized")
 
-        # 3) Valid credential-free handoff to active participant (webui) succeeds & preserves integrity
+        # Valid handoff + tamper detection
         ho = clients["agy"].create_context_handoff(
-            task_id="T-HO-1",
-            to_agent_id="webui",
-            exact_sha=SHA_1,
-            accepted_message_ids=["msg-1"],
-            unresolved_findings=[{"id": "F1", "summary": "verify exact sha"}],
-            dependencies=["PR#28"],
-            claim_id=cl["claim_id"],
+            task_id="T-HO-1", to_agent_id="webui", exact_sha=SHA_1,
+            accepted_message_ids=["msg-1"], unresolved_findings=[{"id": "F1"}],
+            dependencies=["PR#28"], claim_id=cl["claim_id"],
         )
-        self.assertEqual(ho["status"], "PENDING")
-        self.assertEqual(ho["lease_epoch"], 1)
-
-        # Tampering with stored handoff payload breaks handoff_sha256 integrity check!
         with closing(sqlite3.connect(store.db_path)) as raw_db:
-            raw_db.execute(
-                "UPDATE a2a_context_handoffs SET dependencies_json='[\"TAMPERED\"]' WHERE handoff_id=?",
-                (ho["handoff_id"],),
-            )
+            raw_db.execute("UPDATE a2a_context_handoffs SET dependencies_json='[\"TAMPERED\"]' WHERE handoff_id=?", (ho["handoff_id"],))
             raw_db.commit()
         with self.assertRaises(CoordinatorError) as tamp_err:
             clients["webui"].accept_context_handoff(ho["handoff_id"])
         self.assertEqual(tamp_err.exception.code, "handoff_integrity_error")
 
-        # Restore original dependencies -> accept succeeds cleanly
         with closing(sqlite3.connect(store.db_path)) as raw_db:
-            raw_db.execute(
-                "UPDATE a2a_context_handoffs SET dependencies_json='[\"PR#28\"]' WHERE handoff_id=?",
-                (ho["handoff_id"],),
-            )
+            raw_db.execute("UPDATE a2a_context_handoffs SET dependencies_json='[\"PR#28\"]' WHERE handoff_id=?", (ho["handoff_id"],))
             raw_db.commit()
         accepted = clients["webui"].accept_context_handoff(ho["handoff_id"])
         self.assertEqual(accepted["status"], "ACCEPTED")

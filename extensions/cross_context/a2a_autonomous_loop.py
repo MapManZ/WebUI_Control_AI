@@ -2,31 +2,34 @@
 
 Implements Section 10 & Section 12 (Phase 3) of `docs/architecture/A2A_COORDINATOR_CONTRACT.md`
 on top of the single `TaskStore` SQLite DB and Phase 1/2 trust boundaries:
-- Capability-based routing (`propose_route`): selects eligible `ACTIVE` agents by required
-  capabilities, lowest active workload, and conflict-free branch/path scope. Routing is
-  strictly a PROPOSAL (`a2a_route_proposals`) until atomically claimed via
-  `claim_route_proposal()` inside a single `BEGIN IMMEDIATE` transaction.
-- Permitted bounded autonomous loop (`DELEGATE -> IMPLEMENT -> CI_EVIDENCE -> REVIEW_REQUEST
-  -> REVIEW_VERDICT -> REWORK (bounded) -> OWNER_NOTIFICATION`):
-  * Exact-SHA binding at every step; PR head SHA movement invalidates prior CI evidence,
-    reviews, context handoffs, and pending/approved owner approvals as `STALE`.
-  * Fail-closed stop on CI failure, missing evidence, claim conflict, stale lease,
-    revoked agent, exhausted turn/rework budget, or Project Owner stop control.
+- Capability-based routing (`propose_route` + atomic `claim_route_proposal`):
+  * Selects eligible `ACTIVE` agents by required capabilities, lowest active workload,
+    and conflict-free branch/path scope.
+  * Proposals are invalidated as `STALE` when PR head SHA moves, and `claim_route_proposal()`
+    verifies `base_sha == authoritative PR head` inside a single `BEGIN IMMEDIATE` transaction.
+- Authoritative GitHub Actions CI Evidence (`verify_and_record_ci_evidence`):
+  * Never accepts raw caller-supplied `conclusion` strings; fetches and verifies
+    completed workflow run + per-job conclusions against an authenticated GitHub Actions
+    API verifier (`gh api` default or injected authenticated verifier), storing tamper-evident
+    `evidence_sha256` and `provenance_url` (`verified_source='github_actions_api'`).
+- Bounded Autonomous Loop Controller (`start_loop` + `advance_loop_stage`):
+  * Enforces the exact contract lifecycle:
+    `DELEGATE -> IMPLEMENT -> CI_EVIDENCE -> REVIEW_REQUEST -> REVIEW_VERDICT -> REWORK (bounded) -> OWNER_NOTIFICATION`
+  * Enforces `max_rework_cycles` (default `DEFAULT_MAX_REWORK_CYCLES`), moving both loop and
+    task to `BLOCKED` (`rework_budget_exhausted`) on exhaustion.
 - Data-preserving automatic context handoff (`create_context_handoff` / `accept_context_handoff`):
-  * Carries ONLY `task_id`, `exact_sha`, `accepted_message_ids`, `unresolved_findings`,
-    `dependencies`, `claim_id`, `lease_epoch`, and tamper-evident `handoff_sha256`.
-  * Rejects credential-bearing fields (never carries secrets or grants new authority).
+  * Tamper-evident `handoff_sha256`, rejects credential-bearing keys, grants zero new authority.
 - Project Owner Protected-Action Approval Gate (`request_owner_approval` / `resolve_owner_approval`):
-  * Protected actions (`merge_pr`, `deploy`, `production_activation`) require green CI
-    evidence + `PASS` review verdict on the exact current PR head SHA + cryptographically
-    verified Project Owner `owner_grant`.
-  * Zero auto-merge, auto-deploy, or production execution path is introduced.
+  * Protected actions (`merge_pr`, `deploy`, `production_activation`) require synced exact
+    PR head SHA + verified green `github_actions_api` CI evidence + independent `review`-capable
+    `PASS` verdict + cryptographically verified Project Owner `owner_grant`.
 """
 from __future__ import annotations
 
 import json
 import re
-from typing import Any
+import subprocess
+from typing import Any, Callable
 import uuid
 
 from a2a_coordinator import (
@@ -48,6 +51,28 @@ from a2a_coordinator import (
 PROTECTED_ACTIONS = frozenset({"merge_pr", "deploy", "production_activation"})
 DEFAULT_PROPOSAL_TTL_SECONDS = 300
 DEFAULT_MAX_REWORK_CYCLES = 2
+LOOP_STAGES = frozenset(
+    {
+        "DELEGATE",
+        "IMPLEMENT",
+        "CI_EVIDENCE",
+        "REVIEW_REQUEST",
+        "REVIEW_VERDICT",
+        "REWORK",
+        "OWNER_NOTIFICATION",
+        "BLOCKED",
+    }
+)
+ALLOWED_LOOP_TRANSITIONS: dict[str, frozenset[str]] = {
+    "DELEGATE": frozenset({"IMPLEMENT"}),
+    "IMPLEMENT": frozenset({"CI_EVIDENCE"}),
+    "CI_EVIDENCE": frozenset({"REVIEW_REQUEST"}),
+    "REVIEW_REQUEST": frozenset({"REVIEW_VERDICT"}),
+    "REVIEW_VERDICT": frozenset({"REWORK", "OWNER_NOTIFICATION"}),
+    "REWORK": frozenset({"IMPLEMENT"}),
+    "OWNER_NOTIFICATION": frozenset(),
+    "BLOCKED": frozenset(),
+}
 _FORBIDDEN_CREDENTIAL_KEY_RE = re.compile(
     r"(token|secret|password|passwd|cookie|session_binding|owner_grant|api_key|authorization|private_key|credential)",
     re.IGNORECASE,
@@ -56,6 +81,59 @@ _FORBIDDEN_CREDENTIAL_KEY_RE = re.compile(
 
 class LoopError(CoordinatorError):
     """Fail-closed error raised by Phase 3 Autonomous Routing / Loop / Handoff / Approval Gate."""
+
+
+def default_github_actions_verifier(repo: str, pr_number: int, run_id: str) -> dict[str, Any]:
+    """Fetch authoritative PR head SHA, Actions run status, and job conclusions via `gh api`."""
+    if not _REPO_RE.fullmatch(repo) or type(pr_number) is not int or pr_number < 1:
+        raise LoopError("invalid_input", "Invalid repo or pr_number for GitHub API verification")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{1,20}", run_id):
+        raise LoopError("invalid_input", "run_id must be a numeric GitHub Actions run ID")
+    try:
+        pr_raw = subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/pulls/{pr_number}"], text=True, timeout=15
+        )
+        run_raw = subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/actions/runs/{run_id}"], text=True, timeout=15
+        )
+        jobs_raw = subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/jobs"], text=True, timeout=15
+        )
+    except Exception as exc:
+        raise LoopError("github_api_unavailable", f"Failed to verify CI run via GitHub API: {type(exc).__name__}") from None
+    pr_obj = json.loads(pr_raw)
+    run_obj = json.loads(run_raw)
+    jobs_obj = json.loads(jobs_raw)
+    return {
+        "pr_head_sha": str((pr_obj.get("head") or {}).get("sha") or ""),
+        "run_id": str(run_obj.get("id") or ""),
+        "head_sha": str(run_obj.get("head_sha") or ""),
+        "status": str(run_obj.get("status") or ""),
+        "conclusion": str(run_obj.get("conclusion") or ""),
+        "html_url": str(run_obj.get("html_url") or ""),
+        "jobs": [
+            {"name": str(j.get("name") or ""), "conclusion": str(j.get("conclusion") or "")}
+            for j in (jobs_obj.get("jobs") or [])
+        ],
+    }
+
+
+def _compute_ci_evidence_digest(
+    *, repo: str, pr_number: int, exact_sha: str, run_id: str, conclusion: str, provenance_url: str
+) -> str:
+    return _sha256_text(
+        _canonical_json(
+            {
+                "repo": repo,
+                "pr_number": pr_number,
+                "exact_sha": exact_sha,
+                "run_id": run_id,
+                "conclusion": conclusion,
+                "provenance_url": provenance_url,
+                "verified_source": "github_actions_api",
+            }
+        )
+    )
 
 
 def _assert_no_credential_fields(obj: Any, path: str = "root") -> None:
@@ -106,15 +184,18 @@ def _compute_handoff_digest(
 
 
 class A2AAutonomousLoop:
-    """Phase 3 Autonomous Multi-Agent Router, Bounded Loop, Handoff & Approval Gate.
+    """Phase 3 Autonomous Multi-Agent Router, Bounded Loop, Handoff & Approval Gate."""
 
-    Shares the single `TaskStore` SQLite DB via `coordinator.store`.
-    """
-
-    def __init__(self, coordinator: A2ACoordinator):
+    def __init__(
+        self,
+        coordinator: A2ACoordinator,
+        *,
+        github_ci_verifier: Callable[[str, int, str], dict[str, Any]] | None = None,
+    ):
         self.coordinator = coordinator
         self.store = coordinator.store
         self.clock = coordinator.clock
+        self._github_ci_verifier = github_ci_verifier or default_github_actions_verifier
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -130,7 +211,7 @@ class A2AAutonomousLoop:
                     branch TEXT NOT NULL,
                     paths_json TEXT NOT NULL,
                     base_sha TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK (status IN ('PROPOSED','CLAIMED','EXPIRED','CANCELLED')),
+                    status TEXT NOT NULL CHECK (status IN ('PROPOSED','CLAIMED','EXPIRED','CANCELLED','STALE')),
                     proposed_by TEXT NOT NULL,
                     claim_id TEXT,
                     created_at REAL NOT NULL,
@@ -145,9 +226,25 @@ class A2AAutonomousLoop:
                     exact_sha TEXT NOT NULL,
                     run_id TEXT NOT NULL,
                     conclusion TEXT NOT NULL,
+                    verified_source TEXT NOT NULL DEFAULT 'github_actions_api',
+                    provenance_url TEXT NOT NULL DEFAULT '',
+                    evidence_sha256 TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL CHECK (status IN ('VALID','STALE')),
                     observed_at REAL NOT NULL,
                     UNIQUE(repo, pr_number, exact_sha, run_id)
+                );
+                CREATE TABLE IF NOT EXISTS a2a_loop_runs(
+                    task_id TEXT PRIMARY KEY REFERENCES a2a_tasks(task_id),
+                    stage TEXT NOT NULL CHECK (
+                        stage IN (
+                            'DELEGATE','IMPLEMENT','CI_EVIDENCE','REVIEW_REQUEST',
+                            'REVIEW_VERDICT','REWORK','OWNER_NOTIFICATION','BLOCKED'
+                        )
+                    ),
+                    rework_cycles INTEGER NOT NULL DEFAULT 0,
+                    max_rework_cycles INTEGER NOT NULL DEFAULT 2,
+                    current_sha TEXT,
+                    updated_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS a2a_context_handoffs(
                     handoff_id TEXT PRIMARY KEY,
@@ -227,8 +324,14 @@ class A2AAutonomousLoop:
                 raise LoopError("owner_stopped", f"Task {task_id} is stopped by Project Owner")
             if task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
                 raise LoopError("task_unavailable", f"Task {task_id} is terminal or expired")
+            if task["pr_number"] is not None:
+                gh_head = db.execute(
+                    "SELECT head_sha FROM a2a_github_pr_heads WHERE repo=? AND pr_number=?",
+                    (task["repo"], task["pr_number"]),
+                ).fetchone()
+                if gh_head is not None and gh_head["head_sha"] != base_sha:
+                    raise LoopError("stale_sha", f"Proposal base_sha {base_sha} != current PR head {gh_head['head_sha']}")
 
-            # Fail closed if requested branch/paths already conflict with an active claim on another task
             active_claims = db.execute(
                 "SELECT * FROM a2a_claims WHERE repo=? AND status='ACTIVE' AND expires_at > ?",
                 (repo, now),
@@ -246,7 +349,6 @@ class A2AAutonomousLoop:
                                 f"Path {p_new!r} overlaps active claim {p_old!r} held by {cl['agent_id']!r}",
                             )
 
-            # Find ACTIVE agents with all required capabilities, ranked by lowest active workload
             agents = db.execute(
                 "SELECT agent_id, capabilities_json FROM a2a_agents WHERE status='ACTIVE' ORDER BY agent_id ASC"
             ).fetchall()
@@ -314,10 +416,11 @@ class A2AAutonomousLoop:
         sender_attestation: str,
         lease_seconds: int = DEFAULT_CLAIM_LEASE_SECONDS,
     ) -> dict[str, Any]:
-        """Atomically claim a PROPOSED route, acquire branch/path claim, and assign the task."""
+        """Atomically claim a PROPOSED route after verifying exact PR head SHA & conflict-free scope."""
         now = float(self.clock())
         deferred_err: LoopError | None = None
         result_dict: dict[str, Any] | None = None
+
         with self.store._write() as db:
             self.coordinator._assert_not_globally_stopped(db)
             verified_agent_id, _transport_id = self.coordinator._verify_transport_sender(db, sender_attestation)
@@ -329,86 +432,98 @@ class A2AAutonomousLoop:
             if float(prop["expires_at"]) <= now:
                 db.execute("UPDATE a2a_route_proposals SET status='EXPIRED' WHERE proposal_id=?", (proposal_id,))
                 deferred_err = LoopError("proposal_expired", f"Route proposal {proposal_id} has expired")
+            elif prop["proposed_agent_id"] != verified_agent_id:
+                raise LoopError(
+                    "proposal_agent_mismatch",
+                    f"Proposal {proposal_id} is for {prop['proposed_agent_id']!r}, not {verified_agent_id!r}",
+                )
             else:
-                if prop["proposed_agent_id"] != verified_agent_id:
-                    raise LoopError(
-                        "proposal_agent_mismatch",
-                        f"Proposal {proposal_id} is for {prop['proposed_agent_id']!r}, not {verified_agent_id!r}",
-                    )
-
                 task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (prop["task_id"],)).fetchone()
                 if task is None or task["stopped"] or task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
                     raise LoopError("task_unavailable", f"Task {prop['task_id']} cannot be claimed")
 
-                # Re-verify branch/path conflict atomically inside the same BEGIN IMMEDIATE transaction
-                norm_paths = json.loads(prop["paths_json"])
-                active_claims = db.execute(
-                    "SELECT * FROM a2a_claims WHERE repo=? AND status='ACTIVE' AND expires_at > ?",
-                    (prop["repo"], now),
-                ).fetchall()
-                for other in active_claims:
-                    if other["agent_id"] == verified_agent_id and other["task_id"] == prop["task_id"]:
-                        continue
-                    if other["branch"] == prop["branch"]:
-                        raise LoopError("claim_conflict", f"Branch {prop['branch']!r} already claimed by {other['agent_id']!r}")
-                    for p_new in norm_paths:
-                        for p_old in json.loads(other["paths_json"]):
-                            if paths_overlap(p_new, p_old):
-                                raise LoopError("claim_conflict", f"Path {p_new!r} overlaps {p_old!r}")
+                # P1 Review #6570087117: Verify base_sha still matches authoritative PR head before claim
+                if task["pr_number"] is not None:
+                    gh_head = db.execute(
+                        "SELECT head_sha FROM a2a_github_pr_heads WHERE repo=? AND pr_number=?",
+                        (task["repo"], task["pr_number"]),
+                    ).fetchone()
+                    if gh_head is not None and gh_head["head_sha"] != prop["base_sha"]:
+                        db.execute("UPDATE a2a_route_proposals SET status='STALE' WHERE proposal_id=?", (proposal_id,))
+                        deferred_err = LoopError(
+                            "stale_sha",
+                            f"Route proposal {proposal_id} base_sha {prop['base_sha']} is stale vs {gh_head['head_sha']}",
+                        )
 
-                claim_id = str(uuid.uuid4())
-                db.execute(
-                    """
-                    INSERT INTO a2a_claims(
-                        claim_id, task_id, agent_id, repo, branch, paths_json,
-                        base_sha, last_observed_sha, lease_epoch, acquired_at, expires_at, status
-                    ) VALUES (?,?,?,?,?,?,?,?,1,?,?,'ACTIVE')
-                    """,
-                    (
-                        claim_id,
-                        prop["task_id"],
-                        verified_agent_id,
-                        prop["repo"],
-                        prop["branch"],
-                        prop["paths_json"],
-                        prop["base_sha"],
-                        prop["base_sha"],
-                        now,
-                        now + lease_seconds,
-                    ),
-                )
-                db.execute(
-                    """
-                    INSERT INTO a2a_task_participants(
-                        task_id, agent_id, role, status, added_by, added_at, updated_at
-                    ) VALUES (?,?,'ASSIGNEE','ACTIVE',?,?,?)
-                    ON CONFLICT(task_id, agent_id) DO UPDATE SET
-                        status='ACTIVE',
-                        updated_at=excluded.updated_at
-                    """,
-                    (prop["task_id"], verified_agent_id, prop["proposed_by"], now, now),
-                )
-                db.execute(
-                    "UPDATE a2a_tasks SET assignee_agent_id=?, status='CLAIMED', updated_at=? WHERE task_id=?",
-                    (verified_agent_id, now, prop["task_id"]),
-                )
-                db.execute(
-                    "UPDATE a2a_route_proposals SET status='CLAIMED', claim_id=?, claimed_at=? WHERE proposal_id=?",
-                    (claim_id, now, proposal_id),
-                )
-                self.coordinator._audit(
-                    db,
-                    event_type="route_claimed",
-                    actor_id=verified_agent_id,
-                    task_id=prop["task_id"],
-                    correlation_id=task["correlation_id"],
-                    prior_state=task["status"],
-                    resulting_state="CLAIMED",
-                    exact_sha=prop["base_sha"],
-                    reason_code=f"proposal={proposal_id};claim={claim_id}",
-                )
-                updated = db.execute("SELECT * FROM a2a_route_proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
-                result_dict = self._proposal_dict(updated)
+                if deferred_err is None:
+                    norm_paths = json.loads(prop["paths_json"])
+                    active_claims = db.execute(
+                        "SELECT * FROM a2a_claims WHERE repo=? AND status='ACTIVE' AND expires_at > ?",
+                        (prop["repo"], now),
+                    ).fetchall()
+                    for other in active_claims:
+                        if other["agent_id"] == verified_agent_id and other["task_id"] == prop["task_id"]:
+                            continue
+                        if other["branch"] == prop["branch"]:
+                            raise LoopError("claim_conflict", f"Branch {prop['branch']!r} already claimed by {other['agent_id']!r}")
+                        for p_new in norm_paths:
+                            for p_old in json.loads(other["paths_json"]):
+                                if paths_overlap(p_new, p_old):
+                                    raise LoopError("claim_conflict", f"Path {p_new!r} overlaps {p_old!r}")
+
+                    claim_id = str(uuid.uuid4())
+                    db.execute(
+                        """
+                        INSERT INTO a2a_claims(
+                            claim_id, task_id, agent_id, repo, branch, paths_json,
+                            base_sha, last_observed_sha, lease_epoch, acquired_at, expires_at, status
+                        ) VALUES (?,?,?,?,?,?,?,?,1,?,?,'ACTIVE')
+                        """,
+                        (
+                            claim_id,
+                            prop["task_id"],
+                            verified_agent_id,
+                            prop["repo"],
+                            prop["branch"],
+                            prop["paths_json"],
+                            prop["base_sha"],
+                            prop["base_sha"],
+                            now,
+                            now + lease_seconds,
+                        ),
+                    )
+                    db.execute(
+                        """
+                        INSERT INTO a2a_task_participants(
+                            task_id, agent_id, role, status, added_by, added_at, updated_at
+                        ) VALUES (?,?,'ASSIGNEE','ACTIVE',?,?,?)
+                        ON CONFLICT(task_id, agent_id) DO UPDATE SET
+                            status='ACTIVE',
+                            updated_at=excluded.updated_at
+                        """,
+                        (prop["task_id"], verified_agent_id, prop["proposed_by"], now, now),
+                    )
+                    db.execute(
+                        "UPDATE a2a_tasks SET assignee_agent_id=?, status='CLAIMED', updated_at=? WHERE task_id=?",
+                        (verified_agent_id, now, prop["task_id"]),
+                    )
+                    db.execute(
+                        "UPDATE a2a_route_proposals SET status='CLAIMED', claim_id=?, claimed_at=? WHERE proposal_id=?",
+                        (claim_id, now, proposal_id),
+                    )
+                    self.coordinator._audit(
+                        db,
+                        event_type="route_claimed",
+                        actor_id=verified_agent_id,
+                        task_id=prop["task_id"],
+                        correlation_id=task["correlation_id"],
+                        prior_state=task["status"],
+                        resulting_state="CLAIMED",
+                        exact_sha=prop["base_sha"],
+                        reason_code=f"proposal={proposal_id};claim={claim_id}",
+                    )
+                    updated = db.execute("SELECT * FROM a2a_route_proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
+                    result_dict = self._proposal_dict(updated)
         if deferred_err is not None:
             raise deferred_err
         assert result_dict is not None
@@ -432,7 +547,7 @@ class A2AAutonomousLoop:
         }
 
     # ------------------------------------------------------------------
-    # 2. Authoritative CI Evidence & Exact-SHA Stale Invalidation
+    # 2. Authoritative GitHub Actions CI Evidence & Exact-SHA Invalidation
     # ------------------------------------------------------------------
 
     def sync_pr_head_and_invalidate(
@@ -445,7 +560,7 @@ class A2AAutonomousLoop:
         ci_conclusion: str | None = None,
         changed_paths: list[str] = (),
     ) -> dict[str, Any]:
-        """Sync authoritative GitHub PR head SHA and invalidate stale CI/handoffs/approvals."""
+        """Sync authoritative GitHub PR head SHA and invalidate stale CI/proposals/handoffs/approvals."""
         sync_res = self.coordinator.record_github_snapshot(
             event_key=event_key,
             repo=repo,
@@ -465,6 +580,14 @@ class A2AAutonomousLoop:
                 "UPDATE a2a_owner_approvals SET status='STALE' WHERE repo=? AND pr_number=? AND exact_sha != ? AND status IN ('PENDING','APPROVED')",
                 (repo, pr_number, head_sha),
             ).rowcount
+            stale_proposals = db.execute(
+                """
+                UPDATE a2a_route_proposals SET status='STALE'
+                WHERE base_sha != ? AND status='PROPOSED'
+                  AND task_id IN (SELECT task_id FROM a2a_tasks WHERE repo=? AND pr_number=?)
+                """,
+                (head_sha, repo, pr_number),
+            ).rowcount
             stale_handoffs = db.execute(
                 """
                 UPDATE a2a_context_handoffs SET status='STALE', updated_at=?
@@ -477,10 +600,11 @@ class A2AAutonomousLoop:
             "sync": sync_res,
             "stale_ci_marked": stale_ci,
             "stale_approvals_marked": stale_approvals,
+            "stale_proposals_marked": stale_proposals,
             "stale_handoffs_marked": stale_handoffs,
         }
 
-    def record_ci_evidence(
+    def verify_and_record_ci_evidence(
         self,
         *,
         task_id: str,
@@ -488,16 +612,51 @@ class A2AAutonomousLoop:
         pr_number: int,
         exact_sha: str,
         run_id: str,
-        conclusion: str,
     ) -> dict[str, Any]:
-        """Record authoritative GitHub Actions CI evidence bound to exact PR head SHA.
+        """Verify CI run & per-job conclusions via authenticated GitHub Actions API before recording.
 
-        Fails closed (transitions task to BLOCKED) if CI failed or PR head SHA is missing/stale.
+        P1 Review #6570087117: NEVER accepts caller-supplied `conclusion` strings; queries the
+        configured authenticated GitHub Actions verifier (`gh api` by default), verifies
+        `run.head_sha == pr_head_sha == exact_sha`, `status == 'completed'`, and all jobs
+        `conclusion == 'success'`, and stores tamper-evident `evidence_sha256`.
         """
         if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
             raise LoopError("invalid_sha", "exact_sha must be 40-char lowercase hex")
         if not isinstance(run_id, str) or not run_id.strip():
             raise LoopError("invalid_input", "run_id must be non-empty")
+
+        # Authoritative external verification (never caller-supplied conclusion!)
+        verified = self._github_ci_verifier(repo, pr_number, run_id)
+        if not isinstance(verified, dict):
+            raise LoopError("invalid_github_evidence", "GitHub CI verifier returned invalid payload")
+        api_pr_sha = str(verified.get("pr_head_sha") or "")
+        api_run_sha = str(verified.get("head_sha") or "")
+        api_status = str(verified.get("status") or "").lower()
+        api_conclusion = str(verified.get("conclusion") or "").lower()
+        provenance_url = str(verified.get("html_url") or f"https://github.com/{repo}/actions/runs/{run_id}")
+        jobs = verified.get("jobs") or []
+        if api_pr_sha != exact_sha or api_run_sha != exact_sha:
+            raise LoopError(
+                "stale_sha",
+                f"GitHub Actions run {run_id} SHA ({api_run_sha[:12]}) / PR head ({api_pr_sha[:12]}) != {exact_sha[:12]}",
+            )
+        all_jobs_ok = (
+            api_status == "completed"
+            and api_conclusion == "success"
+            and isinstance(jobs, list)
+            and len(jobs) > 0
+            and all(isinstance(j, dict) and str(j.get("conclusion") or "").lower() == "success" for j in jobs)
+        )
+        effective_conclusion = "success" if all_jobs_ok else (api_conclusion or api_status or "failure")
+        digest = _compute_ci_evidence_digest(
+            repo=repo,
+            pr_number=pr_number,
+            exact_sha=exact_sha,
+            run_id=run_id,
+            conclusion=effective_conclusion,
+            provenance_url=provenance_url,
+        )
+
         now = float(self.clock())
         deferred_err: LoopError | None = None
         out: dict[str, Any] | None = None
@@ -523,41 +682,45 @@ class A2AAutonomousLoop:
             db.execute(
                 """
                 INSERT INTO a2a_ci_evidence(
-                    evidence_id, task_id, repo, pr_number, exact_sha, run_id, conclusion, status, observed_at
-                ) VALUES (?,?,?,?,?,?,?,'VALID',?)
+                    evidence_id, task_id, repo, pr_number, exact_sha, run_id, conclusion,
+                    verified_source, provenance_url, evidence_sha256, status, observed_at
+                ) VALUES (?,?,?,?,?,?,?,'github_actions_api',?,?,'VALID',?)
                 ON CONFLICT(repo, pr_number, exact_sha, run_id) DO UPDATE SET
                     conclusion=excluded.conclusion,
+                    provenance_url=excluded.provenance_url,
+                    evidence_sha256=excluded.evidence_sha256,
                     status='VALID',
                     observed_at=excluded.observed_at
                 """,
-                (ev_id, task_id, repo, pr_number, exact_sha, run_id, conclusion, now),
+                (ev_id, task_id, repo, pr_number, exact_sha, run_id, effective_conclusion, provenance_url, digest, now),
             )
-            if conclusion.lower() != "success":
+            if not all_jobs_ok:
+                db.execute("UPDATE a2a_tasks SET status='BLOCKED', updated_at=? WHERE task_id=?", (now, task_id))
                 db.execute(
-                    "UPDATE a2a_tasks SET status='BLOCKED', updated_at=? WHERE task_id=?",
+                    "UPDATE a2a_loop_runs SET stage='BLOCKED', updated_at=? WHERE task_id=?",
                     (now, task_id),
                 )
                 self.coordinator._audit(
                     db,
                     event_type="loop_stopped_ci_failed",
-                    actor_id="github_ci_sync",
+                    actor_id="github_actions_api",
                     task_id=task_id,
                     correlation_id=task["correlation_id"],
                     prior_state=task["status"],
                     resulting_state="BLOCKED",
                     exact_sha=exact_sha,
-                    reason_code=f"run={run_id};conclusion={conclusion}",
+                    reason_code=f"run={run_id};conclusion={effective_conclusion}",
                 )
-                deferred_err = LoopError("ci_failed", f"CI run {run_id} failed ({conclusion}); task moved to BLOCKED")
+                deferred_err = LoopError("ci_failed", f"Verified CI run {run_id} did not pass ({effective_conclusion}); task moved to BLOCKED")
             else:
                 self.coordinator._audit(
                     db,
-                    event_type="ci_evidence_recorded",
-                    actor_id="github_ci_sync",
+                    event_type="ci_evidence_verified",
+                    actor_id="github_actions_api",
                     task_id=task_id,
                     correlation_id=task["correlation_id"],
                     exact_sha=exact_sha,
-                    reason_code=f"run={run_id};conclusion=success",
+                    reason_code=f"run={run_id};jobs={len(jobs)};conclusion=success",
                 )
                 out = {
                     "evidence_id": ev_id,
@@ -567,6 +730,9 @@ class A2AAutonomousLoop:
                     "exact_sha": exact_sha,
                     "run_id": run_id,
                     "conclusion": "success",
+                    "verified_source": "github_actions_api",
+                    "provenance_url": provenance_url,
+                    "evidence_sha256": digest,
                     "status": "VALID",
                 }
         if deferred_err is not None:
@@ -575,7 +741,198 @@ class A2AAutonomousLoop:
         return out
 
     # ------------------------------------------------------------------
-    # 3. Data-Preserving Automatic Context Handoff (Zero Credentials)
+    # 3. Bounded Autonomous Loop Controller (Enforces Lifecycle & Rework Budget)
+    # ------------------------------------------------------------------
+
+    def start_loop(
+        self,
+        *,
+        task_id: str,
+        exact_sha: str,
+        max_rework_cycles: int = DEFAULT_MAX_REWORK_CYCLES,
+    ) -> dict[str, Any]:
+        """Initialize durable bounded autonomous loop state at DELEGATE."""
+        if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
+            raise LoopError("invalid_sha", "exact_sha must be 40-char lowercase hex")
+        if type(max_rework_cycles) is not int or not 0 <= max_rework_cycles <= 5:
+            raise LoopError("invalid_input", "max_rework_cycles must be 0..5")
+        now = float(self.clock())
+        with self.store._write() as db:
+            self.coordinator._assert_not_globally_stopped(db)
+            task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None or task["stopped"] or task["status"] in TERMINAL_TASK_STATES:
+                raise LoopError("task_unavailable", f"Task unavailable: {task_id}")
+            db.execute(
+                """
+                INSERT INTO a2a_loop_runs(task_id, stage, rework_cycles, max_rework_cycles, current_sha, updated_at)
+                VALUES (?,'DELEGATE',0,?,?,?)
+                ON CONFLICT(task_id) DO NOTHING
+                """,
+                (task_id, max_rework_cycles, exact_sha, now),
+            )
+            row = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
+            return dict(row)
+
+    def get_loop_state(self, task_id: str) -> dict[str, Any]:
+        with self.store._serialized_read() as db:
+            row = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
+            if row is None:
+                raise LoopError("unknown_loop", f"No autonomous loop started for task {task_id}")
+            return dict(row)
+
+    def advance_loop_stage(
+        self,
+        *,
+        task_id: str,
+        target_stage: str,
+        exact_sha: str,
+        actor_id: str = "loop_controller",
+    ) -> dict[str, Any]:
+        """Advance the bounded autonomous loop enforcing contract lifecycle, exact SHA,
+        verified CI evidence, independent review verdict, and `max_rework_cycles`."""
+        if target_stage not in LOOP_STAGES:
+            raise LoopError("invalid_loop_stage", f"Unknown loop stage: {target_stage!r}")
+        if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
+            raise LoopError("invalid_sha", "exact_sha must be 40-char lowercase hex")
+        now = float(self.clock())
+        deferred_err: LoopError | None = None
+        result_dict: dict[str, Any] | None = None
+
+        with self.store._write() as db:
+            self.coordinator._assert_not_globally_stopped(db)
+            task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None:
+                raise LoopError("unknown_task", f"Unknown task: {task_id}")
+            if task["stopped"]:
+                raise LoopError("owner_stopped", f"Task {task_id} stopped by Project Owner")
+            if task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
+                raise LoopError("task_unavailable", f"Task {task_id} is terminal or expired")
+
+            loop_row = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
+            if loop_row is None:
+                raise LoopError("unknown_loop", f"No autonomous loop started for task {task_id}")
+            cur_stage = loop_row["stage"]
+            if target_stage not in ALLOWED_LOOP_TRANSITIONS[cur_stage]:
+                raise LoopError(
+                    "invalid_loop_transition",
+                    f"Loop transition {cur_stage} -> {target_stage} is not allowed",
+                )
+
+            # Verify exact_sha against authoritative PR head if PR-bound
+            if task["pr_number"] is not None:
+                gh_head = db.execute(
+                    "SELECT head_sha FROM a2a_github_pr_heads WHERE repo=? AND pr_number=?",
+                    (task["repo"], task["pr_number"]),
+                ).fetchone()
+                if gh_head is not None and gh_head["head_sha"] != exact_sha:
+                    raise LoopError("stale_sha", f"Loop SHA {exact_sha} != authoritative PR head {gh_head['head_sha']}")
+
+            # Stage-specific preconditions
+            if target_stage == "IMPLEMENT":
+                active_claim = db.execute(
+                    "SELECT 1 FROM a2a_claims WHERE task_id=? AND status='ACTIVE' AND expires_at > ? LIMIT 1",
+                    (task_id, now),
+                ).fetchone()
+                if active_claim is None:
+                    raise LoopError("missing_active_claim", f"Task {task_id} requires an active non-expired claim to IMPLEMENT")
+            elif target_stage == "REVIEW_REQUEST":
+                ci_ok = db.execute(
+                    """
+                    SELECT 1 FROM a2a_ci_evidence
+                    WHERE task_id=? AND exact_sha=? AND status='VALID'
+                      AND verified_source='github_actions_api' AND lower(conclusion)='success'
+                    LIMIT 1
+                    """,
+                    (task_id, exact_sha),
+                ).fetchone()
+                if ci_ok is None:
+                    raise LoopError("missing_ci_evidence", f"Verified green CI evidence required before REVIEW_REQUEST for {exact_sha[:12]}")
+            elif target_stage == "REVIEW_VERDICT":
+                req_ok = db.execute(
+                    "SELECT 1 FROM a2a_messages WHERE task_id=? AND msg_type='REVIEW_REQUEST' AND exact_sha=? AND status='ACCEPTED' LIMIT 1",
+                    (task_id, exact_sha),
+                ).fetchone()
+                if req_ok is None:
+                    raise LoopError("missing_review_request", f"Accepted REVIEW_REQUEST required for {exact_sha[:12]}")
+            elif target_stage == "OWNER_NOTIFICATION":
+                verdict_ok = self._has_independent_pass_verdict(db, task_id=task_id, exact_sha=exact_sha, requester_id=task["owner_agent_id"])
+                if not verdict_ok:
+                    raise LoopError("missing_review_pass", f"Independent PASS REVIEW_VERDICT required before OWNER_NOTIFICATION")
+
+            new_rework = int(loop_row["rework_cycles"])
+            if target_stage == "REWORK":
+                new_rework += 1
+                if new_rework > int(loop_row["max_rework_cycles"]):
+                    db.execute(
+                        "UPDATE a2a_loop_runs SET stage='BLOCKED', rework_cycles=?, current_sha=?, updated_at=? WHERE task_id=?",
+                        (new_rework, exact_sha, now, task_id),
+                    )
+                    db.execute(
+                        "UPDATE a2a_tasks SET status='BLOCKED', updated_at=? WHERE task_id=?",
+                        (now, task_id),
+                    )
+                    self.coordinator._audit(
+                        db,
+                        event_type="rework_budget_exhausted",
+                        actor_id=actor_id,
+                        task_id=task_id,
+                        correlation_id=task["correlation_id"],
+                        prior_state=cur_stage,
+                        resulting_state="BLOCKED",
+                        exact_sha=exact_sha,
+                        reason_code=f"rework={new_rework}/{loop_row['max_rework_cycles']}",
+                    )
+                    deferred_err = LoopError(
+                        "rework_budget_exhausted",
+                        f"Task {task_id} exceeded max_rework_cycles={loop_row['max_rework_cycles']}; moved to BLOCKED",
+                    )
+
+            if deferred_err is None:
+                db.execute(
+                    "UPDATE a2a_loop_runs SET stage=?, rework_cycles=?, current_sha=?, updated_at=? WHERE task_id=?",
+                    (target_stage, new_rework, exact_sha, now, task_id),
+                )
+                self.coordinator._audit(
+                    db,
+                    event_type="loop_stage_advanced",
+                    actor_id=actor_id,
+                    task_id=task_id,
+                    correlation_id=task["correlation_id"],
+                    prior_state=cur_stage,
+                    resulting_state=target_stage,
+                    exact_sha=exact_sha,
+                    reason_code=f"rework={new_rework}/{loop_row['max_rework_cycles']}",
+                )
+                updated = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
+                result_dict = dict(updated)
+        if deferred_err is not None:
+            raise deferred_err
+        assert result_dict is not None
+        return result_dict
+
+    @staticmethod
+    def _has_independent_pass_verdict(db, *, task_id: str, exact_sha: str, requester_id: str) -> bool:
+        verdicts = db.execute(
+            """
+            SELECT m.sender_id, m.payload_json, a.capabilities_json, a.status AS a_status
+            FROM a2a_messages m
+            JOIN a2a_agents a ON a.agent_id = m.sender_id
+            WHERE m.task_id=? AND m.msg_type='REVIEW_VERDICT' AND m.exact_sha=? AND m.status='ACCEPTED'
+            ORDER BY m.accepted_at DESC
+            """,
+            (task_id, exact_sha),
+        ).fetchall()
+        for vr in verdicts:
+            caps = set(json.loads(vr["capabilities_json"]))
+            if vr["a_status"] != "ACTIVE" or "review" not in caps or vr["sender_id"] == requester_id:
+                continue
+            body = json.loads(vr["payload_json"])
+            if isinstance(body, dict) and str(body.get("verdict", "")).upper() == "PASS":
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # 4. Data-Preserving Automatic Context Handoff (Zero Credentials)
     # ------------------------------------------------------------------
 
     def create_context_handoff(
@@ -606,7 +963,6 @@ class A2AAutonomousLoop:
             if task is None or task["stopped"] or task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
                 raise LoopError("task_unavailable", f"Task unavailable for handoff: {task_id}")
             self.coordinator._assert_task_participant(db, task_id=task_id, agent_id=from_agent_id, role_label="handoff_from")
-            # Context handoff MUST NOT grant new authority: target must already be an ACTIVE task participant
             self.coordinator._assert_task_participant(db, task_id=task_id, agent_id=to_agent_id, role_label="handoff_to")
 
             lease_epoch: int | None = None
@@ -669,7 +1025,7 @@ class A2AAutonomousLoop:
     def accept_context_handoff(
         self, *, handoff_id: str, sender_attestation: str
     ) -> dict[str, Any]:
-        """Verify integrity digest, exact SHA, and target identity before accepting a context handoff."""
+        """Verify integrity digest, exact SHA, and active target membership before accepting."""
         now = float(self.clock())
         with self.store._write() as db:
             self.coordinator._assert_not_globally_stopped(db)
@@ -686,7 +1042,6 @@ class A2AAutonomousLoop:
             if task is None or task["stopped"] or task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
                 raise LoopError("task_unavailable", f"Task {row['task_id']} is unavailable")
 
-            # Verify exact_sha against authoritative GitHub PR head if tracked
             if task["pr_number"] is not None:
                 gh_head = db.execute(
                     "SELECT head_sha FROM a2a_github_pr_heads WHERE repo=? AND pr_number=?",
@@ -695,7 +1050,6 @@ class A2AAutonomousLoop:
                 if gh_head is not None and gh_head["head_sha"] != row["exact_sha"]:
                     raise LoopError("stale_sha", f"Handoff exact_sha {row['exact_sha']} is stale vs {gh_head['head_sha']}")
 
-            # Verify tamper-evident handoff_sha256
             expected_digest = _compute_handoff_digest(
                 handoff_id=row["handoff_id"],
                 task_id=row["task_id"],
@@ -711,7 +1065,6 @@ class A2AAutonomousLoop:
             if expected_digest != row["handoff_sha256"]:
                 raise LoopError("handoff_integrity_error", "Context handoff integrity digest mismatch")
 
-            # Verify target is still an explicit ACTIVE task participant (handoff grants zero new authority)
             self.coordinator._assert_task_participant(
                 db, task_id=row["task_id"], agent_id=verified_agent_id, role_label="handoff_to"
             )
@@ -751,7 +1104,7 @@ class A2AAutonomousLoop:
         }
 
     # ------------------------------------------------------------------
-    # 4. Project Owner Protected-Action Approval Gate
+    # 5. Project Owner Protected-Action Approval Gate
     # ------------------------------------------------------------------
 
     def request_owner_approval(
@@ -763,7 +1116,7 @@ class A2AAutonomousLoop:
         summary: str = "",
         sender_attestation: str,
     ) -> dict[str, Any]:
-        """Request Project Owner approval for a protected action ONLY after green CI + PASS review on exact SHA."""
+        """Request Project Owner approval ONLY after verified GitHub Actions CI + independent PASS review on exact SHA."""
         if action not in PROTECTED_ACTIONS:
             raise LoopError("invalid_protected_action", f"Unsupported protected action: {action!r}")
         if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
@@ -780,7 +1133,6 @@ class A2AAutonomousLoop:
             if task["pr_number"] is None:
                 raise LoopError("missing_pr_binding", "Protected action approval requires a PR number")
 
-            # 1) Verify exact_sha matches authoritative GitHub PR head
             gh_head = db.execute(
                 "SELECT head_sha FROM a2a_github_pr_heads WHERE repo=? AND pr_number=?",
                 (task["repo"], task["pr_number"]),
@@ -790,40 +1142,32 @@ class A2AAutonomousLoop:
             if gh_head["head_sha"] != exact_sha:
                 raise LoopError("stale_sha", f"Requested SHA {exact_sha} != current PR head {gh_head['head_sha']}")
 
-            # 2) Verify valid green CI evidence exists for this exact SHA
-            ci_ok = db.execute(
+            # Verify tamper-evident GitHub Actions API CI evidence row
+            ci_row = db.execute(
                 """
-                SELECT evidence_id FROM a2a_ci_evidence
-                WHERE repo=? AND pr_number=? AND exact_sha=? AND status='VALID' AND lower(conclusion)='success'
-                LIMIT 1
+                SELECT * FROM a2a_ci_evidence
+                WHERE repo=? AND pr_number=? AND exact_sha=? AND status='VALID'
+                  AND verified_source='github_actions_api' AND lower(conclusion)='success'
+                ORDER BY observed_at DESC LIMIT 1
                 """,
                 (task["repo"], task["pr_number"], exact_sha),
             ).fetchone()
-            if ci_ok is None:
-                raise LoopError("missing_ci_evidence", f"No valid green CI evidence for {task['repo']}#{task['pr_number']}@{exact_sha[:12]}")
+            if ci_row is None:
+                raise LoopError("missing_ci_evidence", f"No verified GitHub Actions CI evidence for {task['repo']}#{task['pr_number']}@{exact_sha[:12]}")
+            expected_ci_digest = _compute_ci_evidence_digest(
+                repo=ci_row["repo"],
+                pr_number=ci_row["pr_number"],
+                exact_sha=ci_row["exact_sha"],
+                run_id=ci_row["run_id"],
+                conclusion=ci_row["conclusion"],
+                provenance_url=ci_row["provenance_url"],
+            )
+            if ci_row["evidence_sha256"] != expected_ci_digest:
+                raise LoopError("ci_evidence_tampered", "Stored CI evidence integrity digest mismatch")
 
-            # 3) Verify an ACCEPTED, non-STALE REVIEW_VERDICT with verdict=='PASS' from an
-            #    independent ACTIVE agent holding the 'review' capability exists for this exact SHA
-            verdicts = db.execute(
-                """
-                SELECT m.sender_id, m.payload_json, a.capabilities_json, a.status AS a_status
-                FROM a2a_messages m
-                JOIN a2a_agents a ON a.agent_id = m.sender_id
-                WHERE m.task_id=? AND m.msg_type='REVIEW_VERDICT' AND m.exact_sha=? AND m.status='ACCEPTED'
-                ORDER BY m.accepted_at DESC
-                """,
-                (task_id, exact_sha),
-            ).fetchall()
-            passed_review = False
-            for vr in verdicts:
-                caps = set(json.loads(vr["capabilities_json"]))
-                if vr["a_status"] != "ACTIVE" or "review" not in caps or vr["sender_id"] == verified_agent_id:
-                    continue
-                body = json.loads(vr["payload_json"])
-                if isinstance(body, dict) and str(body.get("verdict", "")).upper() == "PASS":
-                    passed_review = True
-                    break
-            if not passed_review:
+            if not self._has_independent_pass_verdict(
+                db, task_id=task_id, exact_sha=exact_sha, requester_id=verified_agent_id
+            ):
                 raise LoopError("missing_review_pass", f"No current independent PASS REVIEW_VERDICT for exact_sha {exact_sha[:12]}")
 
             approval_id = str(uuid.uuid4())
