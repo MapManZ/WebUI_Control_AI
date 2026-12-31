@@ -17,12 +17,13 @@ Covers all Phase 2 acceptance criteria in `docs/architecture/A2A_COORDINATOR_CON
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import gc
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -31,6 +32,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -430,6 +432,20 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
             )
         self.assertEqual(e_bind.exception.code, "document_binding_mismatch")
 
+        # P1 Review #6569412360: Live tab MISSING document_binding_id MUST fail closed
+        saved_binding = self.relay.bound_tabs[TAB_ID].pop("document_binding_id")
+        try:
+            with self.assertRaises(WakeupError) as e_missing_bind:
+                adapter.dispatch_wakeup(
+                    message_id=msg_id,
+                    target_tab_id=TAB_ID,
+                    target_url="https://chatgpt.com/c/demo",
+                    document_binding_id=DOC_BINDING,
+                )
+            self.assertEqual(e_missing_bind.exception.code, "document_binding_mismatch")
+        finally:
+            self.relay.bound_tabs[TAB_ID]["document_binding_id"] = saved_binding
+
         self.relay.force_unconfirmed_delivery = True
         try:
             with self.assertRaises(WakeupError) as e_unconf:
@@ -566,6 +582,17 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         self.assertEqual(e_sess.exception.code, "authority_denied")
 
         # 5) Stale message (PR head moves to SHA_2 -> message marked STALE) rejected
+        # 4b) P2 Review #6569412360: Wakeup row NOT in DISPATCHED state (e.g. FAILED) rejected
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_wakeups SET status='FAILED' WHERE wakeup_id=?", (hint["wakeup_id"],))
+            raw_db.commit()
+        with self.assertRaises(CoordinatorError) as e_state:
+            webui_rx.receive_and_revalidate(hint)
+        self.assertEqual(e_state.exception.code, "wakeup_invalid_state")
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_wakeups SET status='DISPATCHED' WHERE wakeup_id=?", (hint["wakeup_id"],))
+            raw_db.commit()
+
         coord.record_github_snapshot(
             event_key="gh:pr28:sha1", repo=REPO, pr_number=28, event_type="pr_head", head_sha=SHA_1
         )
@@ -791,13 +818,40 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
                 )
                 hint = self.relay.delivered_hints[TAB_ID][-1]
 
-                # Deterministic interleaving: hold an exclusive BEGIN IMMEDIATE lock on a separate
-                # SQLite connection while ACK thread enters verify_and_ack_wakeup_for_agent().
-                ack_started = threading.Event()
+                # Deterministic interleaving (P2 Review #6569412360): instrument BEGIN IMMEDIATE
+                # boundary directly so we prove ACK worker reached BEGIN IMMEDIATE before commit,
+                # remained blocked while blocker held the lock, and acquired only after commit.
+                begin_attempt_evt = threading.Event()
+                begin_acquired_evt = threading.Event()
+                timestamps: dict[str, float] = {}
+                orig_read = store._read
+
+                class _BeginProbeConn:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def execute(self, sql, *args, **kwargs):
+                        if isinstance(sql, str) and sql.strip().upper() == "BEGIN IMMEDIATE":
+                            timestamps["ack_begin_attempt"] = time.monotonic()
+                            begin_attempt_evt.set()
+                            res = self._inner.execute(sql, *args, **kwargs)
+                            timestamps["ack_begin_acquired"] = time.monotonic()
+                            begin_acquired_evt.set()
+                            return res
+                        return self._inner.execute(sql, *args, **kwargs)
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                @contextmanager
+                def _probed_read():
+                    with orig_read() as db:
+                        yield _BeginProbeConn(db)
+
+                store._read = _probed_read
                 ack_result: dict[str, object] = {}
 
                 def _ack_worker():
-                    ack_started.set()
                     try:
                         ack_result["ok"] = adapter.ledger.verify_and_ack_wakeup_for_agent(
                             hint=hint,
@@ -808,23 +862,31 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
                     except CoordinatorError as exc:
                         ack_result["err"] = exc.code
 
-                with closing(sqlite3.connect(db_path, timeout=15.0, isolation_level=None)) as blocker:
-                    blocker.execute("BEGIN IMMEDIATE")
-                    t = threading.Thread(target=_ack_worker)
-                    t.start()
-                    self.assertTrue(ack_started.wait(timeout=5))
-                    time.sleep(0.08)  # Let ACK thread block on SQLite BEGIN IMMEDIATE
-                    if scenario == "owner_stop":
-                        blocker.execute(
-                            "UPDATE a2a_tasks SET stopped=1, status='CANCELLED' WHERE task_id='T-RACE-1'"
-                        )
-                    else:
-                        blocker.execute(
-                            "UPDATE a2a_messages SET status='STALE' WHERE message_id=?", (msg_id,)
-                        )
-                    blocker.execute("COMMIT")
-                    t.join(timeout=10)
-                    self.assertFalse(t.is_alive())
+                try:
+                    with closing(sqlite3.connect(db_path, timeout=15.0, isolation_level=None)) as blocker:
+                        blocker.execute("BEGIN IMMEDIATE")
+                        t = threading.Thread(target=_ack_worker)
+                        t.start()
+                        self.assertTrue(begin_attempt_evt.wait(timeout=5))
+                        self.assertFalse(begin_acquired_evt.wait(timeout=0.05))
+                        if scenario == "owner_stop":
+                            blocker.execute(
+                                "UPDATE a2a_tasks SET stopped=1, status='CANCELLED' WHERE task_id='T-RACE-1'"
+                            )
+                        else:
+                            blocker.execute(
+                                "UPDATE a2a_messages SET status='STALE' WHERE message_id=?", (msg_id,)
+                            )
+                        timestamps["blocker_commit"] = time.monotonic()
+                        blocker.execute("COMMIT")
+                        t.join(timeout=10)
+                        self.assertFalse(t.is_alive())
+                finally:
+                    store._read = orig_read
+
+                self.assertTrue(begin_acquired_evt.is_set())
+                self.assertLess(timestamps["ack_begin_attempt"], timestamps["blocker_commit"])
+                self.assertLessEqual(timestamps["blocker_commit"], timestamps["ack_begin_acquired"])
 
                 expected = "owner_stopped" if scenario == "owner_stop" else "message_stale"
                 self.assertEqual(ack_result.get("err"), expected)
@@ -839,6 +901,193 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
                     ).fetchone()[0]
                 self.assertEqual(w_status, "DISPATCHED")
                 self.assertEqual(nonce_cnt, 0)
+
+    def test_07_real_cdp_extension_relay_end_to_end_delivery(self):
+        """P1 Review #6569412360: Real Node.js `src/workers/cdp_extension_relay.cjs` E2E test.
+        Starts the actual relay server + WebSocket extension bridge, opens a bound tab via
+        PUT /json/new, rejects unbound tabs & wrong bindings with 403, delivers a wakeup hint
+        via real POST /orchestra/wakeup-hint through the extension WebSocket bridge, and
+        revalidates it via the separate OS subprocess A2AControlPlaneServer."""
+        relay_cjs = Path(__file__).resolve().parents[2] / "src" / "workers" / "cdp_extension_relay.cjs"
+        self.assertTrue(relay_cjs.is_file(), f"Missing real relay script: {relay_cjs}")
+        ext_id = "a" * 32
+        bridge_tok = "bridge_tok_0123456789abcdef0123456789abcd"
+        worker_tok = "worker_tok_0123456789abcdef0123456789abcd"
+
+        harness_js = r"""
+const { createRelayServer } = require(process.argv[1]);
+const http = require("node:http");
+const crypto = require("node:crypto");
+
+const extId = process.env.ORCHESTRA_CDP_EXTENSION_ID;
+const bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN;
+const workerToken = process.env.ORCHESTRA_CDP_WORKER_TOKEN;
+
+const relayServer = createRelayServer({ host: "127.0.0.1", port: 0, extensionId: extId, bridgeToken, workerToken });
+const tabs = [{ id: 202, title: "Unbound", url: "https://chatgpt.com/c/unbound" }];
+
+function encodeClientText(text) {
+  const payload = Buffer.from(text, "utf8");
+  const mask = crypto.randomBytes(4);
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x81;
+    header[1] = 0x80 | payload.length;
+  } else {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(payload.length, 2);
+  }
+  const masked = Buffer.from(payload);
+  for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
+  return Buffer.concat([header, mask, masked]);
+}
+
+relayServer.listen(0, "127.0.0.1", () => {
+  const port = relayServer.address().port;
+  const req = http.request({
+    host: "127.0.0.1",
+    port,
+    path: "/__extension_bridge",
+    headers: {
+      Host: "127.0.0.1:" + port,
+      Upgrade: "websocket",
+      Connection: "Upgrade",
+      Origin: "chrome-extension://" + extId,
+      "Sec-Fetch-Site": "none",
+      "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"),
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Protocol": "orchestra-cdp-v2, auth." + bridgeToken,
+    },
+  });
+  req.on("upgrade", (_res, socket) => {
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+        if (buf.length < off + len) return;
+        const msg = JSON.parse(buf.subarray(off, off + len).toString("utf8"));
+        buf = buf.subarray(off + len);
+        let data = {};
+        if (msg.action === "list_tabs") {
+          data = tabs;
+        } else if (msg.action === "open_tab") {
+          const tab = { id: 303, title: "Bound", url: msg.payload.url, document_binding_id: msg.payload.bindingId };
+          tabs.push(tab);
+          data = tab;
+        } else if (msg.action === "deliver_wakeup_hint") {
+          process.stdout.write(JSON.stringify({ event: "delivered", payload: msg.payload }) + "\n");
+          data = { delivered: true };
+        }
+        socket.write(encodeClientText(JSON.stringify({ reqId: msg.reqId, ok: true, data })));
+      }
+    });
+    process.stdout.write(JSON.stringify({ event: "ready", base_url: "http://127.0.0.1:" + port }) + "\n");
+  });
+  req.end();
+});
+process.stdin.resume();
+process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} process.exit(0); });
+"""
+        env = dict(os.environ)
+        env.update(
+            ORCHESTRA_CDP_EXTENSION_ID=ext_id,
+            ORCHESTRA_CDP_BRIDGE_TOKEN=bridge_tok,
+            ORCHESTRA_CDP_WORKER_TOKEN=worker_tok,
+        )
+        node_proc = subprocess.Popen(
+            ["node", "-e", harness_js, str(relay_cjs)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        def _stop_node():
+            if node_proc.stdin:
+                try:
+                    node_proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                node_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                node_proc.terminate()
+                node_proc.wait(timeout=5)
+            if node_proc.stdout:
+                node_proc.stdout.close()
+            if node_proc.stderr:
+                node_proc.stderr.close()
+
+        self.addCleanup(_stop_node)
+        assert node_proc.stdout is not None
+        ready = json.loads(node_proc.stdout.readline())
+        self.assertEqual(ready["event"], "ready")
+        real_relay_url = ready["base_url"]
+
+        # Open a real bound tab on cdp_extension_relay.cjs via PUT /json/new
+        target_url = "https://chatgpt.com/c/real-e2e"
+        open_req = urllib.request.Request(
+            f"{real_relay_url}/json/new?{urllib.parse.quote(target_url, safe='')}",
+            headers={"X-Orchestra-Worker-Token": worker_tok},
+            method="PUT",
+        )
+        with urllib.request.urlopen(open_req, timeout=10) as resp:
+            opened = json.loads(resp.read().decode("utf-8"))
+        real_tab_id = str(opened["id"])
+        real_binding = str(opened["document_binding_id"])
+        self.assertEqual(len(real_binding), 48)
+
+        _store, coord, _base_url, _enr1, _task, msg_id, _agy_ipc, webui_ipc, _mock_adapter = self._setup_ipc_env()
+        real_adapter = AuthenticatedRelayWakeupAdapter(
+            coord,
+            relay_base_url=real_relay_url,
+            worker_token=worker_tok,
+            wakeup_signing_key=WAKEUP_KEY,
+            dedicated_profile_dir=self.dedicated_profile,
+            allowed_profile_root=self.profile_root,
+        )
+
+        # Unbound tab (202) MUST fail closed with document_binding_mismatch
+        with self.assertRaises(WakeupError) as e_unbound:
+            real_adapter.dispatch_wakeup(
+                message_id=msg_id,
+                target_tab_id="202",
+                target_url="https://chatgpt.com/c/unbound",
+                document_binding_id=real_binding,
+            )
+        self.assertEqual(e_unbound.exception.code, "document_binding_mismatch")
+
+        # Real delivery over cdp_extension_relay.cjs POST /orchestra/wakeup-hint
+        dispatched = real_adapter.dispatch_wakeup(
+            message_id=msg_id,
+            target_tab_id=real_tab_id,
+            target_url=target_url,
+            document_binding_id=real_binding,
+        )
+        self.assertEqual(dispatched["status"], "DISPATCHED")
+        self.assertTrue(dispatched["delivery_receipt"]["delivered"])
+
+        # Read the wakeup hint ACTUALLY delivered over WebSocket to the extension bridge!
+        delivered_event = json.loads(node_proc.stdout.readline())
+        self.assertEqual(delivered_event["event"], "delivered")
+        self.assertEqual(delivered_event["payload"]["bindingId"], real_binding)
+        delivered_hint = delivered_event["payload"]["wakeup_hint"]
+
+        # Receiver revalidates via separate OS subprocess A2AControlPlaneServer
+        receiver = WakeupReceiver(ipc_client=webui_ipc)
+        acked = receiver.receive_and_revalidate(delivered_hint)
+        self.assertEqual(acked["status"], "REVALIDATED_AND_ACKED")
+        self.assertEqual(acked["message"]["message_id"], msg_id)
 
 
 if __name__ == "__main__":

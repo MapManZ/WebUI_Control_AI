@@ -328,6 +328,11 @@ class WakeupLedger:
             ).fetchone()
             if nonce_seen is not None:
                 raise WakeupError("wakeup_replay", "Wakeup nonce has already been consumed")
+            if wakeup_row["status"] != "DISPATCHED":
+                raise WakeupError(
+                    "wakeup_invalid_state",
+                    f"Wakeup {wakeup_row['wakeup_id']} is not in DISPATCHED state ({wakeup_row['status']})",
+                )
             db.execute(
                 "INSERT INTO a2a_used_wakeup_nonces(wakeup_nonce, message_id, target_agent_id, consumed_at) VALUES (?,?,?,?)",
                 (hint["wakeup_nonce"], msg_row["message_id"], verified_agent_id, now),
@@ -509,8 +514,15 @@ class AuthenticatedRelayWakeupAdapter:
                 f"Live relay tab {tab_id!r} URL does not match requested target_url",
             )
         tab_binding = matched_tab.get("document_binding_id")
-        if tab_binding is not None and not hmac.compare_digest(str(tab_binding), document_binding_id):
-            raise WakeupError("document_binding_mismatch", "Live tab document_binding_id does not match")
+        if (
+            not isinstance(tab_binding, str)
+            or not _DOC_BINDING_RE.fullmatch(tab_binding)
+            or not hmac.compare_digest(tab_binding, document_binding_id)
+        ):
+            raise WakeupError(
+                "document_binding_mismatch",
+                "Live tab is missing or has mismatched document_binding_id",
+            )
 
         return {
             "tab_id": tab_id,
