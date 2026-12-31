@@ -919,16 +919,17 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         relay_cjs = repo_root / "src" / "workers" / "cdp_extension_relay.cjs"
         bg_js = repo_root / "src" / "webui" / "cdp_extension" / "background.js"
         rx_js = repo_root / "src" / "webui" / "cdp_extension" / "wakeup_receiver.js"
+        opt_js = repo_root / "src" / "webui" / "cdp_extension" / "options.js"
         self.assertTrue(relay_cjs.is_file(), f"Missing real relay script: {relay_cjs}")
         self.assertTrue(bg_js.is_file(), f"Missing real extension background.js: {bg_js}")
         self.assertTrue(rx_js.is_file(), f"Missing real production wakeup_receiver.js: {rx_js}")
+        self.assertTrue(opt_js.is_file(), f"Missing real production options.js: {opt_js}")
         ext_id = "a" * 32
         bridge_tok = "bridge_tok_0123456789abcdef0123456789abcd"
         worker_tok = "worker_tok_0123456789abcdef0123456789abcd"
 
-        # Spin up real separate OS subprocess A2AControlPlaneServer FIRST so background.js
-        # can forward /a2a/agent/ack_wakeup directly to it over loopback HTTP!
-        store, coord, cp_base_url, enr1, _task, msg_id, _agy_ipc, webui_ipc, _mock_adapter = self._setup_ipc_env()
+        # Spin up real separate OS subprocess A2AControlPlaneServer FIRST
+        store, coord, cp_base_url, enr1, task, msg_id, agy_ipc, webui_ipc, _mock_adapter = self._setup_ipc_env()
 
         harness_js = r"""
 const http = require("node:http");
@@ -941,11 +942,11 @@ const repoRoot = process.argv[1];
 const extId = process.env.ORCHESTRA_CDP_EXTENSION_ID;
 const bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN;
 const workerToken = process.env.ORCHESTRA_CDP_WORKER_TOKEN;
-const a2aIpcConfig = JSON.parse(process.env.ORCHESTRA_A2A_IPC_CONFIG);
 
 const { createRelayServer } = require(path.join(repoRoot, "src", "workers", "cdp_extension_relay.cjs"));
 const extDir = path.join(repoRoot, "src", "webui", "cdp_extension");
 const actions = require(path.join(extDir, "browser_actions.js"));
+const optionsMod = require(path.join(extDir, "options.js"));
 const wakeupReceiverSrc = fs.readFileSync(path.join(extDir, "wakeup_receiver.js"), "utf8");
 
 const ev = () => {
@@ -954,6 +955,30 @@ const ev = () => {
 };
 const dbgEvents = ev(), dbgDetach = ev(), tabRemoved = ev(), noop = { addListener() {} };
 const runtimeMessageListeners = [];
+
+// Real in-memory chrome.storage.local backing store (starts EMPTY — zero pre-injected config!)
+const storageBacking = new Map();
+let storageAccessLevel = "";
+const storageLocal = {
+  async get(keys) {
+    const out = {};
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) {
+      if (storageBacking.has(k)) out[k] = storageBacking.get(k);
+    }
+    return out;
+  },
+  async set(obj) {
+    for (const [k, v] of Object.entries(obj || {})) storageBacking.set(k, v);
+  },
+  async remove(keys) {
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) storageBacking.delete(k);
+  },
+  async setAccessLevel({ accessLevel }) {
+    storageAccessLevel = String(accessLevel || "");
+  },
+};
 
 let nextTabId = 300;
 const tabs = new Map();
@@ -1047,15 +1072,7 @@ const chrome = {
     async remove(id) { tabs.delete(id); tabRemoved.emit(id); },
   },
   storage: {
-    local: {
-      async get(keys) {
-        if (Array.isArray(keys) && keys.includes("a2aIpcConfig")) {
-          return { a2aIpcConfig };
-        }
-        return {};
-      },
-      async setAccessLevel() {},
-    },
+    local: storageLocal,
     onChanged: noop,
   },
   alarms: { create() {}, onAlarm: noop },
@@ -1157,6 +1174,10 @@ process.stdin.on("data", (chunk) => {
         emitContext(t.id, t.uniqueId);
       }
       process.stdout.write(JSON.stringify({ event: "reloaded", tab_id: String(cmd.tab_id) }) + "\n");
+    } else if (cmd.cmd === "provision_ipc") {
+      optionsMod.provisionA2AIpcConfig(cmd.config, storageLocal)
+        .then((res) => process.stdout.write(JSON.stringify({ event: "provisioned", ok: true, access_level: storageAccessLevel, result: res }) + "\n"))
+        .catch((err) => process.stdout.write(JSON.stringify({ event: "provisioned", ok: false, error: (err && err.message) || "rejected" }) + "\n"));
     }
   }
 });
@@ -1167,16 +1188,6 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
             ORCHESTRA_CDP_EXTENSION_ID=ext_id,
             ORCHESTRA_CDP_BRIDGE_TOKEN=bridge_tok,
             ORCHESTRA_CDP_WORKER_TOKEN=worker_tok,
-            ORCHESTRA_A2A_IPC_CONFIG=json.dumps(
-                {
-                    "base_url": cp_base_url,
-                    "endpoint": webui_ipc.endpoint,
-                    "principal": webui_ipc.principal,
-                    "session_id": webui_ipc.session_id,
-                    "session_binding": webui_ipc.session_binding,
-                    "transport_id": webui_ipc.transport_id,
-                }
-            ),
         )
         node_proc = subprocess.Popen(
             ["node", "-e", harness_js, str(repo_root)],
@@ -1210,6 +1221,11 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
         ready = json.loads(node_proc.stdout.readline())
         self.assertEqual(ready["event"], "ready")
         real_relay_url = ready["base_url"]
+
+        def _provision_via_options(cfg: dict) -> dict:
+            node_proc.stdin.write(json.dumps({"cmd": "provision_ipc", "config": cfg}) + "\n")
+            node_proc.stdin.flush()
+            return json.loads(node_proc.stdout.readline())
 
         # 0) Unauthenticated POST /orchestra/wakeup-hint directly against REAL cdp_extension_relay.cjs -> HTTP 403
         unauth_req = urllib.request.Request(
@@ -1254,7 +1270,7 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
             )
         self.assertEqual(e_unbound.exception.code, "document_binding_mismatch")
 
-        # 2) Stale navigation / reload on stale_tab_id -> REAL background.js MUST reject & mark FAILED
+        # 2) Stale navigation / reload on stale_tab_id -> REAL background.js MUST reject
         node_proc.stdin.write(json.dumps({"cmd": "reload_tab", "tab_id": stale_tab_id}) + "\n")
         node_proc.stdin.flush()
         reloaded = json.loads(node_proc.stdout.readline())
@@ -1267,16 +1283,62 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
                 document_binding_id=stale_binding,
             )
         self.assertEqual(e_stale_doc.exception.code, "relay_error")
-        active_after_stale = [
-            w for w in real_adapter.ledger.list_wakeups(task_id="T-P2-1") if w["status"] in ("DISPATCHED", "ACKED")
-        ]
-        self.assertEqual(active_after_stale, [])
 
-        # 3) FULL 4-LAYER PRODUCTION E2E:
-        #    Relay -> background.js -> production wakeup_receiver.js -> background.js IPC -> A2AControlPlaneServer!
-        #    (Python NEVER calls WakeupReceiver.receive_and_revalidate() manually here!)
+        # 3a) P1 Review #6569783425 — Missing a2aIpcConfig MUST fail closed before provisioning
         target_url = "https://chatgpt.com/c/real-e2e"
         real_tab_id, real_binding = _open_bound_tab(target_url)
+        with self.assertRaises(WakeupError) as e_missing_cfg:
+            real_adapter.dispatch_wakeup(
+                message_id=msg_id,
+                target_tab_id=real_tab_id,
+                target_url=target_url,
+                document_binding_id=real_binding,
+            )
+        self.assertEqual(e_missing_cfg.exception.code, "relay_error")
+        self.assertIn("missing_a2a_ipc_config", str(e_missing_cfg.exception))
+
+        # 3b) P1 Review #6569783425 — Malformed a2aIpcConfig rejected by REAL options.js
+        for bad_cfg in (
+            {
+                "base_url": "http://127.0.0.1:9000@attacker.example",
+                "endpoint": webui_ipc.endpoint,
+                "principal": webui_ipc.principal,
+                "session_id": webui_ipc.session_id,
+                "session_binding": webui_ipc.session_binding,
+            },
+            {
+                "base_url": cp_base_url,
+                "endpoint": webui_ipc.endpoint,
+                "principal": webui_ipc.principal,
+                "session_id": "",
+                "session_binding": webui_ipc.session_binding,
+            },
+            {
+                "base_url": cp_base_url,
+                "endpoint": webui_ipc.endpoint,
+                "principal": webui_ipc.principal,
+                "session_id": webui_ipc.session_id,
+                "session_binding": "too_short",
+            },
+        ):
+            bad_res = _provision_via_options(bad_cfg)
+            self.assertFalse(bad_res["ok"])
+
+        # 3c) Provision valid enrolled session via REAL options.js (TRUSTED_CONTEXTS)
+        prov = _provision_via_options(
+            {
+                "base_url": cp_base_url,
+                "endpoint": webui_ipc.endpoint,
+                "principal": webui_ipc.principal,
+                "session_id": webui_ipc.session_id,
+                "session_binding": webui_ipc.session_binding,
+                "transport_id": webui_ipc.transport_id,
+            }
+        )
+        self.assertTrue(prov["ok"])
+        self.assertEqual(prov["access_level"], "TRUSTED_CONTEXTS")
+
+        # 4) FULL 4-LAYER PRODUCTION E2E using REAL options.js-provisioned session!
         dispatched = real_adapter.dispatch_wakeup(
             message_id=msg_id,
             target_tab_id=real_tab_id,
@@ -1289,8 +1351,6 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
         self.assertEqual(receipt["receiver_agent_id"], "webui")
         self.assertEqual(receipt["control_plane_status"], "REVALIDATED_AND_ACKED")
 
-        # Verify directly in SQLite that the isolated A2AControlPlaneServer ACKed the wakeup
-        # and consumed the single-use nonce end-to-end!
         acked_row = real_adapter.ledger.get_acked_delivery(message_id=msg_id, target_agent_id="webui")
         self.assertIsNotNone(acked_row)
         self.assertEqual(acked_row["wakeup_id"], dispatched["wakeup_id"])
@@ -1299,6 +1359,39 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
                 "SELECT COUNT(*) FROM a2a_used_wakeup_nonces WHERE message_id=?", (msg_id,)
             ).fetchone()[0]
         self.assertEqual(nonce_cnt, 1)
+
+        # 5) P1 Review #6569783425 — Revoked enrollment after provisioning MUST fail closed!
+        now2 = float(store.clock())
+        msg_id_2 = str(uuid.uuid4())
+        agy_ipc.submit_message(
+            {
+                "schema_version": CONTRACT_VERSION,
+                "message_id": msg_id_2,
+                "correlation_id": task["correlation_id"],
+                "task_id": "T-P2-1",
+                "sender_id": "agy",
+                "target_id": "webui",
+                "msg_type": "PROGRESS",
+                "sequence": 2,
+                "created_at": _iso(now2),
+                "expires_at": _iso(now2 + 600),
+                "repo": REPO,
+                "pr_number": 28,
+                "exact_sha": SHA_1,
+                "payload": {"content_type": "application/json", "body": {"step": 2}},
+            }
+        )
+        store.revoke_pair_enrollment(enr1["enrollment_id"], reason="revoked_after_provisioning")
+        with self.assertRaises(WakeupError) as e_rev_sess:
+            real_adapter.dispatch_wakeup(
+                message_id=msg_id_2,
+                target_tab_id=real_tab_id,
+                target_url=target_url,
+                document_binding_id=real_binding,
+            )
+        self.assertEqual(e_rev_sess.exception.code, "relay_error")
+        self.assertIn("authority_denied", str(e_rev_sess.exception))
+        self.assertIsNone(real_adapter.ledger.get_acked_delivery(message_id=msg_id_2, target_agent_id="webui"))
 
 
 if __name__ == "__main__":

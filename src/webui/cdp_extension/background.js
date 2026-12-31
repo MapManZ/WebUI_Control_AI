@@ -539,19 +539,29 @@ async function forwardWakeupAckToControlPlane(hint) {
   if (!chrome.storage?.local) throw new Error("chrome.storage.local unavailable");
   const cfg = await chrome.storage.local.get(["a2aIpcConfig"]);
   const ipc = cfg && cfg.a2aIpcConfig;
-  if (!ipc || typeof ipc !== "object") throw new Error("Missing a2aIpcConfig in extension storage");
+  if (!ipc || typeof ipc !== "object" || Array.isArray(ipc)) {
+    throw new Error("missing_a2a_ipc_config");
+  }
   const baseUrl = validateLoopbackIpcUrl(ipc.base_url);
+  const endpoint = String(ipc.endpoint || "").trim();
+  const principal = String(ipc.principal || "").trim();
+  const sessionId = String(ipc.session_id || "").trim();
+  const sessionBinding = String(ipc.session_binding || "").trim();
+  const transportId = String(ipc.transport_id || "").trim();
+  if (!endpoint || !principal || !sessionId || sessionBinding.length < 16 || !/^[A-Za-z0-9_.-]{1,64}$/.test(transportId)) {
+    throw new Error("malformed_a2a_ipc_config");
+  }
   const resp = await fetch(`${baseUrl}/a2a/agent/ack_wakeup`, {
     method: "POST",
     redirect: "error",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       auth: {
-        endpoint: String(ipc.endpoint || ""),
-        principal: String(ipc.principal || ""),
-        session_id: String(ipc.session_id || ""),
-        session_binding: String(ipc.session_binding || ""),
-        transport_id: String(ipc.transport_id || "authenticated_cdp_relay"),
+        endpoint,
+        principal,
+        session_id: sessionId,
+        session_binding: sessionBinding,
+        transport_id: transportId,
       },
       params: { hint },
     }),

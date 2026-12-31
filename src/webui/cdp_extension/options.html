@@ -2,6 +2,12 @@
 <html lang="en">
 <meta charset="utf-8">
 <title>Local CDP bridge setup</title>
+<style>
+  body { font-family: system-ui, sans-serif; font-size: 0.95rem; line-height: 1.5; max-width: 42rem; margin: 1.5rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.6rem; margin-bottom: 0.5rem; }
+  h2 { font-size: 1.25rem; margin-top: 1.5rem; }
+  label { display: block; margin: 0.5rem 0; }
+</style>
 <h1>Local CDP bridge setup</h1>
 <p>Use only the bridge credential from your trusted local relay operator. Never enter a worker credential or share the token with an AI conversation.</p>
 <form id="config">
@@ -11,5 +17,19 @@
   <button id="clear" type="button">Remove credential</button>
 </form>
 <p id="status" role="status"></p>
+<hr>
+<h2>A2A Control-Plane IPC Provisioning</h2>
+<p>Bind this dedicated relay extension to an enrolled local A2A session. Credentials are stored in trusted extension storage only and are never exposed to web pages or content scripts.</p>
+<form id="a2a-ipc-config">
+  <label>Control-Plane loopback URL <input id="a2a-base-url" type="url" placeholder="http://127.0.0.1:8788" required></label>
+  <label>Endpoint ID <input id="a2a-endpoint" type="text" placeholder="ep.webui" required></label>
+  <label>Principal <input id="a2a-principal" type="text" placeholder="oauth:webui|gatekeeper" required></label>
+  <label>Session ID <input id="a2a-session-id" type="text" required></label>
+  <label>Session binding <input id="a2a-session-binding" type="password" autocomplete="new-password" minlength="16" required></label>
+  <label>Transport ID <input id="a2a-transport-id" type="text" value="authenticated_cdp_relay" required></label>
+  <button type="submit">Save A2A IPC Session</button>
+  <button id="a2a-clear" type="button">Remove A2A IPC Session</button>
+</form>
+<p id="a2a-status" role="status"></p>
 <script src="options.js"></script>
 </html>
