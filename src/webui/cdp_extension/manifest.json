@@ -20,5 +20,21 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://claude.ai/*",
+        "https://gemini.google.com/*",
+        "https://chat.z.ai/*",
+        "https://*.chatglm.cn/*",
+        "https://chat.deepseek.com/*"
+      ],
+      "js": [
+        "wakeup_receiver.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
   "options_page": "options.html"
 }

@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
@@ -1280,6 +1281,37 @@ class A2ACoordinator:
             self._assert_task_participant(db, task_id=task_id, agent_id=verified_agent_id, role_label="reader")
             return self._task_dict(row)
 
+    def get_message_for_agent(self, message_id: str, *, sender_attestation: str) -> dict[str, Any]:
+        """Return a durable ledger message ONLY if the attested ACTIVE agent is an ACTIVE participant."""
+        with self.store._serialized_read() as db:
+            verified_agent_id, _transport_id = self._verify_transport_sender(db, sender_attestation)
+            row = db.execute("SELECT * FROM a2a_messages WHERE message_id=?", (message_id,)).fetchone()
+            if row is None:
+                raise CoordinatorError("unknown_message", f"Unknown message: {message_id}")
+            self._assert_task_participant(
+                db, task_id=row["task_id"], agent_id=verified_agent_id, role_label="reader"
+            )
+            return {
+                "message_id": row["message_id"],
+                "correlation_id": row["correlation_id"],
+                "task_id": row["task_id"],
+                "sender_id": row["sender_id"],
+                "target_id": row["target_id"],
+                "msg_type": row["msg_type"],
+                "sequence": row["sequence"],
+                "schema_version": row["schema_version"],
+                "repo": row["repo"],
+                "pr_number": row["pr_number"],
+                "exact_sha": row["exact_sha"],
+                "content_type": row["content_type"],
+                "payload": json.loads(row["payload_json"]),
+                "status": row["status"],
+                "created_at": _utc_iso(row["created_at"]),
+                "expires_at": _utc_iso(row["expires_at"]),
+                "accepted_at": _utc_iso(row["accepted_at"]),
+                "untrusted_payload": True,
+            }
+
     @staticmethod
     def _task_dict(row) -> dict[str, Any]:
         return {
@@ -1956,6 +1988,32 @@ class A2ACoordinator:
 # 7. Process-Isolated Control Plane Server & Pure Authenticated IPC Client
 # ---------------------------------------------------------------------------
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects are forbidden ({code})", headers, fp)
+
+
+def _validate_loopback_http_base_url(url: str, *, error_code: str = "invalid_ipc_url") -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise CoordinatorError(error_code, "Loopback base URL must be a non-empty string")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme != "http":
+        raise CoordinatorError(error_code, "Loopback base URL must use http scheme")
+    if parsed.username is not None or parsed.password is not None:
+        raise CoordinatorError(error_code, "Userinfo in loopback base URL is forbidden")
+    if parsed.hostname != "127.0.0.1":
+        raise CoordinatorError(error_code, "Loopback base URL hostname must be strictly 127.0.0.1")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise CoordinatorError(error_code, "Malformed port in loopback base URL") from None
+    if port is None or not (1 <= port <= 65535):
+        raise CoordinatorError(error_code, "Loopback base URL requires a valid port (1..65535)")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise CoordinatorError(error_code, "Loopback base URL must not contain path, query, or fragment")
+    return f"http://127.0.0.1:{port}"
+
+
 class AgentIPCClient:
     """Pure authenticated loopback IPC client exposed to an untrusted agent runtime.
 
@@ -1981,9 +2039,7 @@ class AgentIPCClient:
         session_binding: str,
         transport_id: str,
     ):
-        if not isinstance(base_url, str) or not base_url.startswith("http://127.0.0.1:"):
-            raise CoordinatorError("invalid_ipc_url", "AgentIPCClient only permits loopback http://127.0.0.1:<port>")
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _validate_loopback_http_base_url(base_url, error_code="invalid_ipc_url")
         self.endpoint = endpoint
         self.principal = principal
         self.session_id = session_id
@@ -2009,8 +2065,9 @@ class AgentIPCClient:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with opener.open(req, timeout=15) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
@@ -2031,6 +2088,12 @@ class AgentIPCClient:
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         return self._post("/a2a/agent/get_task", {"task_id": task_id})
+
+    def get_message(self, message_id: str) -> dict[str, Any]:
+        return self._post("/a2a/agent/get_message", {"message_id": message_id})
+
+    def ack_wakeup(self, hint: dict[str, Any]) -> dict[str, Any]:
+        return self._post("/a2a/agent/ack_wakeup", {"hint": hint})
 
     def acquire_claim(
         self,
@@ -2090,9 +2153,16 @@ class A2AControlPlane:
         transport_authenticator: TransportAuthenticator,
         owner_signing_key: str | None = None,
         transport_signing_key: str | None = None,
+        wakeup_signing_key: str | None = None,
     ):
         own_key = owner_signing_key or secrets.token_urlsafe(36)
         tr_key = transport_signing_key or secrets.token_urlsafe(36)
+        wk_key = wakeup_signing_key or secrets.token_urlsafe(36)
+        if wk_key in (own_key, tr_key):
+            raise CoordinatorError(
+                "invalid_authority_config",
+                "wakeup_signing_key must be distinct from owner and transport signing keys",
+            )
         self.coordinator = A2ACoordinator(
             task_store,
             owner_signing_key=own_key,
@@ -2106,6 +2176,7 @@ class A2AControlPlane:
         self.__transport_issuer = TransportIdentityIssuer(
             tr_key, audience=self.coordinator.audience, clock=task_store.clock
         )
+        self.__wakeup_signing_key = wk_key
 
     def owner_register_agent(
         self,
@@ -2212,6 +2283,17 @@ class A2AControlPlane:
             return self.coordinator.submit_message(params.get("envelope"), sender_attestation=att)
         if route == "/a2a/agent/get_task":
             return self.coordinator.get_task_for_agent(str(params.get("task_id") or ""), sender_attestation=att)
+        if route == "/a2a/agent/get_message":
+            return self.coordinator.get_message_for_agent(str(params.get("message_id") or ""), sender_attestation=att)
+        if route == "/a2a/agent/ack_wakeup":
+            from a2a_wakeup_bridge import WakeupLedger
+            ledger = WakeupLedger(self.coordinator)
+            return ledger.verify_and_ack_wakeup_for_agent(
+                hint=params.get("hint"),
+                verified_agent_id=verified.agent_id,
+                sender_attestation=att,
+                wakeup_signing_key=self.__wakeup_signing_key,
+            )
         if route == "/a2a/agent/acquire_claim":
             return self.coordinator.acquire_claim(
                 task_id=str(params.get("task_id") or ""),
@@ -2317,6 +2399,8 @@ class A2AControlPlaneServer:
                         "authority_denied", "authority_expired", "authority_replay",
                         "sender_mismatch", "agent_revoked", "transport_unauthorized",
                         "task_unauthorized", "owner_stopped",
+                        "invalid_wakeup_signature", "wakeup_replay",
+                        "wakeup_target_mismatch", "wakeup_expired",
                     ) else 400
                     self._send_json(status, {"error_code": exc.code, "message": str(exc)})
                 except Exception:
@@ -2350,6 +2434,7 @@ def _run_ipc_server_cli() -> int:
         store,
         owner_authenticator=OwnerAuthenticator(cfg["owner_secret_hashes"]),
         transport_authenticator=TransportAuthenticator(store, cfg["endpoint_to_agent_id"]),
+        wakeup_signing_key=cfg.get("wakeup_signing_key"),
     )
     server = A2AControlPlaneServer(cp, port=0)
     server.start()
@@ -2363,5 +2448,6 @@ def _run_ipc_server_cli() -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("a2a_coordinator", sys.modules["__main__"])
     if "--serve-ipc" in sys.argv:
         raise SystemExit(_run_ipc_server_cli())

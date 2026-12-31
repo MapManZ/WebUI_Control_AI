@@ -344,6 +344,7 @@ function createRelayServer({
         document_binding: "cdp_unique_context_v1",
         restore_verification_supported: true,
         tab_close_supported: true,
+        wakeup_hint_supported: true,
       });
       return;
     }
@@ -359,13 +360,21 @@ function createRelayServer({
       }
       try {
         const tabs = await sendToExtension("list_tabs", {});
-        const mapped = (Array.isArray(tabs) ? tabs : []).map((t) => ({
-          id: String(t.id),
-          type: "page",
-          title: String(t.title || ""),
-          url: String(t.url || ""),
-          webSocketDebuggerUrl: `ws://${host}:${boundPort}/devtools/page/${encodeURIComponent(String(t.id))}`,
-        }));
+        const mapped = (Array.isArray(tabs) ? tabs : []).map((t) => {
+          const tid = String(t.id);
+          const item = {
+            id: tid,
+            type: "page",
+            title: String(t.title || ""),
+            url: String(t.url || ""),
+            webSocketDebuggerUrl: `ws://${host}:${boundPort}/devtools/page/${encodeURIComponent(tid)}`,
+          };
+          const tracked = launchedBindings.get(tid);
+          if (tracked && tracked.bridgeGeneration === bridgeGeneration) {
+            item.document_binding_id = tracked.bindingId;
+          }
+          return item;
+        });
         writeJson(res, 200, mapped);
       } catch (err) {
         writeJson(res, 502, { error: (err && err.message) || "Failed to list tabs from extension" });
@@ -558,6 +567,89 @@ function createRelayServer({
         writeJson(res, 502, { closed: false, error: (err && err.message) || "Extension close_tab failed" });
       } finally {
         if (!closeUncertain && pageOwners.get(tabIdStr) === closeOwner) {
+          pageOwners.delete(tabIdStr);
+        }
+      }
+      return;
+    }
+
+    if (pathname === "/orchestra/wakeup-hint") {
+      if (req.method !== "POST") {
+        writeJson(res, 405, { delivered: false, error: "Method Not Allowed: /orchestra/wakeup-hint requires POST" }, { Allow: "POST" });
+        return;
+      }
+      if (!extConn) {
+        writeJson(res, 503, { delivered: false, error: "Browser extension bridge is not connected" });
+        return;
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, err.statusCode || 400, { delivered: false, error: err.message || "Invalid request body" });
+        return;
+      }
+      const tabIdStr = String(body.tab_id || "").trim();
+      const expectedUrl = String(body.expected_url || "").trim();
+      const expectedBinding = String(body.expected_document_binding || "").trim();
+      const wakeupHint = body.wakeup_hint;
+
+      if (!/^[1-9][0-9]{0,15}$/.test(tabIdStr) || !Number.isSafeInteger(Number(tabIdStr))) {
+        writeJson(res, 400, { delivered: false, error: "Invalid tab_id" });
+        return;
+      }
+      if (!/^[a-f0-9]{48}$/.test(expectedBinding)) {
+        writeJson(res, 400, { delivered: false, error: "Invalid expected_document_binding" });
+        return;
+      }
+      if (!wakeupHint || typeof wakeupHint !== "object" || Array.isArray(wakeupHint) || typeof wakeupHint.wakeup_id !== "string" || !wakeupHint.wakeup_id.trim()) {
+        writeJson(res, 400, { delivered: false, error: "Invalid wakeup_hint object" });
+        return;
+      }
+      const tracked = launchedBindings.get(tabIdStr);
+      if (!tracked || tracked.bridgeGeneration !== bridgeGeneration ||
+          !constantTimeTokenMatch(tracked.bindingId, expectedBinding)) {
+        writeJson(res, 403, { delivered: false, error: "Target document_binding_id is unknown or invalidated by bridge reconnect" });
+        return;
+      }
+      if (expectedUrl !== tracked.url) {
+        writeJson(res, 403, { delivered: false, error: "Target expected_url does not match bound tab URL" });
+        return;
+      }
+      if (pageOwners.has(tabIdStr)) {
+        writeJson(res, 409, { delivered: false, error: "Target tab currently has an active exclusive page owner" });
+        return;
+      }
+      const wakeupOwner = { wakeup: true };
+      pageOwners.set(tabIdStr, wakeupOwner);
+      let deliveryUncertain = false;
+      try {
+        const deliveredRes = await sendToExtension("deliver_wakeup_hint", {
+          tabId: Number(tabIdStr),
+          expectedUrl,
+          bindingId: expectedBinding,
+          wakeup_hint: wakeupHint,
+        });
+        const ok = Boolean(deliveredRes && deliveredRes.delivered === true);
+        if (!ok) {
+          writeJson(res, 502, { delivered: false, error: "Extension did not confirm wakeup_hint delivery" });
+          return;
+        }
+        writeJson(res, 200, {
+          delivered: true,
+          tab_id: tabIdStr,
+          document_binding_id: expectedBinding,
+          wakeup_id: wakeupHint.wakeup_id,
+          receiver_agent_id: String(deliveredRes.receiver_agent_id || ""),
+          control_plane_status: String(deliveredRes.control_plane_status || ""),
+        });
+      } catch (err) {
+        if (/timed out|disconnected|not connected/i.test(String(err && err.message))) {
+          deliveryUncertain = true;
+        }
+        writeJson(res, 502, { delivered: false, error: (err && err.message) || "Extension deliver_wakeup_hint failed" });
+      } finally {
+        if (!deliveryUncertain && pageOwners.get(tabIdStr) === wakeupOwner) {
           pageOwners.delete(tabIdStr);
         }
       }
