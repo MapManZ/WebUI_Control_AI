@@ -29,7 +29,12 @@ import urllib.error
 import urllib.request
 import uuid
 
-from a2a_autonomous_loop import A2AAutonomousLoop, LoopError
+from a2a_autonomous_loop import (
+    A2AAutonomousLoop,
+    DEFAULT_ALLOWED_CI_WORKFLOWS,
+    LoopError,
+    default_github_actions_verifier,
+)
 from a2a_coordinator import (
     A2ACoordinator,
     AgentIPCClient,
@@ -39,12 +44,51 @@ from a2a_coordinator import (
 from task_store import TaskStore
 
 REPO = "MapManZ/WebUI_Control_AI"
+WORKFLOW_PATH = next(iter(DEFAULT_ALLOWED_CI_WORKFLOWS))
 SHA_1 = "a" * 40
 SHA_2 = "b" * 40
 SHA_3 = "c" * 40
 ALICE_SECRET = "alice_owner_secret_0123456789abcdef"
 OWNER_KEY = "O" * 44
 TRANSPORT_KEY = "T" * 44
+
+
+def _make_ci_run(
+    run_id: str,
+    *,
+    sha: str,
+    pr_number: int = 29,
+    repo: str = REPO,
+    event: str = "pull_request",
+    workflow_path: str = WORKFLOW_PATH,
+    status: str = "completed",
+    conclusion: str = "success",
+    jobs: list[dict] | None = None,
+    pull_requests: list[dict] | None = None,
+    pr_head_sha: str | None = None,
+    returned_run_id: str | None = None,
+    jobs_total_count: int | None = None,
+) -> dict:
+    job_list = jobs if jobs is not None else [
+        {"name": "stdlib", "status": "completed", "conclusion": "success"},
+        {"name": "http", "status": "completed", "conclusion": "success"},
+        {"name": "core", "status": "completed", "conclusion": "success"},
+    ]
+    return {
+        "repo": repo,
+        "pr_head_sha": pr_head_sha if pr_head_sha is not None else sha,
+        "run_id": returned_run_id if returned_run_id is not None else run_id,
+        "head_sha": sha,
+        "event": event,
+        "workflow_path": workflow_path,
+        "workflow_name": "Windows Regression",
+        "pull_requests": pull_requests if pull_requests is not None else [{"number": pr_number, "head_sha": sha}],
+        "status": status,
+        "conclusion": conclusion,
+        "html_url": f"https://github.com/{repo}/actions/runs/{run_id}",
+        "jobs_total_count": jobs_total_count if jobs_total_count is not None else len(job_list),
+        "jobs": job_list,
+    }
 
 
 def _iso(ts: float) -> str:
@@ -175,6 +219,31 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         # Give agy 1 active assigned task so worker2 has lower workload (0 < 1)
         coord.create_task(task_id="T-BUSY", repo=REPO, owner_agent_id="agy", assignee_agent_id="agy")
         coord.create_task(task_id="T-ROUTE-1", repo=REPO, owner_agent_id="agy", pr_number=29, exact_sha=SHA_1)
+
+        # P1-2 Review #6570368721: Missing authoritative PR head at proposal time MUST fail closed
+        with self.assertRaises(LoopError) as no_head_prop:
+            loop.propose_route(
+                task_id="T-ROUTE-1",
+                required_capabilities=["implement"],
+                repo=REPO,
+                branch="feat/p3-route",
+                paths=["extensions/cross_context/a2a_autonomous_loop.py"],
+                base_sha=SHA_1,
+            )
+        self.assertEqual(no_head_prop.exception.code, "missing_authoritative_pr_head")
+
+        # Repo mismatch between proposal and task MUST fail closed
+        with self.assertRaises(LoopError) as bad_repo:
+            loop.propose_route(
+                task_id="T-ROUTE-1",
+                required_capabilities=["implement"],
+                repo="OtherOwner/OtherRepo",
+                branch="feat/p3-route",
+                paths=["extensions/cross_context/a2a_autonomous_loop.py"],
+                base_sha=SHA_1,
+            )
+        self.assertEqual(bad_repo.exception.code, "task_repo_mismatch")
+
         loop.sync_pr_head_and_invalidate(event_key="gh:r:sha1", repo=REPO, pr_number=29, head_sha=SHA_1)
 
         prop = loop.propose_route(
@@ -188,6 +257,18 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         self.assertEqual(prop["status"], "PROPOSED")
         self.assertEqual(prop["proposed_agent_id"], "worker2")
         self.assertEqual(coord.get_task("T-ROUTE-1")["status"], "QUEUED")
+
+        # P1-2 Review #6570368721: Missing/deleted authoritative PR head right before claim MUST fail closed
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("DELETE FROM a2a_github_pr_heads WHERE repo=? AND pr_number=29", (REPO,))
+            raw_db.commit()
+        with self.assertRaises(CoordinatorError) as no_head_claim:
+            clients["worker2"].claim_route_proposal(prop["proposal_id"])
+        self.assertEqual(no_head_claim.exception.code, "missing_authoritative_pr_head")
+        self.assertEqual(coord.get_task("T-ROUTE-1")["status"], "QUEUED")
+
+        # Restore authoritative PR head for remaining checks
+        loop.sync_pr_head_and_invalidate(event_key="gh:r:sha1-restore", repo=REPO, pr_number=29, head_sha=SHA_1)
 
         # Wrong agent cannot claim worker2's proposal
         with self.assertRaises(CoordinatorError) as wrong_claim:
@@ -254,16 +335,105 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         now = float(store.clock())
         loop.sync_pr_head_and_invalidate(event_key="gh:p3:sha1", repo=REPO, pr_number=29, head_sha=SHA_1)
 
-        # P1 Review #6570087117: Mismatched run head_sha rejected with stale_sha
-        runs["run-wrong-sha"] = {
-            "pr_head_sha": SHA_1,
-            "run_id": "run-wrong-sha",
-            "head_sha": SHA_2,
-            "status": "completed",
-            "conclusion": "success",
-            "html_url": f"https://github.com/{REPO}/actions/runs/run-wrong-sha",
-            "jobs": [{"name": "core", "conclusion": "success"}],
-        }
+        # P1-1 Review #6570368721: Comprehensive CI provenance & binding negative tests
+        # 1. Cross-PR / task binding mismatch
+        with self.assertRaises(LoopError) as cross_pr:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=99, exact_sha=SHA_1, run_id="1001"
+            )
+        self.assertEqual(cross_pr.exception.code, "task_pr_mismatch")
+
+        # 2. Wrong returned run_id
+        runs["1002"] = _make_ci_run("1002", sha=SHA_1, returned_run_id="9999")
+        with self.assertRaises(LoopError) as wrong_id:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1002"
+            )
+        self.assertEqual(wrong_id.exception.code, "ci_run_id_mismatch")
+
+        # 3. Run not associated with target PR #29
+        runs["1003"] = _make_ci_run("1003", sha=SHA_1, pull_requests=[{"number": 77, "head_sha": SHA_1}])
+        with self.assertRaises(LoopError) as wrong_pr_assoc:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1003"
+            )
+        self.assertEqual(wrong_pr_assoc.exception.code, "ci_pr_association_mismatch")
+
+        # 4. Disallowed event
+        runs["1004"] = _make_ci_run("1004", sha=SHA_1, event="workflow_dispatch")
+        with self.assertRaises(LoopError) as bad_event:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1004"
+            )
+        self.assertEqual(bad_event.exception.code, "ci_event_not_allowed")
+
+        # 5. Disallowed workflow path
+        runs["1005"] = _make_ci_run("1005", sha=SHA_1, workflow_path=".github/workflows/untrusted.yml")
+        with self.assertRaises(LoopError) as bad_wf:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1005"
+            )
+        self.assertEqual(bad_wf.exception.code, "ci_workflow_not_allowed")
+
+        # 6. Incomplete jobs pagination count
+        runs["1006"] = _make_ci_run("1006", sha=SHA_1, jobs_total_count=5)
+        with self.assertRaises(LoopError) as inc_jobs:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1006"
+            )
+        self.assertEqual(inc_jobs.exception.code, "ci_jobs_incomplete")
+
+        # 7. Multi-page jobs via default_github_actions_verifier: page 1 green, page 2 fails!
+        def _fake_paginated_api(endpoint: str) -> dict:
+            if endpoint == f"repos/{REPO}/pulls/29":
+                return {"head": {"sha": SHA_1}}
+            if endpoint == f"repos/{REPO}/actions/runs/5555":
+                return {
+                    "id": 5555,
+                    "repository": {"full_name": REPO},
+                    "head_sha": SHA_1,
+                    "event": "pull_request",
+                    "path": WORKFLOW_PATH,
+                    "name": "Windows Regression",
+                    "pull_requests": [{"number": 29, "head": {"sha": SHA_1}}],
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": f"https://github.com/{REPO}/actions/runs/5555",
+                }
+            if "jobs?per_page=100&page=1" in endpoint:
+                return {
+                    "total_count": 3,
+                    "jobs": [
+                        {"name": "job-p1-a", "status": "completed", "conclusion": "success"},
+                        {"name": "job-p1-b", "status": "completed", "conclusion": "success"},
+                    ],
+                }
+            if "jobs?per_page=100&page=2" in endpoint:
+                return {
+                    "total_count": 3,
+                    "jobs": [
+                        {"name": "job-p2-fail", "status": "completed", "conclusion": "failure"},
+                    ],
+                }
+            raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+        paginated_loop = A2AAutonomousLoop(
+            coord,
+            github_ci_verifier=lambda r, p, rid: default_github_actions_verifier(
+                r, p, rid, api_get=_fake_paginated_api
+            ),
+        )
+        with self.assertRaises(LoopError) as page2_fail:
+            paginated_loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="5555"
+            )
+        self.assertEqual(page2_fail.exception.code, "ci_failed")
+        self.assertEqual(coord.get_task("T-LOOP-1")["status"], "BLOCKED")
+        # Restore task to IN_PROGRESS for remaining checks
+        coord.transition_task(task_id="T-LOOP-1", new_status="IN_PROGRESS", actor_id="agy", exact_sha=SHA_1)
+
+        # Mismatched run head_sha rejected with stale_sha
+        runs["run-wrong-sha"] = _make_ci_run("run-wrong-sha", sha=SHA_2, pr_head_sha=SHA_1, pull_requests=[{"number": 29, "head_sha": SHA_1}])
         with self.assertRaises(LoopError) as wrong_sha:
             loop.verify_and_record_ci_evidence(
                 task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-wrong-sha"
@@ -271,15 +441,15 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         self.assertEqual(wrong_sha.exception.code, "stale_sha")
 
         # Partial job failure (one job fails even if run claims success) -> ci_failed + BLOCKED
-        runs["run-job-fail"] = {
-            "pr_head_sha": SHA_1,
-            "run_id": "run-job-fail",
-            "head_sha": SHA_1,
-            "status": "completed",
-            "conclusion": "failure",
-            "html_url": f"https://github.com/{REPO}/actions/runs/run-job-fail",
-            "jobs": [{"name": "stdlib", "conclusion": "success"}, {"name": "core", "conclusion": "failure"}],
-        }
+        runs["run-job-fail"] = _make_ci_run(
+            "run-job-fail",
+            sha=SHA_1,
+            conclusion="failure",
+            jobs=[
+                {"name": "stdlib", "status": "completed", "conclusion": "success"},
+                {"name": "core", "status": "completed", "conclusion": "failure"},
+            ],
+        )
         with self.assertRaises(LoopError) as ci_fail:
             loop.verify_and_record_ci_evidence(
                 task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-job-fail"
@@ -290,15 +460,7 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         # Re-open for SHA_2 and verify green GitHub Actions CI run
         coord.transition_task(task_id="T-LOOP-1", new_status="IN_PROGRESS", actor_id="agy", exact_sha=SHA_2)
         loop.sync_pr_head_and_invalidate(event_key="gh:p3:sha2", repo=REPO, pr_number=29, head_sha=SHA_2)
-        runs["run-ok-2"] = {
-            "pr_head_sha": SHA_2,
-            "run_id": "run-ok-2",
-            "head_sha": SHA_2,
-            "status": "completed",
-            "conclusion": "success",
-            "html_url": f"https://github.com/{REPO}/actions/runs/run-ok-2",
-            "jobs": [{"name": "stdlib", "conclusion": "success"}, {"name": "http", "conclusion": "success"}, {"name": "core", "conclusion": "success"}],
-        }
+        runs["run-ok-2"] = _make_ci_run("run-ok-2", sha=SHA_2)
         ev = loop.verify_and_record_ci_evidence(
             task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_2, run_id="run-ok-2"
         )
@@ -356,20 +518,31 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         self.assertEqual(inv["stale_approvals_marked"], 1)
 
     def test_03_bounded_autonomous_loop_lifecycle_and_rework_cycle_budget(self):
-        """P1 Review #6570087117: Proves loop controller enforces contract lifecycle transitions
-        and max_rework_cycles exhaustion (moving both loop and task to BLOCKED)."""
+        """P1-3 Review #6570368721: Proves loop controller enforces fail-closed PR head,
+        continuous active claim/lease revalidation, actual independent REVIEW_VERDICT,
+        PASS-cannot-REWORK guard, and max_rework_cycles exhaustion."""
         store, coord, loop, _base_url, clients, runs = self._setup_cluster()
         task = coord.create_task(
             task_id="T-CTRL-1", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui",
             pr_number=29, exact_sha=SHA_1, max_turns=5,
         )
         now = float(store.clock())
+
+        # 1. start_loop() fails closed when authoritative PR head is missing
+        with self.assertRaises(LoopError) as start_no_head:
+            loop.start_loop(task_id="T-CTRL-1", exact_sha=SHA_1, max_rework_cycles=1)
+        self.assertEqual(start_no_head.exception.code, "missing_authoritative_pr_head")
+
         loop.sync_pr_head_and_invalidate(event_key="gh:ctrl:sha1", repo=REPO, pr_number=29, head_sha=SHA_1)
-        clients["agy"].acquire_claim(
+
+        # 2. start_loop() fails closed on stale SHA
+        with self.assertRaises(LoopError) as start_stale:
+            loop.start_loop(task_id="T-CTRL-1", exact_sha=SHA_2, max_rework_cycles=1)
+        self.assertEqual(start_stale.exception.code, "stale_sha")
+
+        cl = clients["agy"].acquire_claim(
             task_id="T-CTRL-1", repo=REPO, branch="feat/ctrl", paths=["docs/ctrl.md"], base_sha=SHA_1
         )
-
-        # Start loop with max_rework_cycles=1
         st = loop.start_loop(task_id="T-CTRL-1", exact_sha=SHA_1, max_rework_cycles=1)
         self.assertEqual(st["stage"], "DELEGATE")
 
@@ -378,8 +551,30 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
             loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="OWNER_NOTIFICATION", exact_sha=SHA_1)
         self.assertEqual(skip_err.exception.code, "invalid_loop_transition")
 
-        # Legal: DELEGATE -> IMPLEMENT -> CI_EVIDENCE
+        # Legal: DELEGATE -> IMPLEMENT
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_1)
+
+        # 3. Missing authoritative PR head mid-loop fails closed
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("DELETE FROM a2a_github_pr_heads WHERE repo=? AND pr_number=29", (REPO,))
+            raw_db.commit()
+        with self.assertRaises(LoopError) as adv_no_head:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_1)
+        self.assertEqual(adv_no_head.exception.code, "missing_authoritative_pr_head")
+        loop.sync_pr_head_and_invalidate(event_key="gh:ctrl:sha1-b", repo=REPO, pr_number=29, head_sha=SHA_1)
+
+        # 4. Expired claim/lease between IMPLEMENT -> CI_EVIDENCE fails closed!
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_claims SET expires_at=? WHERE claim_id=?", (now - 10.0, cl["claim_id"]))
+            raw_db.commit()
+        with self.assertRaises(LoopError) as exp_claim:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_1)
+        self.assertEqual(exp_claim.exception.code, "missing_active_claim")
+        # Restore lease expiry
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_claims SET expires_at=? WHERE claim_id=?", (now + 3600.0, cl["claim_id"]))
+            raw_db.commit()
+
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_1)
 
         # CI_EVIDENCE -> REVIEW_REQUEST without verified CI fails closed
@@ -387,13 +582,8 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
             loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_REQUEST", exact_sha=SHA_1)
         self.assertEqual(no_ci.exception.code, "missing_ci_evidence")
 
-        # Verify green CI -> REVIEW_REQUEST -> REVIEW_VERDICT -> REWORK (cycle 1/1)
-        runs["run-ctrl-1"] = {
-            "pr_head_sha": SHA_1, "run_id": "run-ctrl-1", "head_sha": SHA_1,
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{REPO}/actions/runs/run-ctrl-1",
-            "jobs": [{"name": "core", "conclusion": "success"}],
-        }
+        # Verify green CI -> REVIEW_REQUEST
+        runs["run-ctrl-1"] = _make_ci_run("run-ctrl-1", sha=SHA_1)
         loop.verify_and_record_ci_evidence(
             task_id="T-CTRL-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="run-ctrl-1"
         )
@@ -408,23 +598,40 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
                 "payload": {"content_type": "application/json", "body": {"review": 1}},
             }
         )
+
+        # 5. REVIEW_REQUEST -> REVIEW_VERDICT without actual REVIEW_VERDICT fails closed!
+        with self.assertRaises(LoopError) as no_verdict:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_VERDICT", exact_sha=SHA_1)
+        self.assertEqual(no_verdict.exception.code, "missing_review_verdict")
+
+        # Independent reviewer submits BLOCKED verdict -> REVIEW_VERDICT succeeds
+        clients["webui"].submit_message(
+            {
+                "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
+                "correlation_id": task["correlation_id"], "task_id": "T-CTRL-1",
+                "sender_id": "webui", "target_id": "agy", "msg_type": "REVIEW_VERDICT",
+                "sequence": 2, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "repo": REPO, "pr_number": 29, "exact_sha": SHA_1,
+                "payload": {"content_type": "application/json", "body": {"verdict": "BLOCKED", "findings": ["P1"]}},
+            }
+        )
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_VERDICT", exact_sha=SHA_1)
 
-        # First rework cycle (1/1) succeeds
+        # BLOCKED verdict cannot advance to OWNER_NOTIFICATION
+        with self.assertRaises(LoopError) as blocked_notify:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="OWNER_NOTIFICATION", exact_sha=SHA_1)
+        self.assertEqual(blocked_notify.exception.code, "missing_review_pass")
+
+        # First rework cycle (1/1) succeeds on BLOCKED verdict
         rw1 = loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REWORK", exact_sha=SHA_1)
         self.assertEqual(rw1["stage"], "REWORK")
         self.assertEqual(rw1["rework_cycles"], 1)
 
-        # Re-enter IMPLEMENT -> CI_EVIDENCE -> REVIEW_REQUEST -> REVIEW_VERDICT -> 2nd REWORK exhausts budget!
+        # Re-enter IMPLEMENT -> CI_EVIDENCE -> REVIEW_REQUEST -> REVIEW_VERDICT on SHA_2
         loop.sync_pr_head_and_invalidate(event_key="gh:ctrl:sha2", repo=REPO, pr_number=29, head_sha=SHA_2)
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_2)
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
-        runs["run-ctrl-2"] = {
-            "pr_head_sha": SHA_2, "run_id": "run-ctrl-2", "head_sha": SHA_2,
-            "status": "completed", "conclusion": "success",
-            "html_url": f"https://github.com/{REPO}/actions/runs/run-ctrl-2",
-            "jobs": [{"name": "core", "conclusion": "success"}],
-        }
+        runs["run-ctrl-2"] = _make_ci_run("run-ctrl-2", sha=SHA_2)
         loop.verify_and_record_ci_evidence(
             task_id="T-CTRL-1", repo=REPO, pr_number=29, exact_sha=SHA_2, run_id="run-ctrl-2"
         )
@@ -434,17 +641,71 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
                 "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
                 "correlation_id": task["correlation_id"], "task_id": "T-CTRL-1",
                 "sender_id": "agy", "target_id": "webui", "msg_type": "REVIEW_REQUEST",
-                "sequence": 2, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "sequence": 3, "created_at": _iso(now), "expires_at": _iso(now + 600),
                 "repo": REPO, "pr_number": 29, "exact_sha": SHA_2,
                 "payload": {"content_type": "application/json", "body": {"review": 2}},
             }
         )
+        clients["webui"].submit_message(
+            {
+                "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
+                "correlation_id": task["correlation_id"], "task_id": "T-CTRL-1",
+                "sender_id": "webui", "target_id": "agy", "msg_type": "REVIEW_VERDICT",
+                "sequence": 4, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "repo": REPO, "pr_number": 29, "exact_sha": SHA_2,
+                "payload": {"content_type": "application/json", "body": {"verdict": "BLOCKED", "findings": ["P1-still"]}},
+            }
+        )
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REVIEW_VERDICT", exact_sha=SHA_2)
+        # 2nd REWORK exhausts max_rework_cycles=1 -> BLOCKED
         with self.assertRaises(LoopError) as rw_exh:
             loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="REWORK", exact_sha=SHA_2)
         self.assertEqual(rw_exh.exception.code, "rework_budget_exhausted")
         self.assertEqual(loop.get_loop_state("T-CTRL-1")["stage"], "BLOCKED")
         self.assertEqual(coord.get_task("T-CTRL-1")["status"], "BLOCKED")
+
+        # 6. PASS verdict MUST NOT enter REWORK, and CAN enter OWNER_NOTIFICATION
+        task2 = coord.create_task(
+            task_id="T-CTRL-PASS", repo=REPO, owner_agent_id="agy", assignee_agent_id="webui",
+            pr_number=29, exact_sha=SHA_2, max_turns=5,
+        )
+        clients["agy"].acquire_claim(
+            task_id="T-CTRL-PASS", repo=REPO, branch="feat/ctrl-pass", paths=["docs/ctrl_pass.md"], base_sha=SHA_2
+        )
+        loop.start_loop(task_id="T-CTRL-PASS", exact_sha=SHA_2, max_rework_cycles=1)
+        loop.advance_loop_stage(task_id="T-CTRL-PASS", target_stage="IMPLEMENT", exact_sha=SHA_2)
+        loop.advance_loop_stage(task_id="T-CTRL-PASS", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
+        runs["run-ctrl-pass"] = _make_ci_run("run-ctrl-pass", sha=SHA_2)
+        loop.verify_and_record_ci_evidence(
+            task_id="T-CTRL-PASS", repo=REPO, pr_number=29, exact_sha=SHA_2, run_id="run-ctrl-pass"
+        )
+        loop.advance_loop_stage(task_id="T-CTRL-PASS", target_stage="REVIEW_REQUEST", exact_sha=SHA_2)
+        clients["agy"].submit_message(
+            {
+                "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
+                "correlation_id": task2["correlation_id"], "task_id": "T-CTRL-PASS",
+                "sender_id": "agy", "target_id": "webui", "msg_type": "REVIEW_REQUEST",
+                "sequence": 1, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "repo": REPO, "pr_number": 29, "exact_sha": SHA_2,
+                "payload": {"content_type": "application/json", "body": {"review": 1}},
+            }
+        )
+        clients["webui"].submit_message(
+            {
+                "schema_version": CONTRACT_VERSION, "message_id": str(uuid.uuid4()),
+                "correlation_id": task2["correlation_id"], "task_id": "T-CTRL-PASS",
+                "sender_id": "webui", "target_id": "agy", "msg_type": "REVIEW_VERDICT",
+                "sequence": 2, "created_at": _iso(now), "expires_at": _iso(now + 600),
+                "repo": REPO, "pr_number": 29, "exact_sha": SHA_2,
+                "payload": {"content_type": "application/json", "body": {"verdict": "PASS"}},
+            }
+        )
+        loop.advance_loop_stage(task_id="T-CTRL-PASS", target_stage="REVIEW_VERDICT", exact_sha=SHA_2)
+        with self.assertRaises(LoopError) as pass_rework:
+            loop.advance_loop_stage(task_id="T-CTRL-PASS", target_stage="REWORK", exact_sha=SHA_2)
+        self.assertEqual(pass_rework.exception.code, "rework_not_required")
+        notified = loop.advance_loop_stage(task_id="T-CTRL-PASS", target_stage="OWNER_NOTIFICATION", exact_sha=SHA_2)
+        self.assertEqual(notified["stage"], "OWNER_NOTIFICATION")
 
     def test_04_context_handoff_integrity_zero_credentials_and_no_authority_escalation(self):
         store, coord, loop, _base_url, clients, _runs = self._setup_cluster()
