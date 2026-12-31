@@ -57,7 +57,7 @@ DEFAULT_ALLOWED_CI_EVENTS = frozenset({"pull_request"})
 DEFAULT_ALLOWED_CI_WORKFLOWS = frozenset({".github/workflows/windows-regression.yml"})
 _ALLOWED_GH_API_FIELDS = frozenset({"per_page", "page"})
 _ALLOWED_GH_API_PATH_RE = re.compile(
-    r"^repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pulls/[0-9]{1,12}|actions/runs/[0-9]{1,20}(?:/jobs)?)$"
+    r"^repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pulls/[0-9]{1,12}|actions/runs/[0-9]{1,20}(?:/jobs)?)$"
 )
 _WINDOWS_DISALLOWED_SHIM_SUFFIXES = frozenset({".cmd", ".bat", ".ps1", ".com"})
 _GH_MAX_PER_PAGE = 100
@@ -149,11 +149,10 @@ def build_gh_api_command(
         raise LoopError("gh_executable_invalid", f"Invalid GitHub CLI executable path: {gh_exe!r}")
     if os.path.splitext(gh_exe)[1].lower() in _WINDOWS_DISALLOWED_SHIM_SUFFIXES:
         raise LoopError("gh_executable_invalid", f"Refusing shell shim executable: {gh_exe!r}")
-    if (
-        not isinstance(api_path, str)
-        or api_path.startswith("-")
-        or not _ALLOWED_GH_API_PATH_RE.fullmatch(api_path)
-    ):
+    if not isinstance(api_path, str) or api_path.startswith("-"):
+        raise LoopError("invalid_gh_api_endpoint", f"Disallowed GitHub API path: {api_path!r}")
+    match = _ALLOWED_GH_API_PATH_RE.fullmatch(api_path)
+    if match is None or match.group(1) in (".", "..") or match.group(2) in (".", ".."):
         raise LoopError("invalid_gh_api_endpoint", f"Disallowed GitHub API path: {api_path!r}")
     cmd = [gh_exe, "api", "-X", "GET", api_path]
     if params:
@@ -175,6 +174,13 @@ def build_gh_api_command(
     return cmd
 
 
+def _is_valid_repo_slug(repo: Any) -> bool:
+    if not isinstance(repo, str) or not _REPO_RE.fullmatch(repo):
+        return False
+    owner, name = repo.split("/", 1)
+    return owner not in (".", "..") and name not in (".", "..")
+
+
 def fetch_paginated_github_jobs(
     api_get: Callable[[str], dict[str, Any]],
     repo: str,
@@ -185,7 +191,7 @@ def fetch_paginated_github_jobs(
     api_get_params: Callable[[str, dict[str, int]], dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Fetch every page of GitHub Actions run jobs, failing closed on incomplete pagination."""
-    if not _REPO_RE.fullmatch(repo):
+    if not _is_valid_repo_slug(repo):
         raise LoopError("invalid_input", f"Invalid repo: {repo!r}")
     if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{1,20}", run_id):
         raise LoopError("invalid_input", "run_id must be a numeric GitHub Actions run ID")
@@ -240,7 +246,7 @@ def default_github_actions_verifier(
     api_get: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Fetch authoritative PR head SHA, Actions run provenance, and ALL paginated jobs via `gh api`."""
-    if not _REPO_RE.fullmatch(repo) or type(pr_number) is not int or pr_number < 1:
+    if not _is_valid_repo_slug(repo) or type(pr_number) is not int or pr_number < 1:
         raise LoopError("invalid_input", "Invalid repo or pr_number for GitHub API verification")
     if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{1,20}", run_id):
         raise LoopError("invalid_input", "run_id must be a numeric GitHub Actions run ID")

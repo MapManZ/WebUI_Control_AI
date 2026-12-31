@@ -976,7 +976,7 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         )
         self.assertTrue(all("&" not in part and "?" not in part for part in cmd))
 
-        # 4. Rejects &, ;, |, quotes, leading dash, query strings, and traversal in path/exe
+        # 4. Rejects &, ;, |, quotes, leading dash, query strings, dot-segments, and traversal in path/exe
         for bad_path in (
             f"repos/{REPO}/actions/runs/1/jobs?per_page=100&page=1",
             f"repos/{REPO}/actions/runs/1&whoami",
@@ -986,6 +986,13 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
             f'repos/{REPO}/actions/runs/"1"',
             "-XDELETE",
             f"repos/{REPO}/../evil/pulls/1",
+            "repos/./WebUI_Control_AI/pulls/1",
+            "repos/../WebUI_Control_AI/pulls/1",
+            "repos/MapManZ/./pulls/1",
+            "repos/MapManZ/../pulls/1",
+            "repos/./../actions/runs/1",
+            "repos/MapManZ/./actions/runs/1/jobs",
+            "repos/../MapManZ/actions/runs/1/jobs",
         ):
             with self.assertRaises(LoopError) as bad_path_err:
                 build_gh_api_command(str(gh_exe), bad_path)
@@ -1078,11 +1085,16 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
             ],
         )
 
-        # Injection attempts in repo / run_id are rejected before subprocess.run is called
+        # Injection & dot-segment attempts in repo / run_id are rejected before subprocess.run is called
         with mock.patch("a2a_autonomous_loop.subprocess.run") as spy_run:
             for bad_repo, bad_rid in (
                 ("MapManZ/WebUI&whoami", "5555"),
                 ("MapManZ/WebUI;calc", "5555"),
+                ("./WebUI_Control_AI", "5555"),
+                ("../WebUI_Control_AI", "5555"),
+                ("MapManZ/.", "5555"),
+                ("MapManZ/..", "5555"),
+                ("./..", "5555"),
                 (REPO, "5555&whoami"),
                 (REPO, "-5555"),
                 (REPO, "5555|echo"),
