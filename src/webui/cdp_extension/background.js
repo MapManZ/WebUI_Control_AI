@@ -299,6 +299,74 @@ async function handleAction(action, payload) {
     };
   }
 
+  if (action === "deliver_wakeup_hint") {
+    const tabId = Number(payload && payload.tabId);
+    if (!Number.isInteger(tabId) || tabId <= 0) {
+      throw new Error("Invalid tabId for deliver_wakeup_hint");
+    }
+    if (typeof payload.bindingId !== "string" || !/^[a-f0-9]{48}$/.test(payload.bindingId)) {
+      throw new Error("Missing trusted relay document binding for deliver_wakeup_hint");
+    }
+    const wakeupHint = payload && payload.wakeup_hint;
+    if (!wakeupHint || typeof wakeupHint !== "object" || Array.isArray(wakeupHint) ||
+        typeof wakeupHint.wakeup_id !== "string" || !wakeupHint.wakeup_id.trim()) {
+      throw new Error("Invalid wakeup_hint for deliver_wakeup_hint");
+    }
+    const existing = documentBindings.get(tabId);
+    if (!existing || existing.invalid || existing.bindingId !== payload.bindingId) {
+      throw new Error("Local document binding missing, invalidated, or mismatched for deliver_wakeup_hint");
+    }
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || !isAllowedWebUiUrl(tab.url)) {
+      throw new Error("Blocked tab origin: not an allowlisted WebUI tab");
+    }
+    if (!isAllowedSpaTransition(existing.url, tab.url) ||
+        !isAllowedSpaTransition(payload.expectedUrl, tab.url) ||
+        (tab.pendingUrl && !isAllowedSpaTransition(existing.url, tab.pendingUrl))) {
+      existing.invalid = true;
+      throw new Error("Browser target binding changed or stale navigation detected during deliver_wakeup_hint");
+    }
+    const bound = await bindDocument(tabId, payload.bindingId, tab.url);
+    const current = await chrome.tabs.get(tabId);
+    if (!current || current.url !== tab.url || (current.pendingUrl && current.pendingUrl !== current.url) ||
+        bound.invalid || !attachedTabs.has(tabId)) {
+      bound.invalid = true;
+      throw new Error("Browser target changed before deliver_wakeup_hint evaluation");
+    }
+    const expr =
+      "(() => {" +
+      "const hint = " + JSON.stringify(wakeupHint) + ";" +
+      "const expectedUrl = " + JSON.stringify(tab.url) + ";" +
+      "const actualUrl = String((typeof location !== 'undefined' && location.href) || '');" +
+      "if (actualUrl && actualUrl !== expectedUrl) return { delivered: false, error: 'url_mismatch' };" +
+      "let ack = false;" +
+      "if (typeof window !== 'undefined' && typeof window.__orchestraA2AWakeupReceive === 'function') {" +
+      "  const res = window.__orchestraA2AWakeupReceive(hint);" +
+      "  ack = Boolean(res && res.accepted === true && String(res.wakeup_id || '') === hint.wakeup_id);" +
+      "} else if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {" +
+      "  const ev = new CustomEvent('orchestra:a2a_wakeup_hint', { detail: hint, cancelable: true });" +
+      "  ack = window.dispatchEvent(ev) === false;" +
+      "}" +
+      "return { delivered: ack, wakeup_id: ack ? hint.wakeup_id : '', url: actualUrl || expectedUrl };" +
+      "})()";
+    const evalResp = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: expr,
+      returnByValue: true,
+      uniqueContextId: bound.uniqueId,
+    });
+    const val = (evalResp && evalResp.result && evalResp.result.value) || {};
+    if (!val || val.delivered !== true || String(val.wakeup_id || "") !== wakeupHint.wakeup_id) {
+      throw new Error("Target document did not acknowledge wakeup_hint delivery");
+    }
+    return {
+      delivered: true,
+      tab_id: String(tabId),
+      url: tab.url,
+      document_binding_id: bound.bindingId,
+      wakeup_id: wakeupHint.wakeup_id,
+    };
+  }
+
   if (action === "cdp_command") {
     const tabId = Number(payload && payload.tabId);
     const method = String((payload && payload.method) || "");
