@@ -383,6 +383,74 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
             )
         self.assertEqual(inc_jobs.exception.code, "ci_jobs_incomplete")
 
+        # 6b. P1-1 Review #6570484784: Missing/empty PR association head_sha MUST fail closed
+        for bad_pr_id, bad_prs in (
+            ("1007", [{"number": 29}]),
+            ("1008", [{"number": 29, "head_sha": ""}]),
+            ("1009", [{"number": 29, "head_sha": SHA_1}, {"number": 29, "head_sha": ""}]),
+        ):
+            runs[bad_pr_id] = _make_ci_run(bad_pr_id, sha=SHA_1, pull_requests=bad_prs)
+            with self.assertRaises(LoopError) as bad_pr_err:
+                loop.verify_and_record_ci_evidence(
+                    task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id=bad_pr_id
+                )
+            self.assertEqual(bad_pr_err.exception.code, "ci_pr_association_mismatch")
+
+        # 6c. P1-1 Review #6570484784: Missing/empty job status or conclusion, or missing total_count MUST fail closed
+        runs["1010"] = _make_ci_run(
+            "1010", sha=SHA_1, jobs=[{"name": "core", "conclusion": "success"}]
+        )
+        with self.assertRaises(LoopError) as miss_status:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1010"
+            )
+        self.assertEqual(miss_status.exception.code, "ci_jobs_incomplete")
+
+        runs["1011"] = _make_ci_run(
+            "1011", sha=SHA_1, jobs=[{"name": "core", "status": "", "conclusion": "success"}]
+        )
+        with self.assertRaises(LoopError) as empty_status:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1011"
+            )
+        self.assertEqual(empty_status.exception.code, "ci_jobs_incomplete")
+
+        runs["1012"] = _make_ci_run(
+            "1012", sha=SHA_1, jobs=[{"name": "core", "status": "completed"}]
+        )
+        with self.assertRaises(LoopError) as miss_conc:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1012"
+            )
+        self.assertEqual(miss_conc.exception.code, "ci_jobs_incomplete")
+
+        runs["1013"] = _make_ci_run("1013", sha=SHA_1)
+        del runs["1013"]["jobs_total_count"]
+        with self.assertRaises(LoopError) as miss_total:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1013"
+            )
+        self.assertEqual(miss_total.exception.code, "ci_jobs_incomplete")
+
+        # Verify none of the rejected incomplete runs created a VALID row
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            cnt = raw_db.execute(
+                "SELECT COUNT(*) FROM a2a_ci_evidence WHERE task_id='T-LOOP-1' AND status='VALID'"
+            ).fetchone()[0]
+        self.assertEqual(cnt, 0)
+
+        # 6d. Non-completed job status (in_progress) MUST fail closed with ci_failed -> BLOCKED
+        runs["1014"] = _make_ci_run(
+            "1014", sha=SHA_1, jobs=[{"name": "core", "status": "in_progress", "conclusion": "success"}]
+        )
+        with self.assertRaises(LoopError) as inprog_job:
+            loop.verify_and_record_ci_evidence(
+                task_id="T-LOOP-1", repo=REPO, pr_number=29, exact_sha=SHA_1, run_id="1014"
+            )
+        self.assertEqual(inprog_job.exception.code, "ci_failed")
+        self.assertEqual(coord.get_task("T-LOOP-1")["status"], "BLOCKED")
+        coord.transition_task(task_id="T-LOOP-1", new_status="IN_PROGRESS", actor_id="agy", exact_sha=SHA_1)
+
         # 7. Multi-page jobs via default_github_actions_verifier: page 1 green, page 2 fails!
         def _fake_paginated_api(endpoint: str) -> dict:
             if endpoint == f"repos/{REPO}/pulls/29":
@@ -543,8 +611,16 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
         cl = clients["agy"].acquire_claim(
             task_id="T-CTRL-1", repo=REPO, branch="feat/ctrl", paths=["docs/ctrl.md"], base_sha=SHA_1
         )
-        st = loop.start_loop(task_id="T-CTRL-1", exact_sha=SHA_1, max_rework_cycles=1)
+        st = loop.start_loop(
+            task_id="T-CTRL-1",
+            exact_sha=SHA_1,
+            max_rework_cycles=1,
+            claim_id=cl["claim_id"],
+            expected_epoch=cl["lease_epoch"],
+        )
         self.assertEqual(st["stage"], "DELEGATE")
+        self.assertEqual(st["claim_id"], cl["claim_id"])
+        self.assertEqual(st["lease_epoch"], 1)
 
         # Illegal stage skip (DELEGATE -> OWNER_NOTIFICATION) rejected
         with self.assertRaises(LoopError) as skip_err:
@@ -629,7 +705,83 @@ class A2AAutonomousLoopPhase3Tests(unittest.TestCase):
 
         # Re-enter IMPLEMENT -> CI_EVIDENCE -> REVIEW_REQUEST -> REVIEW_VERDICT on SHA_2
         loop.sync_pr_head_and_invalidate(event_key="gh:ctrl:sha2", repo=REPO, pr_number=29, head_sha=SHA_2)
-        loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_2)
+
+        # P1-3 Review #6570484784: Still-unexpired old-SHA claim MUST NOT authorize transition on SHA_2!
+        with self.assertRaises(LoopError) as old_claim_auto:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_2)
+        self.assertEqual(old_claim_auto.exception.code, "stale_claim_sha")
+        with self.assertRaises(LoopError) as old_claim_explicit:
+            loop.advance_loop_stage(
+                task_id="T-CTRL-1", target_stage="IMPLEMENT", exact_sha=SHA_2, claim_id=cl["claim_id"]
+            )
+        self.assertEqual(old_claim_explicit.exception.code, "stale_claim_sha")
+
+        # Acquire a fresh claim bound to SHA_2 and roll the loop onto it
+        cl2 = clients["agy"].acquire_claim(
+            task_id="T-CTRL-1", repo=REPO, branch="feat/ctrl", paths=["docs/ctrl.md"], base_sha=SHA_2
+        )
+        impl2 = loop.advance_loop_stage(
+            task_id="T-CTRL-1",
+            target_stage="IMPLEMENT",
+            exact_sha=SHA_2,
+            claim_id=cl2["claim_id"],
+            expected_epoch=cl2["lease_epoch"],
+        )
+        self.assertEqual(impl2["claim_id"], cl2["claim_id"])
+        self.assertEqual(impl2["lease_epoch"], 1)
+
+        # Old claim_id rejected on SHA_2 even if referenced explicitly
+        with self.assertRaises(LoopError) as old_mismatch:
+            loop.advance_loop_stage(
+                task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2, claim_id=cl["claim_id"]
+            )
+        self.assertEqual(old_mismatch.exception.code, "claim_mismatch")
+
+        # P1-3 Review #6570484784: Claim repo mismatch fails closed
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_claims SET repo='Other/Repo' WHERE claim_id=?", (cl2["claim_id"],))
+            raw_db.commit()
+        with self.assertRaises(LoopError) as bad_cl_repo:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
+        self.assertEqual(bad_cl_repo.exception.code, "claim_repo_mismatch")
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_claims SET repo=? WHERE claim_id=?", (REPO, cl2["claim_id"]))
+            raw_db.commit()
+
+        # P1-3 Review #6570484784: Renewing claim bumps fencing epoch (1 -> 2); stale epoch MUST fail closed
+        renewed = clients["agy"].renew_claim(claim_id=cl2["claim_id"], expected_epoch=1)
+        self.assertEqual(renewed["lease_epoch"], 2)
+        with self.assertRaises(LoopError) as stale_ep_unbound:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
+        self.assertEqual(stale_ep_unbound.exception.code, "stale_epoch")
+        with self.assertRaises(LoopError) as stale_ep_arg:
+            loop.advance_loop_stage(
+                task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2, expected_epoch=1
+            )
+        self.assertEqual(stale_ep_arg.exception.code, "stale_epoch")
+        with self.assertRaises(LoopError) as stale_rebind:
+            loop.rebind_loop_claim(
+                task_id="T-CTRL-1", exact_sha=SHA_2, claim_id=cl2["claim_id"], expected_epoch=1
+            )
+        self.assertEqual(stale_rebind.exception.code, "stale_epoch")
+
+        # Explicitly rebind to the authoritative epoch 2
+        rebound = loop.rebind_loop_claim(
+            task_id="T-CTRL-1", exact_sha=SHA_2, claim_id=cl2["claim_id"], expected_epoch=2
+        )
+        self.assertEqual(rebound["lease_epoch"], 2)
+
+        # Revoked claim MUST fail closed
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_claims SET status='REVOKED' WHERE claim_id=?", (cl2["claim_id"],))
+            raw_db.commit()
+        with self.assertRaises(LoopError) as revoked_cl:
+            loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
+        self.assertEqual(revoked_cl.exception.code, "claim_inactive")
+        with closing(sqlite3.connect(store.db_path)) as raw_db:
+            raw_db.execute("UPDATE a2a_claims SET status='ACTIVE' WHERE claim_id=?", (cl2["claim_id"],))
+            raw_db.commit()
+
         loop.advance_loop_stage(task_id="T-CTRL-1", target_stage="CI_EVIDENCE", exact_sha=SHA_2)
         runs["run-ctrl-2"] = _make_ci_run("run-ctrl-2", sha=SHA_2)
         loop.verify_and_record_ci_evidence(

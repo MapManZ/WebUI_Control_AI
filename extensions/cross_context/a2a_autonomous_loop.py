@@ -338,6 +338,8 @@ class A2AAutonomousLoop:
                     rework_cycles INTEGER NOT NULL DEFAULT 0,
                     max_rework_cycles INTEGER NOT NULL DEFAULT 2,
                     current_sha TEXT,
+                    claim_id TEXT,
+                    lease_epoch INTEGER,
                     updated_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS a2a_context_handoffs(
@@ -373,6 +375,13 @@ class A2AAutonomousLoop:
                 );
                 """
             )
+            loop_cols = {
+                row[1] for row in db.execute("PRAGMA table_info(a2a_loop_runs)").fetchall()
+            }
+            if "claim_id" not in loop_cols:
+                db.execute("ALTER TABLE a2a_loop_runs ADD COLUMN claim_id TEXT")
+            if "lease_epoch" not in loop_cols:
+                db.execute("ALTER TABLE a2a_loop_runs ADD COLUMN lease_epoch INTEGER")
 
     # ------------------------------------------------------------------
     # 1. Capability-Based Routing (Proposal -> Atomic Claim)
@@ -776,18 +785,22 @@ class A2AAutonomousLoop:
         if api_workflow_path not in self._allowed_ci_workflows:
             raise LoopError("ci_workflow_not_allowed", f"Workflow path {api_workflow_path!r} is not in allowlist")
 
+        # P1-1 Review #6570484784: Every matching PR association entry must include a
+        # non-empty head_sha exactly equal to exact_sha (never fail open on missing SHA).
         pull_requests = verified.get("pull_requests")
-        pr_associated = False
-        if isinstance(pull_requests, list):
-            for pr_ref in pull_requests:
-                if not isinstance(pr_ref, dict):
-                    continue
-                if pr_ref.get("number") == pr_number:
-                    pr_ref_sha = str(pr_ref.get("head_sha") or "")
-                    if not pr_ref_sha or pr_ref_sha == exact_sha:
-                        pr_associated = True
-                        break
-        if not pr_associated:
+        matching_pr_refs = [
+            pr_ref
+            for pr_ref in (pull_requests if isinstance(pull_requests, list) else [])
+            if isinstance(pr_ref, dict)
+            and type(pr_ref.get("number")) is int
+            and pr_ref.get("number") == pr_number
+        ]
+        if not matching_pr_refs or any(
+            not isinstance(pr_ref.get("head_sha"), str)
+            or not pr_ref.get("head_sha").strip()
+            or pr_ref.get("head_sha") != exact_sha
+            for pr_ref in matching_pr_refs
+        ):
             raise LoopError(
                 "ci_pr_association_mismatch",
                 f"GitHub Actions run {run_id} is not associated with {repo}#{pr_number}@{exact_sha[:12]}",
@@ -806,20 +819,34 @@ class A2AAutonomousLoop:
             )
         if not isinstance(jobs, list) or len(jobs) == 0:
             raise LoopError("ci_jobs_incomplete", f"GitHub Actions run {run_id} returned no jobs")
-        if "jobs_total_count" in verified:
-            total_jobs = verified.get("jobs_total_count")
-            if type(total_jobs) is not int or total_jobs != len(jobs):
+        total_jobs = verified.get("jobs_total_count")
+        if type(total_jobs) is not int or total_jobs != len(jobs):
+            raise LoopError(
+                "ci_jobs_incomplete",
+                f"GitHub Actions run {run_id} jobs count mismatch ({len(jobs)} != {total_jobs})",
+            )
+        # P1-1 Review #6570484784: Require every job to provide non-empty status and conclusion.
+        for j in jobs:
+            if not isinstance(j, dict):
+                raise LoopError("ci_jobs_incomplete", f"GitHub Actions run {run_id} contains non-object job entry")
+            j_status = j.get("status")
+            j_conclusion = j.get("conclusion")
+            if not isinstance(j_status, str) or not j_status.strip():
                 raise LoopError(
                     "ci_jobs_incomplete",
-                    f"GitHub Actions run {run_id} jobs count mismatch ({len(jobs)} != {total_jobs})",
+                    f"GitHub Actions run {run_id} job {j.get('name')!r} missing required status",
+                )
+            if not isinstance(j_conclusion, str) or not j_conclusion.strip():
+                raise LoopError(
+                    "ci_jobs_incomplete",
+                    f"GitHub Actions run {run_id} job {j.get('name')!r} missing required conclusion",
                 )
         all_jobs_ok = (
             api_status == "completed"
             and api_conclusion == "success"
             and all(
-                isinstance(j, dict)
-                and (not j.get("status") or str(j.get("status")).lower() == "completed")
-                and str(j.get("conclusion") or "").lower() == "success"
+                j["status"].strip().lower() == "completed"
+                and j["conclusion"].strip().lower() == "success"
                 for j in jobs
             )
         )
@@ -969,19 +996,74 @@ class A2AAutonomousLoop:
         elif task["exact_sha"] and task["exact_sha"] != exact_sha:
             raise LoopError("stale_sha", f"Loop SHA {exact_sha} != task exact_sha {task['exact_sha']}")
 
-    def _assert_active_claim_and_authority(self, db, *, task_id: str, now: float) -> None:
-        """Revalidate active non-expired claim and active participant/agent authority."""
+    def _resolve_and_verify_claim(
+        self,
+        db,
+        *,
+        task,
+        exact_sha: str,
+        now: float,
+        claim_id: str | None = None,
+        expected_epoch: int | None = None,
+    ):
+        """Verify an active unexpired claim bound to task.repo, exact_sha, and fencing epoch."""
+        task_id = task["task_id"]
+        if expected_epoch is not None and (type(expected_epoch) is not int or expected_epoch < 1):
+            raise LoopError("stale_epoch", f"Invalid expected_epoch: {expected_epoch!r}")
+        if claim_id is not None:
+            cl = db.execute("SELECT * FROM a2a_claims WHERE claim_id=?", (claim_id,)).fetchone()
+            if cl is None:
+                raise LoopError("unknown_claim", f"Unknown claim: {claim_id}")
+            if cl["task_id"] != task_id:
+                raise LoopError("claim_mismatch", f"Claim {claim_id} belongs to task {cl['task_id']}, not {task_id}")
+            if cl["status"] != "ACTIVE":
+                raise LoopError("claim_inactive", f"Claim {claim_id} is {cl['status']}, not ACTIVE")
+            if float(cl["expires_at"]) <= now:
+                raise LoopError("missing_active_claim", f"Claim {claim_id} has expired")
+            if cl["repo"] != task["repo"]:
+                raise LoopError("claim_repo_mismatch", f"Claim repo {cl['repo']!r} != task repo {task['repo']!r}")
+            if cl["base_sha"] != exact_sha or cl["last_observed_sha"] != exact_sha:
+                raise LoopError(
+                    "stale_claim_sha",
+                    f"Claim {claim_id} is bound to SHA {cl['base_sha'][:12]} (observed {cl['last_observed_sha'][:12]}), not {exact_sha[:12]}",
+                )
+            if expected_epoch is not None and int(cl["lease_epoch"]) != expected_epoch:
+                raise LoopError(
+                    "stale_epoch",
+                    f"Claim {claim_id} fencing epoch mismatch: expected {expected_epoch}, live {cl['lease_epoch']}",
+                )
+            agent = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (cl["agent_id"],)).fetchone()
+            if agent is None or agent["status"] != "ACTIVE":
+                raise LoopError("claim_holder_unauthorized", f"Claim holder {cl['agent_id']!r} is not ACTIVE")
+            try:
+                self.coordinator._assert_task_participant(
+                    db, task_id=task_id, agent_id=cl["agent_id"], role_label="claim_holder"
+                )
+            except CoordinatorError as exc:
+                raise LoopError("claim_holder_unauthorized", str(exc)) from None
+            return cl
+
         claims = db.execute(
-            "SELECT * FROM a2a_claims WHERE task_id=? AND status='ACTIVE' AND expires_at > ? ORDER BY acquired_at DESC",
+            "SELECT * FROM a2a_claims WHERE task_id=? AND status='ACTIVE' AND expires_at > ? ORDER BY acquired_at DESC, lease_epoch DESC",
             (task_id, now),
         ).fetchall()
         if not claims:
             raise LoopError("missing_active_claim", f"Task {task_id} requires an active non-expired claim")
-        for cl in claims:
-            agent = db.execute(
-                "SELECT status FROM a2a_agents WHERE agent_id=?",
-                (cl["agent_id"],),
-            ).fetchone()
+        repo_matched = [c for c in claims if c["repo"] == task["repo"]]
+        if not repo_matched:
+            raise LoopError("claim_repo_mismatch", f"No active claim on task {task_id} matches repo {task['repo']!r}")
+        sha_matched = [
+            c for c in repo_matched if c["base_sha"] == exact_sha and c["last_observed_sha"] == exact_sha
+        ]
+        if not sha_matched:
+            raise LoopError(
+                "stale_claim_sha",
+                f"No active claim on task {task_id} is bound to exact SHA {exact_sha[:12]}",
+            )
+        for cl in sha_matched:
+            if expected_epoch is not None and int(cl["lease_epoch"]) != expected_epoch:
+                continue
+            agent = db.execute("SELECT status FROM a2a_agents WHERE agent_id=?", (cl["agent_id"],)).fetchone()
             if agent is None or agent["status"] != "ACTIVE":
                 continue
             try:
@@ -990,7 +1072,9 @@ class A2AAutonomousLoop:
                 )
             except CoordinatorError:
                 continue
-            return
+            return cl
+        if expected_epoch is not None:
+            raise LoopError("stale_epoch", f"No active claim on task {task_id} matches fencing epoch {expected_epoch}")
         raise LoopError(
             "claim_holder_unauthorized",
             f"No active claim on task {task_id} is held by an ACTIVE authorized participant",
@@ -1031,8 +1115,10 @@ class A2AAutonomousLoop:
         task_id: str,
         exact_sha: str,
         max_rework_cycles: int = DEFAULT_MAX_REWORK_CYCLES,
+        claim_id: str | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """Initialize durable bounded autonomous loop state at DELEGATE (fail-closed on PR head)."""
+        """Initialize durable bounded autonomous loop state at DELEGATE (fail-closed on PR head & claim)."""
         if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
             raise LoopError("invalid_sha", "exact_sha must be 40-char lowercase hex")
         if type(max_rework_cycles) is not int or not 0 <= max_rework_cycles <= 5:
@@ -1047,15 +1133,98 @@ class A2AAutonomousLoop:
             existing = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
             if existing is not None:
                 raise LoopError("loop_already_exists", f"Autonomous loop already started for task {task_id}")
+            cl = self._resolve_and_verify_claim(
+                db,
+                task=task,
+                exact_sha=exact_sha,
+                now=now,
+                claim_id=claim_id,
+                expected_epoch=expected_epoch,
+            )
             db.execute(
                 """
-                INSERT INTO a2a_loop_runs(task_id, stage, rework_cycles, max_rework_cycles, current_sha, updated_at)
-                VALUES (?,'DELEGATE',0,?,?,?)
+                INSERT INTO a2a_loop_runs(
+                    task_id, stage, rework_cycles, max_rework_cycles, current_sha,
+                    claim_id, lease_epoch, updated_at
+                ) VALUES (?,'DELEGATE',0,?,?,?,?,?)
                 """,
-                (task_id, max_rework_cycles, exact_sha, now),
+                (task_id, max_rework_cycles, exact_sha, cl["claim_id"], int(cl["lease_epoch"]), now),
+            )
+            self.coordinator._audit(
+                db,
+                event_type="loop_started",
+                actor_id=cl["agent_id"],
+                task_id=task_id,
+                correlation_id=task["correlation_id"],
+                resulting_state="DELEGATE",
+                exact_sha=exact_sha,
+                reason_code=f"claim={cl['claim_id']};epoch={cl['lease_epoch']}",
             )
             row = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
             return dict(row)
+
+    def rebind_loop_claim(
+        self,
+        *,
+        task_id: str,
+        exact_sha: str,
+        claim_id: str,
+        expected_epoch: int,
+        actor_id: str = "loop_controller",
+    ) -> dict[str, Any]:
+        """Explicitly advance a loop's bound fencing epoch after a legitimate lease renewal."""
+        if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
+            raise LoopError("invalid_sha", "exact_sha must be 40-char lowercase hex")
+        if type(expected_epoch) is not int or expected_epoch < 1:
+            raise LoopError("stale_epoch", f"Invalid expected_epoch: {expected_epoch!r}")
+        now = float(self.clock())
+        with self.store._write() as db:
+            self.coordinator._assert_not_globally_stopped(db)
+            task = db.execute("SELECT * FROM a2a_tasks WHERE task_id=?", (task_id,)).fetchone()
+            if task is None or task["stopped"] or task["status"] in TERMINAL_TASK_STATES or float(task["expires_at"]) <= now:
+                raise LoopError("task_unavailable", f"Task unavailable: {task_id}")
+            loop_row = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
+            if loop_row is None:
+                raise LoopError("unknown_loop", f"No autonomous loop started for task {task_id}")
+            if loop_row["stage"] in ("OWNER_NOTIFICATION", "BLOCKED"):
+                raise LoopError("loop_terminal", f"Cannot rebind claim for loop in stage {loop_row['stage']}")
+            self._assert_authoritative_pr_head(db, task=task, exact_sha=exact_sha)
+            if loop_row["current_sha"] != exact_sha:
+                raise LoopError(
+                    "stale_sha",
+                    f"Loop SHA {exact_sha} != bound loop SHA {loop_row['current_sha']}; use REWORK->IMPLEMENT with a fresh claim",
+                )
+            cl = self._resolve_and_verify_claim(
+                db,
+                task=task,
+                exact_sha=exact_sha,
+                now=now,
+                claim_id=claim_id,
+                expected_epoch=expected_epoch,
+            )
+            prior_epoch = int(loop_row["lease_epoch"] or 0)
+            if claim_id == loop_row["claim_id"] and int(cl["lease_epoch"]) <= prior_epoch:
+                raise LoopError(
+                    "stale_epoch",
+                    f"Rebind epoch {cl['lease_epoch']} must exceed bound epoch {prior_epoch}",
+                )
+            db.execute(
+                "UPDATE a2a_loop_runs SET claim_id=?, lease_epoch=?, updated_at=? WHERE task_id=?",
+                (cl["claim_id"], int(cl["lease_epoch"]), now, task_id),
+            )
+            self.coordinator._audit(
+                db,
+                event_type="loop_claim_rebound",
+                actor_id=actor_id,
+                task_id=task_id,
+                correlation_id=task["correlation_id"],
+                prior_state=f"claim={loop_row['claim_id']};epoch={prior_epoch}",
+                resulting_state=f"claim={cl['claim_id']};epoch={cl['lease_epoch']}",
+                exact_sha=exact_sha,
+                reason_code=f"stage={loop_row['stage']}",
+            )
+            updated = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
+            return dict(updated)
 
     def get_loop_state(self, task_id: str) -> dict[str, Any]:
         with self.store._serialized_read() as db:
@@ -1071,9 +1240,11 @@ class A2AAutonomousLoop:
         target_stage: str,
         exact_sha: str,
         actor_id: str = "loop_controller",
+        claim_id: str | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Advance the bounded autonomous loop enforcing contract lifecycle, exact SHA,
-        verified CI evidence, independent review verdict, and `max_rework_cycles`."""
+        bound claim/fencing epoch, verified CI evidence, independent review verdict, and `max_rework_cycles`."""
         if target_stage not in LOOP_STAGES:
             raise LoopError("invalid_loop_stage", f"Unknown loop stage: {target_stage!r}")
         if not isinstance(exact_sha, str) or not _SHA40_RE.fullmatch(exact_sha):
@@ -1101,11 +1272,61 @@ class A2AAutonomousLoop:
                     "invalid_loop_transition",
                     f"Loop transition {cur_stage} -> {target_stage} is not allowed",
                 )
+            bound_claim_id = loop_row["claim_id"]
+            bound_epoch = loop_row["lease_epoch"]
+            if not bound_claim_id or bound_epoch is None:
+                raise LoopError(
+                    "missing_bound_claim",
+                    f"Loop {task_id} has no bound claim/fencing epoch",
+                )
 
-            # P1-3 Review #6570368721: Fail closed on missing/mismatched authoritative PR head
-            # and revalidate active unexpired claim + participant authority on EVERY transition.
+            # P1-3 Review #6570484784: Fail closed on missing/mismatched authoritative PR head
+            # and enforce bound claim_id, repo, base_sha/last_observed_sha, and fencing lease_epoch
+            # on EVERY transition. After PR head movement, require a fresh claim on REWORK->IMPLEMENT.
             self._assert_authoritative_pr_head(db, task=task, exact_sha=exact_sha)
-            self._assert_active_claim_and_authority(db, task_id=task_id, now=now)
+            is_sha_rollover = (
+                cur_stage == "REWORK"
+                and target_stage == "IMPLEMENT"
+                and exact_sha != loop_row["current_sha"]
+            )
+            if exact_sha != loop_row["current_sha"] and not is_sha_rollover:
+                raise LoopError(
+                    "stale_sha",
+                    f"Loop SHA {exact_sha} != bound loop SHA {loop_row['current_sha']}",
+                )
+            if is_sha_rollover:
+                cl = self._resolve_and_verify_claim(
+                    db,
+                    task=task,
+                    exact_sha=exact_sha,
+                    now=now,
+                    claim_id=claim_id or bound_claim_id,
+                    expected_epoch=expected_epoch,
+                )
+                if cl["claim_id"] == bound_claim_id:
+                    raise LoopError(
+                        "stale_claim_sha",
+                        f"A fresh claim is required after PR head moved from {loop_row['current_sha'][:12]} to {exact_sha[:12]}",
+                    )
+            else:
+                if claim_id is not None and claim_id != bound_claim_id:
+                    raise LoopError(
+                        "claim_mismatch",
+                        f"Claim {claim_id} does not match loop-bound claim {bound_claim_id}",
+                    )
+                cl = self._resolve_and_verify_claim(
+                    db,
+                    task=task,
+                    exact_sha=exact_sha,
+                    now=now,
+                    claim_id=bound_claim_id,
+                    expected_epoch=expected_epoch,
+                )
+                if int(cl["lease_epoch"]) != int(bound_epoch):
+                    raise LoopError(
+                        "stale_epoch",
+                        f"Loop bound fencing epoch {bound_epoch} != live claim epoch {cl['lease_epoch']}",
+                    )
 
             # Stage-specific preconditions
             if target_stage == "REVIEW_REQUEST":
@@ -1166,12 +1387,14 @@ class A2AAutonomousLoop:
                     )
 
             new_rework = int(loop_row["rework_cycles"])
+            new_claim_id = cl["claim_id"]
+            new_epoch = int(cl["lease_epoch"])
             if target_stage == "REWORK":
                 new_rework += 1
                 if new_rework > int(loop_row["max_rework_cycles"]):
                     db.execute(
-                        "UPDATE a2a_loop_runs SET stage='BLOCKED', rework_cycles=?, current_sha=?, updated_at=? WHERE task_id=?",
-                        (new_rework, exact_sha, now, task_id),
+                        "UPDATE a2a_loop_runs SET stage='BLOCKED', rework_cycles=?, current_sha=?, claim_id=?, lease_epoch=?, updated_at=? WHERE task_id=?",
+                        (new_rework, exact_sha, new_claim_id, new_epoch, now, task_id),
                     )
                     db.execute(
                         "UPDATE a2a_tasks SET status='BLOCKED', updated_at=? WHERE task_id=?",
@@ -1186,7 +1409,7 @@ class A2AAutonomousLoop:
                         prior_state=cur_stage,
                         resulting_state="BLOCKED",
                         exact_sha=exact_sha,
-                        reason_code=f"rework={new_rework}/{loop_row['max_rework_cycles']}",
+                        reason_code=f"rework={new_rework}/{loop_row['max_rework_cycles']};claim={new_claim_id};epoch={new_epoch}",
                     )
                     deferred_err = LoopError(
                         "rework_budget_exhausted",
@@ -1195,8 +1418,8 @@ class A2AAutonomousLoop:
 
             if deferred_err is None:
                 db.execute(
-                    "UPDATE a2a_loop_runs SET stage=?, rework_cycles=?, current_sha=?, updated_at=? WHERE task_id=?",
-                    (target_stage, new_rework, exact_sha, now, task_id),
+                    "UPDATE a2a_loop_runs SET stage=?, rework_cycles=?, current_sha=?, claim_id=?, lease_epoch=?, updated_at=? WHERE task_id=?",
+                    (target_stage, new_rework, exact_sha, new_claim_id, new_epoch, now, task_id),
                 )
                 self.coordinator._audit(
                     db,
@@ -1207,7 +1430,7 @@ class A2AAutonomousLoop:
                     prior_state=cur_stage,
                     resulting_state=target_stage,
                     exact_sha=exact_sha,
-                    reason_code=f"rework={new_rework}/{loop_row['max_rework_cycles']}",
+                    reason_code=f"rework={new_rework}/{loop_row['max_rework_cycles']};claim={new_claim_id};epoch={new_epoch}",
                 )
                 updated = db.execute("SELECT * FROM a2a_loop_runs WHERE task_id=?", (task_id,)).fetchone()
                 result_dict = dict(updated)
