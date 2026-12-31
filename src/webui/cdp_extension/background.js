@@ -334,29 +334,36 @@ async function handleAction(action, payload) {
       throw new Error("Browser target changed before deliver_wakeup_hint evaluation");
     }
     const expr =
-      "(() => {" +
+      "(async () => {" +
       "const hint = " + JSON.stringify(wakeupHint) + ";" +
       "const expectedUrl = " + JSON.stringify(tab.url) + ";" +
       "const actualUrl = String((typeof location !== 'undefined' && location.href) || '');" +
       "if (actualUrl && actualUrl !== expectedUrl) return { delivered: false, error: 'url_mismatch' };" +
-      "let ack = false;" +
-      "if (typeof window !== 'undefined' && typeof window.__orchestraA2AWakeupReceive === 'function') {" +
-      "  const res = window.__orchestraA2AWakeupReceive(hint);" +
-      "  ack = Boolean(res && res.accepted === true && String(res.wakeup_id || '') === hint.wakeup_id);" +
-      "} else if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {" +
-      "  const ev = new CustomEvent('orchestra:a2a_wakeup_hint', { detail: hint, cancelable: true });" +
-      "  ack = window.dispatchEvent(ev) === false;" +
+      "if (typeof window === 'undefined' || typeof window.__orchestraA2AWakeupReceive !== 'function') {" +
+      "  return { delivered: false, error: 'receiver_not_installed' };" +
       "}" +
-      "return { delivered: ack, wakeup_id: ack ? hint.wakeup_id : '', url: actualUrl || expectedUrl };" +
+      "const res = await window.__orchestraA2AWakeupReceive(hint);" +
+      "const ack = Boolean(res && res.accepted === true && String(res.wakeup_id || '') === hint.wakeup_id && String(res.receiver_agent_id || '') === hint.target_agent_id);" +
+      "return {" +
+      "  delivered: ack," +
+      "  wakeup_id: ack ? String(res.wakeup_id) : ''," +
+      "  receiver_agent_id: ack ? String(res.receiver_agent_id) : ''," +
+      "  control_plane_status: ack ? String(res.control_plane_status || '') : ''," +
+      "  url: actualUrl || expectedUrl," +
+      "  error: ack ? '' : String((res && res.error) || 'receiver_rejected')" +
+      "};" +
       "})()";
     const evalResp = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
       expression: expr,
       returnByValue: true,
+      awaitPromise: true,
       uniqueContextId: bound.uniqueId,
     });
     const val = (evalResp && evalResp.result && evalResp.result.value) || {};
-    if (!val || val.delivered !== true || String(val.wakeup_id || "") !== wakeupHint.wakeup_id) {
-      throw new Error("Target document did not acknowledge wakeup_hint delivery");
+    if (!val || val.delivered !== true ||
+        String(val.wakeup_id || "") !== wakeupHint.wakeup_id ||
+        String(val.receiver_agent_id || "") !== wakeupHint.target_agent_id) {
+      throw new Error("Target document did not acknowledge wakeup_hint delivery: " + String((val && val.error) || "rejected"));
     }
     return {
       delivered: true,
@@ -364,6 +371,8 @@ async function handleAction(action, payload) {
       url: tab.url,
       document_binding_id: bound.bindingId,
       wakeup_id: wakeupHint.wakeup_id,
+      receiver_agent_id: String(val.receiver_agent_id),
+      control_plane_status: String(val.control_plane_status || ""),
     };
   }
 
@@ -513,6 +522,63 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     }
   }
 });
+
+function validateLoopbackIpcUrl(rawUrl) {
+  const u = new URL(String(rawUrl || "").trim());
+  if (u.protocol !== "http:" || u.username || u.password || u.hostname !== "127.0.0.1") {
+    throw new Error("Control-plane IPC URL must be strictly http://127.0.0.1:<port>");
+  }
+  const port = Number(u.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || (u.pathname !== "" && u.pathname !== "/") || u.search || u.hash) {
+    throw new Error("Invalid loopback control-plane IPC URL");
+  }
+  return `http://127.0.0.1:${port}`;
+}
+
+async function forwardWakeupAckToControlPlane(hint) {
+  if (!chrome.storage?.local) throw new Error("chrome.storage.local unavailable");
+  const cfg = await chrome.storage.local.get(["a2aIpcConfig"]);
+  const ipc = cfg && cfg.a2aIpcConfig;
+  if (!ipc || typeof ipc !== "object") throw new Error("Missing a2aIpcConfig in extension storage");
+  const baseUrl = validateLoopbackIpcUrl(ipc.base_url);
+  const resp = await fetch(`${baseUrl}/a2a/agent/ack_wakeup`, {
+    method: "POST",
+    redirect: "error",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      auth: {
+        endpoint: String(ipc.endpoint || ""),
+        principal: String(ipc.principal || ""),
+        session_id: String(ipc.session_id || ""),
+        session_binding: String(ipc.session_binding || ""),
+        transport_id: String(ipc.transport_id || "authenticated_cdp_relay"),
+      },
+      params: { hint },
+    }),
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error((data && (data.error_code || data.message)) || `Control-plane IPC HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+if (chrome.runtime?.onMessage?.addListener) {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || msg.type !== "orchestra:a2a_wakeup_ack") return false;
+    const tabId = sender && sender.tab && sender.tab.id;
+    const tabUrl = sender && sender.tab && sender.tab.url;
+    const bound = typeof tabId === "number" ? documentBindings.get(tabId) : null;
+    if (!bound || bound.invalid || !isAllowedWebUiUrl(tabUrl) || !isAllowedSpaTransition(bound.url, tabUrl)) {
+      sendResponse({ ok: false, error: "untrusted_wakeup_sender_tab" });
+      return false;
+    }
+    forwardWakeupAckToControlPlane(msg.hint)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: (err && err.message) || "control_plane_ipc_failed" }));
+    return true;
+  });
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureKeepaliveAlarm();

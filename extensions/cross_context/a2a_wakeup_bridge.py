@@ -630,14 +630,13 @@ class AuthenticatedRelayWakeupAdapter:
         }
         hint = dict(unsigned_hint, sig=_sign_wakeup_hint(unsigned_hint, self._wakeup_signing_key))
 
-        # Preflight AND deliver over authenticated relay BEFORE marking DISPATCHED!
+        # 1) Preflight authenticated relay first (0 DB rows created on preflight failure)
         try:
             relay_ctx = self.preflight_relay(
                 target_tab_id=target_tab_id,
                 target_url=target_url,
                 document_binding_id=document_binding_id,
             )
-            delivery_receipt = self._deliver_over_relay(hint, relay_ctx)
         except WakeupError as exc:
             if exc.code == "relay_unavailable" and allow_poller_fallback:
                 with self.coordinator.store._write() as db:
@@ -720,13 +719,16 @@ class AuthenticatedRelayWakeupAdapter:
                 )
             raise
 
+        # 2) Persist DISPATCHED row immediately before relay delivery so a synchronous
+        #    production document receiver can ACK against A2AControlPlaneServer during delivery;
+        #    if delivery fails, immediately mark FAILED so no stale DISPATCHED row remains.
         with self.coordinator.store._write() as db:
             db.execute(
                 """
                 INSERT INTO a2a_wakeups(
                     wakeup_id, message_id, task_id, target_agent_id, wakeup_nonce,
                     transport, status, exact_sha, reason_code, created_at, updated_at, expires_at
-                ) VALUES (?,?,?,?,?,'authenticated_cdp_relay','DISPATCHED',?,'delivered',?,?,?)
+                ) VALUES (?,?,?,?,?,'authenticated_cdp_relay','DISPATCHED',?,'delivering',?,?,?)
                 """,
                 (
                     wakeup_id,
@@ -739,6 +741,33 @@ class AuthenticatedRelayWakeupAdapter:
                     now,
                     now + ttl_seconds,
                 ),
+            )
+
+        try:
+            delivery_receipt = self._deliver_over_relay(hint, relay_ctx)
+        except WakeupError as exc:
+            with self.coordinator.store._write() as db:
+                db.execute(
+                    "UPDATE a2a_wakeups SET status='FAILED', reason_code=?, updated_at=? WHERE wakeup_id=? AND status='DISPATCHED'",
+                    (exc.code, float(self.coordinator.clock()), wakeup_id),
+                )
+                self.coordinator._audit(
+                    db,
+                    event_type="wakeup_rejected",
+                    actor_id="wakeup_bridge",
+                    task_id=msg_dict["task_id"],
+                    message_id=msg_dict["message_id"],
+                    correlation_id=msg_dict["correlation_id"],
+                    exact_sha=msg_dict["exact_sha"],
+                    resulting_state="FAILED",
+                    reason_code=exc.code,
+                )
+            raise
+
+        with self.coordinator.store._write() as db:
+            db.execute(
+                "UPDATE a2a_wakeups SET reason_code='delivered', updated_at=? WHERE wakeup_id=? AND status='DISPATCHED'",
+                (float(self.coordinator.clock()), wakeup_id),
             )
             self.coordinator._audit(
                 db,

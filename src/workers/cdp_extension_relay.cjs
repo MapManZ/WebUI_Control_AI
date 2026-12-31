@@ -640,6 +640,8 @@ function createRelayServer({
           tab_id: tabIdStr,
           document_binding_id: expectedBinding,
           wakeup_id: wakeupHint.wakeup_id,
+          receiver_agent_id: String(deliveredRes.receiver_agent_id || ""),
+          control_plane_status: String(deliveredRes.control_plane_status || ""),
         });
       } catch (err) {
         if (/timed out|disconnected|not connected/i.test(String(err && err.message))) {

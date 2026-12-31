@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -459,8 +460,11 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
         finally:
             self.relay.force_unconfirmed_delivery = False
 
-        # ZERO DISPATCHED wakeups recorded from failed deliveries
-        self.assertEqual(adapter.ledger.list_wakeups(task_id="T-P2-1"), [])
+        # ZERO DISPATCHED/ACKED wakeups recorded from failed deliveries (only FAILED if delivery rejected)
+        active_wakeups = [
+            w for w in adapter.ledger.list_wakeups(task_id="T-P2-1") if w["status"] in ("DISPATCHED", "ACKED")
+        ]
+        self.assertEqual(active_wakeups, [])
         self.assertEqual(self.relay.delivered_hints.get(TAB_ID, []), [])
 
         # Real authenticated HTTP delivery over POST /orchestra/wakeup-hint succeeds
@@ -903,24 +907,28 @@ class A2AWakeupBridgePhase2Tests(unittest.TestCase):
                 self.assertEqual(nonce_cnt, 0)
 
     def test_07_real_cdp_extension_relay_end_to_end_delivery(self):
-        """P1 Review #6569515342: Full 3-layer Real Relay + Real Chrome Extension E2E test.
-        Runs REAL `src/workers/cdp_extension_relay.cjs` + REAL `src/webui/cdp_extension/background.js`
-        + REAL `browser_actions.js` connected over authenticated WebSocket `/__extension_bridge`.
-        Proves:
-        1) Unbound tab fails closed (`document_binding_mismatch`).
-        2) Stale navigation / document reload on a previously bound tab is rejected by REAL
-           `background.js` (`deliver_wakeup_hint`) and records 0 `DISPATCHED` rows.
-        3) Valid bound tab delivers wakeup hint via REAL `background.js` `Runtime.evaluate`
-           scoped to `uniqueContextId`, target document acknowledges delivery, and the
-           captured hint is revalidated via separate OS subprocess `A2AControlPlaneServer`."""
+        """P1 Review #6569626122: Full 4-layer Production E2E test with ZERO mocked handlers.
+        Chain: AuthenticatedRelayWakeupAdapter
+               -> REAL Node.js `src/workers/cdp_extension_relay.cjs` (`POST /orchestra/wakeup-hint`)
+               -> REAL `src/webui/cdp_extension/background.js` (`deliver_wakeup_hint`)
+               -> REAL production `src/webui/cdp_extension/wakeup_receiver.js` (loaded in target document)
+               -> REAL `background.js` (`chrome.runtime.onMessage` -> `forwardWakeupAckToControlPlane`)
+               -> REAL separate OS subprocess `A2AControlPlaneServer` (`POST /a2a/agent/ack_wakeup`).
+        Also tests unauthenticated POST /orchestra/wakeup-hint -> HTTP 403 directly on real relay."""
         repo_root = Path(__file__).resolve().parents[2]
         relay_cjs = repo_root / "src" / "workers" / "cdp_extension_relay.cjs"
         bg_js = repo_root / "src" / "webui" / "cdp_extension" / "background.js"
+        rx_js = repo_root / "src" / "webui" / "cdp_extension" / "wakeup_receiver.js"
         self.assertTrue(relay_cjs.is_file(), f"Missing real relay script: {relay_cjs}")
         self.assertTrue(bg_js.is_file(), f"Missing real extension background.js: {bg_js}")
+        self.assertTrue(rx_js.is_file(), f"Missing real production wakeup_receiver.js: {rx_js}")
         ext_id = "a" * 32
         bridge_tok = "bridge_tok_0123456789abcdef0123456789abcd"
         worker_tok = "worker_tok_0123456789abcdef0123456789abcd"
+
+        # Spin up real separate OS subprocess A2AControlPlaneServer FIRST so background.js
+        # can forward /a2a/agent/ack_wakeup directly to it over loopback HTTP!
+        store, coord, cp_base_url, enr1, _task, msg_id, _agy_ipc, webui_ipc, _mock_adapter = self._setup_ipc_env()
 
         harness_js = r"""
 const http = require("node:http");
@@ -933,28 +941,56 @@ const repoRoot = process.argv[1];
 const extId = process.env.ORCHESTRA_CDP_EXTENSION_ID;
 const bridgeToken = process.env.ORCHESTRA_CDP_BRIDGE_TOKEN;
 const workerToken = process.env.ORCHESTRA_CDP_WORKER_TOKEN;
+const a2aIpcConfig = JSON.parse(process.env.ORCHESTRA_A2A_IPC_CONFIG);
 
 const { createRelayServer } = require(path.join(repoRoot, "src", "workers", "cdp_extension_relay.cjs"));
 const extDir = path.join(repoRoot, "src", "webui", "cdp_extension");
 const actions = require(path.join(extDir, "browser_actions.js"));
+const wakeupReceiverSrc = fs.readFileSync(path.join(extDir, "wakeup_receiver.js"), "utf8");
 
 const ev = () => {
   const fns = [];
   return { addListener(f) { fns.push(f); }, emit(...a) { for (const f of fns) f(...a); } };
 };
 const dbgEvents = ev(), dbgDetach = ev(), tabRemoved = ev(), noop = { addListener() {} };
+const runtimeMessageListeners = [];
 
 let nextTabId = 300;
 const tabs = new Map();
 tabs.set(202, {
   id: 202, title: "Unbound", url: "https://chatgpt.com/c/unbound", status: "complete",
-  loaderId: "loader-202", uniqueId: "ctx-202-1", attached: false, receivedHints: [],
+  loaderId: "loader-202", uniqueId: "ctx-202-1", attached: false,
 });
 
 function emitContext(tabId, uniqueId) {
   dbgEvents.emit({ tabId }, "Runtime.executionContextCreated", {
     context: { id: 1, uniqueId, auxData: { isDefault: true, frameId: "main-frame" } },
   });
+}
+
+function createDocumentContext(tab) {
+  const docWin = {};
+  const docChrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(msg, cb) {
+        const sender = { tab: { id: tab.id, url: tab.url } };
+        for (const fn of runtimeMessageListeners) {
+          fn(msg, sender, (resp) => cb(resp));
+        }
+      },
+    },
+  };
+  const docCtx = vm.createContext({
+    window: docWin,
+    chrome: docChrome,
+    location: { href: tab.url },
+    Set, Promise, JSON, Error, String, Boolean, Object, Array,
+  });
+  docCtx.globalThis = docCtx;
+  // Load REAL production content script src/webui/cdp_extension/wakeup_receiver.js
+  vm.runInContext(wakeupReceiverSrc, docCtx, { filename: "wakeup_receiver.js" });
+  return docCtx;
 }
 
 const chrome = {
@@ -985,18 +1021,10 @@ const chrome = {
         if (params.uniqueContextId && params.uniqueContextId !== t.uniqueId) {
           throw new Error("Execution context with uniqueId not found (stale document)");
         }
-        const docWin = {
-          __orchestraA2AWakeupReceive(hint) {
-            t.receivedHints.push(hint);
-            process.stdout.write(JSON.stringify({ event: "document_received", tab_id: String(tabId), hint }) + "\n");
-            return { accepted: true, wakeup_id: hint.wakeup_id };
-          },
-        };
-        const value = vm.runInNewContext(params.expression, {
-          window: docWin,
-          location: { href: t.url },
-        });
-        return { result: { value } };
+        if (!t.docCtx) t.docCtx = createDocumentContext(t);
+        t.docCtx.location.href = t.url;
+        const val = await vm.runInContext(params.expression, t.docCtx);
+        return { result: { value: val } };
       }
       throw new Error("Unsupported CDP method in harness: " + method);
     },
@@ -1011,35 +1039,40 @@ const chrome = {
     },
     async create({ url }) {
       const id = ++nextTabId;
-      const t = { id, title: "Bound", url, status: "complete", loaderId: "loader-" + id + "-v1", uniqueId: "ctx-" + id + "-v1", attached: false, receivedHints: [] };
+      const t = { id, title: "Bound", url, status: "complete", loaderId: "loader-" + id + "-v1", uniqueId: "ctx-" + id + "-v1", attached: false, docCtx: null };
+      t.docCtx = createDocumentContext(t);
       tabs.set(id, t);
       return { id: t.id, title: t.title, url: t.url, status: t.status };
     },
     async remove(id) { tabs.delete(id); tabRemoved.emit(id); },
   },
-  storage: { local: { async get() { return {}; }, async setAccessLevel() {} }, onChanged: noop },
+  storage: {
+    local: {
+      async get(keys) {
+        if (Array.isArray(keys) && keys.includes("a2aIpcConfig")) {
+          return { a2aIpcConfig };
+        }
+        return {};
+      },
+      async setAccessLevel() {},
+    },
+    onChanged: noop,
+  },
   alarms: { create() {}, onAlarm: noop },
-  runtime: { onInstalled: noop, onStartup: noop },
+  runtime: {
+    onInstalled: noop,
+    onStartup: noop,
+    onMessage: { addListener(fn) { runtimeMessageListeners.push(fn); } },
+  },
 };
 
-// Load REAL src/webui/cdp_extension/background.js into VM context
+// Load REAL src/webui/cdp_extension/background.js into VM context (with real Node fetch!)
 const bgCtx = vm.createContext({
   chrome,
+  fetch,
   URL,
-  Set,
-  Map,
-  Date,
-  Promise,
-  JSON,
-  Error,
-  Number,
-  String,
-  Boolean,
-  Object,
-  Array,
-  Math,
-  setTimeout,
-  clearTimeout,
+  Set, Map, Date, Promise, JSON, Error, Number, String, Boolean, Object, Array, Math,
+  setTimeout, clearTimeout,
   WebSocket: function DummyWS() {},
   OrchestraBrowserActions: actions,
   globalThis: null,
@@ -1106,7 +1139,6 @@ relayServer.listen(0, "127.0.0.1", () => {
   req.end();
 });
 
-// Control commands over stdin ONLY to simulate a tab reload / stale navigation during tests
 let inBuf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -1135,6 +1167,16 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
             ORCHESTRA_CDP_EXTENSION_ID=ext_id,
             ORCHESTRA_CDP_BRIDGE_TOKEN=bridge_tok,
             ORCHESTRA_CDP_WORKER_TOKEN=worker_tok,
+            ORCHESTRA_A2A_IPC_CONFIG=json.dumps(
+                {
+                    "base_url": cp_base_url,
+                    "endpoint": webui_ipc.endpoint,
+                    "principal": webui_ipc.principal,
+                    "session_id": webui_ipc.session_id,
+                    "session_binding": webui_ipc.session_binding,
+                    "transport_id": webui_ipc.transport_id,
+                }
+            ),
         )
         node_proc = subprocess.Popen(
             ["node", "-e", harness_js, str(repo_root)],
@@ -1169,6 +1211,18 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
         self.assertEqual(ready["event"], "ready")
         real_relay_url = ready["base_url"]
 
+        # 0) Unauthenticated POST /orchestra/wakeup-hint directly against REAL cdp_extension_relay.cjs -> HTTP 403
+        unauth_req = urllib.request.Request(
+            f"{real_relay_url}/orchestra/wakeup-hint",
+            data=json.dumps({"tab_id": "301", "expected_url": "https://chatgpt.com/c/x"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as unauth_err:
+            urllib.request.urlopen(unauth_req, timeout=5)
+        self.assertEqual(unauth_err.exception.code, 403)
+        unauth_err.exception.close()
+
         def _open_bound_tab(url: str) -> tuple[str, str]:
             open_req = urllib.request.Request(
                 f"{real_relay_url}/json/new?{urllib.parse.quote(url, safe='')}",
@@ -1179,7 +1233,6 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
                 opened = json.loads(resp.read().decode("utf-8"))
             return str(opened["id"]), str(opened["document_binding_id"])
 
-        _store, coord, _base_url, _enr1, _task, msg_id, _agy_ipc, webui_ipc, _mock_adapter = self._setup_ipc_env()
         real_adapter = AuthenticatedRelayWakeupAdapter(
             coord,
             relay_base_url=real_relay_url,
@@ -1201,7 +1254,7 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
             )
         self.assertEqual(e_unbound.exception.code, "document_binding_mismatch")
 
-        # 2) Simulate stale navigation / full reload on stale_tab_id -> REAL background.js MUST reject!
+        # 2) Stale navigation / reload on stale_tab_id -> REAL background.js MUST reject & mark FAILED
         node_proc.stdin.write(json.dumps({"cmd": "reload_tab", "tab_id": stale_tab_id}) + "\n")
         node_proc.stdin.flush()
         reloaded = json.loads(node_proc.stdout.readline())
@@ -1214,9 +1267,14 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
                 document_binding_id=stale_binding,
             )
         self.assertEqual(e_stale_doc.exception.code, "relay_error")
-        self.assertEqual(real_adapter.ledger.list_wakeups(task_id="T-P2-1"), [])
+        active_after_stale = [
+            w for w in real_adapter.ledger.list_wakeups(task_id="T-P2-1") if w["status"] in ("DISPATCHED", "ACKED")
+        ]
+        self.assertEqual(active_after_stale, [])
 
-        # 3) Fresh bound tab -> REAL cdp_extension_relay.cjs + REAL background.js delivers to document!
+        # 3) FULL 4-LAYER PRODUCTION E2E:
+        #    Relay -> background.js -> production wakeup_receiver.js -> background.js IPC -> A2AControlPlaneServer!
+        #    (Python NEVER calls WakeupReceiver.receive_and_revalidate() manually here!)
         target_url = "https://chatgpt.com/c/real-e2e"
         real_tab_id, real_binding = _open_bound_tab(target_url)
         dispatched = real_adapter.dispatch_wakeup(
@@ -1226,19 +1284,21 @@ process.stdin.on("end", () => { try { relayServer.close(); } catch (_) {} proces
             document_binding_id=real_binding,
         )
         self.assertEqual(dispatched["status"], "DISPATCHED")
-        self.assertTrue(dispatched["delivery_receipt"]["delivered"])
+        receipt = dispatched["delivery_receipt"]
+        self.assertTrue(receipt["delivered"])
+        self.assertEqual(receipt["receiver_agent_id"], "webui")
+        self.assertEqual(receipt["control_plane_status"], "REVALIDATED_AND_ACKED")
 
-        # Read the wakeup hint ACTUALLY captured inside the target document via REAL background.js!
-        doc_event = json.loads(node_proc.stdout.readline())
-        self.assertEqual(doc_event["event"], "document_received")
-        self.assertEqual(doc_event["tab_id"], real_tab_id)
-        delivered_hint = doc_event["hint"]
-
-        # Receiver revalidates via separate OS subprocess A2AControlPlaneServer
-        receiver = WakeupReceiver(ipc_client=webui_ipc)
-        acked = receiver.receive_and_revalidate(delivered_hint)
-        self.assertEqual(acked["status"], "REVALIDATED_AND_ACKED")
-        self.assertEqual(acked["message"]["message_id"], msg_id)
+        # Verify directly in SQLite that the isolated A2AControlPlaneServer ACKed the wakeup
+        # and consumed the single-use nonce end-to-end!
+        acked_row = real_adapter.ledger.get_acked_delivery(message_id=msg_id, target_agent_id="webui")
+        self.assertIsNotNone(acked_row)
+        self.assertEqual(acked_row["wakeup_id"], dispatched["wakeup_id"])
+        with closing(sqlite3.connect(store.db_path)) as chk:
+            nonce_cnt = chk.execute(
+                "SELECT COUNT(*) FROM a2a_used_wakeup_nonces WHERE message_id=?", (msg_id,)
+            ).fetchone()[0]
+        self.assertEqual(nonce_cnt, 1)
 
 
 if __name__ == "__main__":
